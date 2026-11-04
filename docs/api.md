@@ -1,14 +1,16 @@
-# plutosatd API (protocol version 1.1)
+# plutosatd API (protocol version 1.2)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
-cores it drives (DVB-S2 RX, narrowband IQ channels, spectrum FFT), sets up
-the AD9363, and serves
+cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
+sets up the AD9363, and serves
 
 * a REST API (JSON) under `/api/` for configuration and control,
 * one multiplexed WebSocket at `/ws` for all live data: JSON text messages
   (status, events, control replies) and binary messages (video / audio
   access units, constellation, spectrum) with a small header naming the
   stream,
+* the uplink WebSocket `/ws/tx` (admin) that carries the browser's encoded
+  video and audio to the transmitter (section 7),
 * optionally the front-end build (static files, `http.web_root`).
 
 Default listen address `0.0.0.0:8080` (config `http.listen`), plain HTTP
@@ -23,11 +25,12 @@ Milestone M3 implements DATV receive slot 0. Slot 1 exists in the API and
 reports `available: false` until the second PL receiver is in the
 bitstream. Milestone M4 adds narrowband receive (section 6): up to four
 users' SSB / CW receivers with 12 kHz audio, and the narrowband overview
-waterfall. TX (M5) will be added as new endpoints and streams; clients
-must ignore unknown JSON fields, unknown message types and unknown binary
-kinds.
+waterfall. Milestone M5 adds DATV transmit (section 7): one TX slot fed by
+the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
+TS at the channel capacity. Clients must ignore unknown JSON fields,
+unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 1 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 2 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -39,11 +42,13 @@ Roles, in increasing order: `none` < `user` < `admin`.
 
 | What | Role needed |
 |---|---|
-| `GET /api/info`, `GET /api/session`, `POST /api/login` | none |
+| `GET /api/info`, `GET /api/session`, `POST /api/login`, `GET /cert.pem` | none |
 | reading anything else, `/ws` streams | user |
 | DATV RX slot config / start / stop | user (config `auth.rx_control_role`, default `user`) |
 | a narrowband session for one's own WebSocket connection (section 6) | user |
 | AD9363 settings (`PUT /api/radio`), TS UDP output, spectrum settings, the narrowband overview (`PUT /api/nb`) | admin |
+| DATV transmit: `PUT /api/tx/0/config`, `POST /api/tx/0/off`, the uplink `/ws/tx` (section 7) | admin |
+| reading the TX slot, its status and plan, `tx0.*` streams | user |
 
 Passwords come from the config file (`[auth] user_password`,
 `admin_password`). If `user_password` is empty, every client is `user`
@@ -102,6 +107,8 @@ busy), `503` hardware not available.
   "sym_rate": {"min": 5859.375, "max": 2400000,
                "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports"},
   "spectrum": {"source": "pl", "bins": 4096, "fps_max": 60},
+  "tx_slots": [ {"slot": 0, "available": true} ],     // 1.2: false without a dvbs2-tx core
+  "tx_sym_rates": [33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000, 2000000],
   "clock": {"mono_us": 5123456789, "wall_us": 1730730000123456}
 }
 ```
@@ -121,7 +128,10 @@ FIR decimation D, chosen by the daemon), so the supported rates are
 6 MS/s / *d*: 2 M, 1.5 M, 1.2 M, 1 M, 857.1 k, ... 333.3 k (d = 18), 250 k
 (24), 125 k (48), 66.67 k (90), 33.33 k (180), ... A requested rate within
 0.5 % of one of these (e.g. 333000, 33000) runs at that exact rate (the
-timing loop takes up the difference); the slot status reports the exact
+timing loop takes up the difference, +-1000 ppm; on cores from VERSION
+0x0001_0200 on (1.2) the daemon starts the timing integrator at the
+requested rate, `TIMING_INTEG` = round(2 (exact / requested - 1) 2^24),
+so the acquisition needs no extra frames); the slot status reports the exact
 rate in `sym_rate` (the configured one in `sym_rate_config`) and the
 decimation (`decimation`: `{"cic": 2, "fir": 9, "total": 18, "text": "2 x 9"}`).
 Others are rejected with `400`.
@@ -278,7 +288,8 @@ Per client only the number of bins and the sample format differ
    {"slot": 1}
  ],
  "nb": { ... "stats" of GET /api/nb ... },
- "spectrum": {"fft_load": 0.95, "sources": [ ... as GET /api/spectrum ... ]}}
+ "spectrum": {"fft_load": 0.95, "sources": [ ... as GET /api/spectrum ... ]},
+ "tx": [{"slot": 0, "state": "on_air", "uplink": {...}, "mux": {...}, "latency": {...}, "cpu_pct": 6.1}]}
 ```
 
 `media_latency`: for every video / audio message sent, the time from
@@ -316,10 +327,13 @@ data with the header of section 3.4.
 | (session) | NB signal meter of the client's session | binary kind 6 | 10 per s |
 | `radio` | AD9363 settings | JSON `radio` | on change |
 | `events` | log-style events | JSON `event` | on occurrence |
+| `tx0.status` | transmitter status (section 7.5) | JSON `tx.status` | 5 Hz while armed / on air, 1 Hz off |
+| `tx0.video`, `tx0.audio` | preview: the TS being sent, demultiplexed (section 7.6) | binary kinds 1, 2, source 128 (+ JSON `tx.media`) | as sent |
 
 `rx.config` messages (slot config / running changed), `nb.config` (the
-narrowband overview changed) and `event`s are sent to every client
-without subscribing. A client's narrowband session (section 6) sends its
+narrowband overview changed), `nb.sessions` (a narrowband session opened,
+closed or retuned), `tx.state`, `tx.config` and `event`s are sent to every
+client without subscribing. A client's narrowband session (section 6) sends its
 audio and meter messages to that client without subscribing.
 
 ### 3.2 Client → server
@@ -471,7 +485,7 @@ Every binary message starts with this header (little-endian):
 |---|---|---|
 | 0 | u8 | version = 1 |
 | 1 | u8 | kind: 1 video AU, 2 audio frame, 3 constellation, 4 spectrum, 5 NB audio, 6 NB meter |
-| 2 | u8 | source: RX slot (kinds 1-3), spectrum source id (kind 4: 0 = rx0, 1 = rx1, 16 + c = nbiq channel c: 16..19 a user's zoom, 20 the NB overview), nbiq channel 0..3 (kinds 5, 6) |
+| 2 | u8 | source: RX slot (kinds 1-3), 128 + TX slot for the TX preview (kinds 1, 2; 1.2), spectrum source id (kind 4: 0 = rx0, 1 = rx1, 16 + c = nbiq channel c: 16..19 a user's zoom, 20 the NB overview), nbiq channel 0..3 (kinds 5, 6) |
 | 3 | u8 | flags (below) |
 | 4 | u16 | header length H; the payload starts at byte H (read it, do not assume the sizes below: later versions may append fields) |
 | 6 | u16 | codec id (kinds 1, 2) or sample format (kinds 3, 4, 5) |
@@ -655,12 +669,13 @@ audio and video cannot drift apart in the server.
   `ws.audio_max_ms` (default 2000 ms) / `ws.audio_max_bytes` (512 kB),
   beyond which the oldest frames are dropped (discontinuity flag on the
   next one).
-* **Narrowband audio** is real time: when a client's queued audio of its
-  session spans more than `nb.audio_max_ms` (default 200 ms), the oldest
-  blocks are dropped; the next one carries the gap flag and its sample
-  counter (and sequence number) shows how much is missing. It shares the
-  ordered media queue with DATV video and audio (a client watching DATV on
-  a slow link gets the NB audio after the video queued before it).
+* **Narrowband audio** is real time and has its own queue per client
+  (1.2): it goes out right after the control messages, before DATV video /
+  audio and the "latest" streams, so on a slow link it never waits behind
+  queued video. When the queued audio spans more than `nb.audio_max_ms`
+  (default 200 ms), the oldest blocks are dropped; the next one carries the
+  gap flag and its sample counter (and sequence number) shows how much is
+  missing.
 * **Status, constellation, spectrum, NB meter**: only the newest message
   of each stream is queued; an unsent older one is replaced.
 * **JSON control messages** (replies, events, config) are always queued
@@ -773,6 +788,20 @@ audio_max_ms = 200            # per-client real-time audio queue
 meter_hz = 10
 recentre_hz = 12000           # fine tuning range before the nbiq channel is moved
 linger_s = 3                  # keep the core this long after the last user
+smeter_cal_db = -24           # station S-meter calibration (front end: dBm = dBFS + this)
+
+[tx]                          # DATV transmit (section 7): the slot config, plus
+enabled = true
+freq_hz = 2405500000          # carrier (uplink) centre
+offset_hz = 1000000           # NCO offset; TX LO = freq_hz - offset_hz
+sym_rate = 333000
+modcod = "qpsk2/3"
+atten_db = 30
+callsign = "N0CALL"           # SDT service name and provider
+band_min_hz = 2401500000      # the signal must lie in this band (file only)
+band_max_hz = 2409500000
+idle_atten_db = 89.75         # attenuation while armed / off (file only)
+arm_timeout_s = 120           # armed without going on air: off (file only)
 
 [ws]
 video_max_bytes = 1500000
@@ -802,6 +831,12 @@ next to the config file (`plutosatd-tls-cert.pem`, `plutosatd-tls-key.pem`
 address or name is no longer in it. Browsers ask once to accept it.
 `tls = "on"` needs `tls_cert` and `tls_key`. The board's config should use
 `tls = "auto"` and `redirect_listen = "0.0.0.0:80"`.
+
+**Certificate download** (1.2): `GET /cert.pem` (`application/x-pem-file`)
+and `GET /cert.crt` (`application/x-x509-ca-cert`, what iOS installs as a
+profile) return the certificate in use (PEM, no key), without a login, on
+the HTTPS listener and on `redirect_listen` (which redirects everything
+else); `404` without TLS.
 
 ---
 
@@ -847,7 +882,9 @@ can use it then; while the CLI holds it, `nb.open` fails with code `busy`).
                             //   A mode change without filter_hz picks the mode's default (2700, 500) if the old one does not fit
   "agc": "medium",          // "fast" | "medium" | "slow" | "off"
   "manual_gain_db": 50,     // gain with "off": audio = IQ x gain
-  "cw_pitch_hz": 700        // 300..1200
+  "cw_pitch_hz": 700,       // 300..1200
+  "name": "M0ABC"           // 1.2, optional: shown to the other users (a callsign); up to 16 characters,
+                            //   letters, digits, space and / - _ . (others are removed), "" = none
 }
 ```
 
@@ -868,7 +905,8 @@ The session object (`nb.session`, REST):
   "recentres": 0,                             // times the nbiq channel was moved
   "lost_samples": 0,                          // 48 kHz samples lost (ring overruns)
   "audio_delay_ms": 9.3,                      // demodulator filters + AGC look-ahead
-  "created": 1730730000.123
+  "created": 1730730000.123,
+  "name": "M0ABC"                             // 1.2: null without a name
 }
 ```
 
@@ -902,6 +940,7 @@ sessions and statistics:
   "filters": {"usb": [2400, 2700, 3000], "lsb": [2400, 2700, 3000], "cw": [200, 500]},
   "agc": ["fast", "medium", "slow", "off"],
   "defaults": { ... session settings ... },
+  "smeter_cal_db": -24,     // 1.2: station S-meter calibration, admin (PUT /api/nb); the front end shows dBFS + this as dBm
   "channel_table": [
     {"channel": 0, "state": "session", "owner": {"kind": "session", "id": 3}, "session": 3},
     {"channel": 1, "state": "free", "owner": null},
@@ -921,7 +960,7 @@ demodulation, zooms; per session its share.)
 `PUT /api/nb` (admin): `centre_hz` (the overview stays within LO +-
 5.7 MHz, else `400`), `source` (`"rx0"` / `"rx1"`: all narrowband
 channels restart on the new input, the sessions keep running with a gap),
-`fps`, `zoom_fps`. Returns the object above; every client gets `nb.config`.
+`fps`, `zoom_fps`, `smeter_cal_db` (1.2). Returns the object above; every client gets `nb.config`.
 
 `GET /api/nb/sessions` (user): all sessions (everyone may see where the
 others listen). `POST /api/nb/sessions` (user):
@@ -954,6 +993,15 @@ when it ends (reasons `closed`, `radio`: the LO moved it out of the band,
 `nb.config`: the object of `GET /api/nb` without the tables, with
 `"type": "nb.config"`; to `nb.spectrum` / `nb.zoom` subscribers on
 subscribe, to everyone on change.
+
+`nb.sessions` (1.2), to every client when a session opens, closes or
+changes frequency, mode, filter or name (so the front end need not poll
+`GET /api/nb`):
+
+```json
+{"type": "nb.sessions", "sessions": [ ... session objects ... ], "channels_free": 2,
+ "channel_table": [ ... as GET /api/nb ... ]}
+```
 
 Streams: `nb.spectrum` (the overview, binary kind 4, source 20, centre and
 bin width in each frame), `nb.zoom` (the client's own session's channel:
@@ -1011,22 +1059,409 @@ readout over AXI-Lite takes 0.87 ms per frame (60 frames/s: 5 % of the FFT
 time; with the dB conversion and encoding it is the spectrum thread's
 9.3 % of a core).
 
----|---|---|
-| 1 session | 5.9 % | 4.3 % |
-| 4 sessions | 21.4 % | 15.1 % (3.4-3.8 % per session) |
-| 4 sessions + overview + wideband spectrum (30 fps each) | 34.7 % | 15.6 % (spectrum thread 9.8 %) |
-| as above + a zoom (11.7 fps) | 39.2 % | 19.6 % (the zoom: +4.4 %) |
-| spectra only | 13.1 % | 0.7 % (spectrum thread 9.3 %) |
 
-The rest is the network side (the tokio thread: WebSocket writes, about
-1.5 % per audio client and per 30 fps f32 spectrum stream). Audio tones came out at
-the expected frequencies (to 0.25 Hz), no gaps, 33.3 messages/s; meters:
-passband -3.01 dBFS, channel -3.02 dBFS; ring read -> WebSocket write
-1.65 ms mean, 6.5 ms p99, 9 ms max; overview peak -3.27 dBFS (0.25 dB
-scalloping), wideband -3.07 dBFS. FFT: wideband NAVG 16-25 and overview
-NAVG 1-2, both at 30.0 fps, 95 % of the FFT in use; result readout over
-AXI-Lite 0.87 ms per frame (60 frames/s: 5 % of the FFT time, part of the
-spectrum thread's 9.8 %).
+---
+
+## 7. DATV transmit
+
+One transmit slot, `tx0` (the API keeps a list for later). It drives the
+PL DVB-S2 transmitter (`dvbs2-tx`: RRC x CIC interpolator, NCO, AD9363
+TX1) from the browser: the front end encodes with WebCodecs
+(`VideoEncoder`, `AudioEncoder`) and sends the encoded access units over
+`/ws/tx`; the daemon muxes them into a constant-rate transport stream at
+exactly the channel's TS capacity, frames it into BBFRAMEs and paces them
+into the TX DMA. Everything about transmitting needs `admin`; reading the
+state, the plan and the status needs `user`. The receive slots run at the
+same time (their own core and thread): the front end can watch its own
+downlink on `rx0` while transmitting.
+
+### 7.1 States
+
+| state | the core | what happens |
+|---|---|---|
+| `off` | closed (another program, e.g. `plutosat tx`, may use it) | |
+| `armed` | opened and locked, not framing; TX LO, DAC rate and DAC source set; attenuation `idle_atten_db` (89.75 dB) | waiting for the confirmation |
+| `on_air` | framing; attenuation `atten_db` | media are muxed and sent; null packets (and the core's dummy PLFRAMEs) keep the carrier up when there is no input |
+
+* **Arm** (`tx.arm` on `/ws/tx`): the configuration is checked, the core
+  opened (`409` / `busy` when another process holds it). The reply
+  `tx.armed` carries a `nonce` and a `summary` (carrier and TX LO
+  frequency, symbol rate, MODCOD, attenuation, callsign, timeouts) for the
+  front end to show. The connection that armed is the **controller**.
+* **On air** (`tx.on_air` with `"confirm": nonce`): the confirmation step;
+  a wrong or missing nonce gives `not_confirmed`. The core starts, the
+  configured attenuation is applied.
+* **Release** (`tx.release`, PTT up): back to `armed` (the core stops
+  framing, idle attenuation); `tx.on_air` with the same nonce goes on air
+  again.
+* **Off**: `tx.off`, or `POST /api/tx/0/off` by any admin (an emergency
+  stop that needs no uplink connection).
+* **Watchdogs**, in the TX thread (independent of the network side):
+  * the controller sends `{"type": "tx.heartbeat"}` at least every
+    `heartbeat_s` (default 3 s; send one every 0.5-1 s); a missing
+    heartbeat in `armed` or `on_air` -> off, reason `heartbeat`;
+  * the controller's `/ws/tx` connection closes -> off at once, reason
+    `disconnected`;
+  * on air for `timeout_s` (default 900 s) in one go -> off, reason
+    `timeout` (arm again to go on);
+  * armed for `arm_timeout_s` (120 s) without going on air -> off.
+* Another admin's `tx.arm` while the slot is armed / on air: `busy`;
+  with `"force": true` it takes over (the old controller is told `off`,
+  reason `taken over`).
+
+Every state change goes to every `/ws` client and to the controller as
+`tx.state` (and as an `event`):
+
+```json
+{"type": "tx.state", "slot": 0, "state": "off", "previous": "on_air", "reason": "heartbeat", "controller": null, "time": 1730730000.1}
+```
+
+Reasons: `armed`, `on air`, `on air: carrier only`, `released`, `off`,
+`off (REST)`, `heartbeat`, `disconnected`, `timeout`, `arm_timeout`,
+`taken over`, `config` (the core and muxer restarted for a new
+configuration or codec), `error` (`tx.status.error` says what),
+`shutdown`.
+
+### 7.2 REST
+
+`GET /api/tx` -> `[slot]`, `GET /api/tx/0`:
+
+```json
+{
+  "slot": 0, "available": true, "state": "on_air", "controller": 7, "reason": "on air",
+  "config": { ... below ... },
+  "limits": {"band_min_hz": 2401500000, "band_max_hz": 2409500000, "atten_max_db": 89.75,
+             "sym_rates": [33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000, 2000000]},
+  "plan": { ... section 7.4 ... },
+  "status": { ... the latest tx.status, section 7.5 ... }
+}
+```
+
+Configuration (`GET` / `PUT /api/tx/0/config`, `PUT` admin, partial; the
+file's `[tx]` section has the same keys):
+
+```json
+{
+  "freq_hz": 2405500000,     // carrier centre = uplink frequency (RF). The whole signal, (1 + roll-off) x symbol rate,
+                             //   must lie in band_min_hz .. band_max_hz (default the QO-100 wideband uplink 2401.5 .. 2409.5 MHz)
+  "offset_hz": 1000000,      // NCO offset: the TX LO is freq_hz - offset_hz (keeps the LO leakage off the signal);
+                             //   |offset| + half the signal within 0.45 x 12 MS/s; the status reports tx_lo_hz
+  "sym_rate": 333000,        // one of tx_sym_rates (others work if they snap, below)
+  "modcod": "qpsk2/3",       // qpsk1/4 .. qpsk9/10 (no "auto")
+  "pilots": false,
+  "rolloff": 0.35,           // 0.35 | 0.25 | 0.20
+  "gold": 0,                 // PL scrambling Gold code 0..262142
+  "atten_db": 30,            // AD9363 TX attenuation on air, 0 .. 89.75 dB (output power = the board's maximum - atten)
+  "carrier_only": false,     // the test tone: an unmodulated carrier at freq_hz (needs offset_hz != 0: the tone is the NCO)
+  "callsign": "M0XYZ",       // SDT service name and provider (1..32 printable ASCII)
+  "video_codec": "h265",     // what the plan recommends: "h264" | "h265" | "av1" (the uplink's tx.stream decides what is sent)
+  "audio_codec": "opus",     // "opus" | "aac"
+  "audio_bps": 0,            // audio bit rate the plan assumes; 0 = the table's (section 7.4)
+  "mux_delay_ms": 200,       // decoder delay: DTS = capture time + delay (raised at low rates, 7.4)
+  "queue_max_ms": 400,       // mux queue bound, in channel time (+ 2 frames: the muxer takes a frame at a time), beyond which video is dropped
+  "inflight_ms": 50,         // BBFRAMEs queued ahead of the one on air, in air time (at least 2)
+  "rate_margin": 0.05,       // safety margin of the target video bit rate
+  "timeout_s": 900,          // hard limit of one transmission, 10 .. 7200
+  "heartbeat_s": 3           // controller heartbeat timeout, 1 .. 30
+}
+```
+
+`PUT` returns the slot object and sends `tx.config` (`{"type": "tx.config",
+"slot": 0, "config": {...}, "plan": {...}}`) to every client and `tx.rate`
+to the controller. On air, `freq_hz`, `offset_hz` and `atten_db` change
+live (TX LO, NCO register, attenuation); everything else restarts the core
+and the muxer (a short break, a new TS: receivers see a discontinuity).
+
+**Symbol rates.** The front end offers the standard QO-100 rates (integer
+S/s): 33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000,
+2000000. The DAC runs at 12 MS/s; the core supports *sps* = 12 MS/s /
+symbol rate samples per symbol when *sps* <= 64 (the RRC alone) or *sps* =
+P x R with P <= 64 and R 2..32 (RRC x CIC, the largest P). A requested
+rate runs at the nearest supported *sps* within 0.5 % (searching outwards
+when the nearest one is not supported), the receive slots' rule:
+
+| requested | sps | P x R | exact rate |
+|---|---|---|---|
+| 33000 | 364 | 52 x 7 | 32967.03 |
+| 66000 | 182 | 26 x 7 | 65934.07 |
+| 125000 | 96 | 48 x 2 | 125000 |
+| 250000 | 48 | 48 x 1 | 250000 |
+| 333000 | 36 | 36 x 1 | 333333.33 |
+| 500000 | 24 | | 500000 |
+| 1000000 | 12 | | 1000000 |
+| 1500000 | 8 | | 1500000 |
+| 2000000 | 6 | | 2000000 |
+
+The status and the plan report the exact rate (`sym_rate`) and the
+requested one (`sym_rate_config`). A receive slot given the same requested
+rate (e.g. 33000) runs at the same exact rate (decimation 182 = sps / 2).
+
+`GET /api/tx/0/status`: the latest `tx.status`. `POST /api/tx/0/off`
+(admin): off at once, returns the slot object.
+
+`GET /api/tx/plan` (user): the plan (7.4) of the current configuration,
+or of the query's `sym_rate`, `modcod`, `pilots`, `rolloff`, `audio_bps`,
+`audio_codec` (e.g. `/api/tx/plan?sym_rate=125000&modcod=qpsk1/2`).
+`GET /api/tx/plan/table` (same query): the plan for every standard rate,
+fastest first (the front end's table).
+
+### 7.3 The uplink WebSocket `/ws/tx`
+
+A dedicated WebSocket (authentication as `/ws`; `403` below admin), so
+that the heavy upstream media and the TX control stay off `/ws` and the
+heartbeat belongs to the connection that sends the media. The first
+message is
+
+```json
+{"type": "tx.hello", "protocol": 1, "protocol_minor": 2, "server": "plutosatd 0.1.0", "role": "admin", "client": 9,
+ "slot": { ... GET /api/tx/0 ... }}
+```
+
+Client -> server (replies carry `request` = the request's type and
+`request_id` = its `id`; errors are `{"type": "error", "code", "message",
+"request", "id"}` with the codes `invalid`, `busy`, `not_armed`,
+`not_confirmed`, `not_controller`, `unavailable`, `hardware`, `radio`):
+
+```json
+{"type": "tx.stream", "id": 1, "video": {"codec": "h265", "description": null},
+                               "audio": {"codec": "opus", "sample_rate": 48000, "channels": 2, "description": null}}
+{"type": "tx.arm", "id": 2}                      // -> tx.armed {"nonce", "expires_in", "summary"}
+{"type": "tx.on_air", "id": 3, "confirm": "<nonce>"}   // -> tx.ok {"state": "on_air"}
+{"type": "tx.heartbeat"}                         // every 0.5-1 s (no reply)
+{"type": "tx.release", "id": 4}                  // -> tx.ok {"state": "armed"}
+{"type": "tx.off", "id": 5}                      // -> tx.ok {"state": "off"}
+{"type": "ping", "id": 6}                        // -> pong (as /ws)
+```
+
+* `tx.stream` declares the codecs (before arming, or by the controller;
+  again when they change: a change of codec on air restarts the muxer).
+  `description` (base64) is the WebCodecs `decoderConfig.description` when
+  the encoder gives one: avcC / hvcC (then length-prefixed NAL units are
+  converted to Annex B, the parameter sets put in band before each key
+  frame), av1C (the sequence header added to key frames that lack it),
+  the AAC AudioSpecificConfig (raw AAC frames get an ADTS header). The
+  simplest encoder settings need none of that: `avc: {format: "annexb"}`,
+  `hevc: {format: "annexb"}`, AV1 as it comes (low-overhead OBUs; a
+  temporal delimiter is added), Opus, `aac: {format: "adts"}`.
+* Media from a connection that is not the controller are discarded (one
+  `not_controller` error); media while armed are counted
+  (`uplink.not_on_air`) and discarded.
+
+**Binary uplink messages** (client -> server), the common header of 3.4
+with the uplink fields; little-endian, header length H = 32:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | u8 | version = 1 |
+| 1 | u8 | kind: 16 video access unit, 17 audio frame |
+| 2 | u8 | TX slot (0) |
+| 3 | u8 | flags: bit 0 key frame (video; set it on WebCodecs `type == "key"`) |
+| 4 | u16 | header length H (32; the payload starts at H) |
+| 6 | u16 | codec id (3.4: 1 H.264, 2 H.265, 3 AV1, 16 AAC, 19 Opus; 0 = as declared) |
+| 8 | u32 | sequence number, per kind, +1 per message (gaps are counted: `uplink.seq_gaps`) |
+| 12 | u32 | reserved (0) |
+| 16 | i64 | capture time stamp, µs: the `EncodedVideoChunk` / `EncodedAudioChunk` `timestamp` (any clock of the client, the same for audio and video) |
+| 24 | u32 | duration, µs (the chunk's `duration`; 0 = unknown) |
+| 28 | u32 | reserved (0) |
+
+Payload: video: one access unit (Annex B, or what the description says);
+audio: one Opus packet or one AAC frame (ADTS, or raw with the
+description).
+
+Server -> client on `/ws/tx`: `tx.status` (5 Hz, "latest only" like the
+status streams), `tx.state`, `tx.rate` (the plan of 7.4 with `"type":
+"tx.rate"`: on going on air and on a configuration change: the target bit
+rates for the encoders), `tx.keyframe` (`{"type": "tx.keyframe", "slot":
+0}`: encode the next frame as a key frame, `encoder.encode(frame,
+{keyFrame: true})`; sent on going on air and after video was dropped, at
+most every 0.5 s), the replies.
+
+**Time stamps.** The daemon maps the capture clock to its own monotonic
+clock with one offset per uplink: the smallest (arrival - capture) seen,
+followed downwards by at most 2 ms per access unit (so the timeline stays
+smooth; restarted when the client's clock jumps by more than 10 s). Audio
+and video keep their relative timing. The mux clock (PCR) is the
+daemon's monotonic clock from the moment the core was enabled, kept on
+the air time across dummy PLFRAMEs; an access unit's PTS = DTS = its
+mapped capture time + `delay_ms` (no B-frames: WebCodecs realtime
+encoders make none). The 33-bit PTS wrap (26.5 h) is far beyond
+`timeout_s`.
+
+**Rate control.** The browser should encode at the plan's `video_bps`
+(constant bit rate, `bitrateMode: "constant"`, `latencyMode: "realtime"`)
+and `audio_bps`. The mux queue is bounded at `queue_max_ms` of channel
+time plus 2 frames (the muxer takes a frame's worth at a time, so the
+queue swings by a frame): a video access unit that does not fit is
+dropped, and so is every following one up to the next key frame (a key
+frame is taken when the queue is at most half full even if it overshoots,
+so a large key frame cannot lock the stream out); the client gets
+`tx.keyframe`. Audio is never dropped for video; only when the queue is
+completely backed up (twice the bound) is the queued video removed first,
+then the oldest audio. Without input the muxer sends null packets (and
+PCR / PSI), so the carrier stays up; if the TX thread falls behind, the
+core sends dummy PLFRAMEs.
+
+### 7.4 The plan
+
+`GET /api/tx/plan`, `tx.rate`, `GET /api/tx/0` `plan`:
+
+```json
+{
+  "sym_rate": 1000000.0, "sym_rate_config": 1000000, "sps": 12, "modcod": "qpsk2/3", "pilots": false,
+  "frame_ms": 32.49,
+  "ts_capacity_bps": 1322253,        // the TS rate the channel carries (the muxer runs at exactly this)
+  "table_capacity_bps": 1324715,     // Kbch x Rs / PLFRAME symbols (the table's figure)
+  "video_bps": 1112598,              // target of the video encoder (elementary stream)
+  "audio_bps": 32000, "audio_codec": "opus",
+  "overhead": {"psi_bps": 45120, "pcr_bps": 2133, "audio_ts_bps": 55583, "video_pes_bps": 21661, "ts_header_pct": 2.13, "margin": 0.05},
+  "mux": {"psi_interval_ms": 100.0, "pcr_interval_ms": 30.0, "audio_pes_ms": 40.0, "delay_ms": 220.0, "queue_max_ms": 465.0, "max_queued_frames": 2},
+  "recommended": {"width": 960, "height": 540, "fps": 25.0, "keyint_s": 2.0, "keyint_frames": 50, "opus_bps": 32000, "opus_frame_ms": 20.0,
+                  "table_row_sym_rate": 1000000}
+}
+```
+
+**TS capacity.** A PLFRAME carries one BBFRAME of Kbch bits, of which
+the 80-bit BBHEADER is not TS:
+
+  TS capacity = Rs x (Kbch - 80) / S, with S = 32490 symbols per PLFRAME
+  (33282 with pilots), Kbch the BBFRAME length of the MODCOD (QPSK 2/3:
+  43040).
+
+The default MODCOD is **QPSK 2/3, pilots off**: the plan's table figures
+are Rs x Kbch / 32490 at the nominal rates (2 MS/s: 2.65 Mbit/s; 1 MS/s:
+1.32; 500 k: 662 k; 333 k: 441 k; 250 k: 331 k; 125 k: 166 k; 66.7 k:
+88 k; 33.3 k: 44 k); the exact TS rate is 80 / 43040 = 0.19 % less (and
+follows the exact symbol rate).
+
+**Overhead and target.** The muxer sends PAT, PMT and SDT together every
+`psi_interval_ms` = 3 x 1504 bit / (5 % of the capacity), between 100 ms
+and 1 s (at 33 kS/s: 1 s, beyond the 0.5 s of TR 101 290 for PAT / PMT;
+DATV receivers do not mind); a PCR every `pcr_interval_ms` = max(30 ms,
+3 packets) (in the video packets' adaptation field: 8 bytes; a PCR-only
+packet when there is no video to send). Audio frames are gathered into PES
+of `audio_pes_ms` (about 500 bytes of payload: 20..500 ms, at most 100 ms
+from 300 kbit/s and 40 ms from 600 kbit/s of capacity), each with its PES
+header and the stuffing of its last packet (~92 bytes on average); Opus
+frames carry a 3-byte TS control header. Then
+
+  video_bps = ((capacity - psi_bps - pcr_bps - audio_ts_bps) x (1 - margin)
+               - video_pes_bps) x 184 / 188
+
+with audio_ts_bps = (audio_bps / 8 + 3 x Opus frames/s + 106 / PES
+duration) x 8 x 188 / 184 and video_pes_bps = 106 x 8 x fps x 188 / 184.
+
+**Delays.** `max_queued_frames` = max(2, ceil(`inflight_ms` / frame)).
+`delay_ms` = max(`mux_delay_ms`, (`max_queued_frames` + 2) x frame + 50
+ms + `audio_pes_ms`): the frames waiting for air, the frame on air and
+its decoding, the audio gathering:
+
+| requested rate | 2 M | 1.5 M | 1 M | 500 k | 333 k | 250 k | 125 k | 66 k | 33 k |
+|---|---|---|---|---|---|---|---|---|---|
+| TS capacity, bit/s | 2644506 | 1983380 | 1322253 | 661127 | 440751 | 330563 | 165282 | 87182 | 43591 |
+| target video, bit/s | 2342012 | 1727305 | 1112598 | 509108 | 338944 | 245856 | 112486 | 53038 | 19384 |
+| PSI interval, ms | 100 | 100 | 100 | 137 | 205 | 273 | 546 | 1000 | 1000 |
+| PCR interval, ms | 30 | 30 | 30 | 30 | 30 | 30 | 30 | 52 | 104 |
+| audio PES, ms | 40 | 40 | 40 | 40 | 100 | 100 | 250 | 333 | 500 |
+| delay, ms | 200 | 200 | 220 | 350 | 540 | 670 | 1340 | 2354 | 4492 |
+| queue bound, ms | 432 | 443 | 465 | 530 | 595 | 660 | 920 | 1386 | 2371 |
+
+(QPSK 2/3, the table's Opus rate; a PLFRAME lasts 16 ms at 2 MS/s, 1 s
+at 33 kS/s.) `tx.status.mux.late_aus`
+counts access units whose last byte left after their DTS (a large key
+frame, a stall): raise `mux_delay_ms` if it grows.
+
+**The default video table** (`recommended`): the row whose capacity (at
+QPSK 2/3 and the row's exact rate) is the largest that fits the actual
+capacity, so another MODCOD picks the row of its capacity (2 MS/s at QPSK
+1/4, 0.98 Mbit/s: the 500 kS/s row):
+
+| Symbol rate | TS capacity (table) | Video | fps | Key frame interval | Opus | Opus frame |
+|---|---|---|---|---|---|---|
+| 2 MS/s | 2.65 Mbps | 1280x720 | 25 | 2 s | 32 kbps | 20 ms |
+| 1.5 MS/s (added) | 1.99 Mbps | 1280x720 | 25 | 2 s | 32 kbps | 20 ms |
+| 1 MS/s | 1.32 | 960x540 | 25 | 2 s | 32 | 20 ms |
+| 500k | 662 kbps | 640x360 | 25 | 2 s | 32 | 20 ms |
+| 333k | 441 | 640x360 | 20 | 2 s | 24 | 40 ms |
+| 250k | 331 | 640x360 | 15 | 3 s | 24 | 40 ms |
+| 125k | 166 | 426x240 | 15 | 3 s | 16 | 60 ms |
+| 66.7k | 88 | 426x240 | 10 | 4 s | 12 | 60 ms |
+| 33.3k | 44 | 320x180 | 8 | 4 s | 8 | 60 ms |
+
+### 7.5 `tx.status`
+
+5 Hz while armed / on air (1 Hz off) on `tx0.status` and to the
+controller:
+
+```json
+{
+  "type": "tx.status", "slot": 0, "time": 1730730000.1, "available": true,
+  "state": "on_air", "controller": 9, "reason": "on air", "carrier_only": false, "error": null,
+  "freq_hz": 2405500000, "tx_lo_hz": 2404250000, "offset_hz": 1250000,
+  "sym_rate": 1000000.0, "sym_rate_config": 1000000, "sps": {"total": 12, "rrc": 12, "cic": 1, "text": "12 x 1"},
+  "modcod": "qpsk2/3", "pilots": false, "rolloff": 0.35, "gold": 0, "atten_db": 30,
+  "radio": {"tx_lo_hz": 2404250000, "atten_db": 30, "dac_rate_hz": 12000000},   // read back from the AD9363
+  "on_air_s": 12.4, "timeout_left_s": 887.6, "heartbeat_age_s": 0.31,
+  "frames": {"data": 380, "dummy": 1, "len_errors": 0, "hdr_errors": 0, "underruns": 0, "fifo_level": 32400,
+             "fifo_frames": 1, "in_flight": 2, "built": 382, "rate": 30.8, "frame_ms": 32.49},
+  "rates": {"ts_capacity_bps": 1322253, "ts_out_bps": 1322100, "ts_useful_bps": 1250000, "null_pct": 5.4,
+            "in_bps": 1150000, "video_bps": 1090000, "audio_bps": 32000,
+            "target_video_bps": 1112598, "target_audio_bps": 32000},
+  "mux": {"queue_bytes": 2100, "queue_items": 3, "queue_ms": 12.7, "queue_max_ms": 400, "delay_ms": 220,
+          "psi_interval_ms": 100, "pcr_interval_ms": 30, "audio_pes_ms": 40,
+          "ts_packets": 11826, "null_packets": 640, "skipped_packets": 0,
+          "video_aus": 299, "audio_pes": 301, "late_aus": 0, "late_video": 0,
+          "codecs": {"video": "h265", "audio": "opus"}},
+  "uplink": {"video_in": 299, "audio_in": 600, "bytes_in": 365327, "video_accepted": 299, "video_bytes": 288948,
+             "audio_bytes": 76379, "video_dropped": 0, "video_skipped": 0, "audio_dropped": 0, "keyframe_requests": 1,
+             "not_on_air": 0, "stale": 0, "bad": 0, "clock_resets": 0, "seq_gaps": 0},
+  "latency": {"queue_wait_ms": 26.0, "queue_wait_max_ms": 72.2, "air_wait_ms": 64.8, "daemon_to_air_ms": 107.0},
+  "cpu_pct": 6.1
+}
+```
+
+* `frames`: the core's counters since it was (re)started: data and dummy
+  PLFRAMEs, length / header errors, DAC underruns, the FECFRAME buffer
+  level (symbols) and frames waiting, BBFRAMEs submitted but not yet on
+  air (`in_flight`), the data frame rate.
+* `rates` (1 s window): TS to the core (`ts_out_bps`, equal to the
+  capacity while no dummy frames are sent) and its non-null part, the
+  media bit rate arriving (`in_bps`) and taken into the mux
+  (`video_bps`, `audio_bps`: elementary stream), the targets.
+* `mux`: the queue (`queue_ms` in channel time), the delays in force, the
+  muxer's counters (`skipped_packets`: mux time skipped for dummy frames),
+  `late_aus`.
+* `uplink`: what came and what was dropped (`video_dropped`: overshoot;
+  `video_skipped`: waiting for the key frame after a drop; `stale`:
+  captured too long before the transmission began).
+* `latency`: arrival -> into the muxer (`queue_wait_ms`), BBFRAME built ->
+  its start on air (`air_wait_ms`), and their sum + half a frame
+  (`daemon_to_air_ms`). Glass to air = the browser's capture + encode
+  time + the uplink network + `daemon_to_air_ms` (+ the access unit's own
+  air time, size / capacity).
+* `cpu_pct`: the TX thread, % of one A9 core.
+
+### 7.6 Watching the own transmission
+
+* **The downlink**: configure `rx0` to the transmission (same
+  `sym_rate` value, MODCOD, `offset_hz` = where the downlink lands in the
+  RX band) and start it; TX and RX run concurrently. On the board with the
+  AD9363 digital loopback (debugfs `loopback` = 1) the RX sees the TX
+  baseband: `rx0.offset_hz` = `tx.offset_hz`.
+* **The preview** (`tx0.video`, `tx0.audio`): the TS being sent,
+  demultiplexed by the same code as a receive slot (the M3 AU path: kinds
+  1 and 2 with source 128, the discontinuity and epoch rules, a
+  `tx.media` message like `rx.media`). It shows exactly what is on air
+  (what was dropped is missing), costs nothing while nobody subscribes, and
+  needs no receiver.
+* **`--sim`**: the simulated TX core consumes the DMA at the symbol rate
+  and loops its signal into the simulated receiver: while on air, `rx0`
+  receives the transmission (when tuned to its rate, MODCOD, Gold code and
+  `offset_hz` = `tx.offset_hz`) instead of the simulated test signal, so
+  the front end sees its own transmission end to end.
+
+### 7.7 Measured
+
+(see below)
 
 ---
 
@@ -1082,4 +1517,28 @@ spectrum thread's 9.8 %).
     null packets for as long as the slot had run before (no service, no
     media until a daemon restart): its TS file pacing restarted its clock
     with every core restart.
-
+* v1.2 (2026-11-04), DATV transmit (M5) and fixes. Additions only:
+  * section 7: the TX slot (`/api/tx`, `/api/tx/0`, `/api/tx/0/config`,
+    `/api/tx/0/status`, `/api/tx/0/off`, `/api/tx/plan`,
+    `/api/tx/plan/table`), states off / armed / on air with the
+    confirmation nonce, heartbeat, hard timeout, the carrier-only tone;
+    the uplink WebSocket `/ws/tx` (`tx.stream`, `tx.arm`, `tx.on_air`,
+    `tx.release`, `tx.off`, `tx.heartbeat`; `tx.hello`, `tx.armed`,
+    `tx.ok`, `tx.status`, `tx.rate`, `tx.keyframe`, `tx.state`) with the
+    binary uplink kinds 16 (video) and 17 (audio); streams `tx0.status`,
+    `tx0.video`, `tx0.audio` (the preview, source 128) on `/ws`;
+    `tx.state`, `tx.config` to every client; the TX symbol rates (the
+    standard QO-100 list, snapped to the nearest supported samples per
+    symbol); the plan (TS capacity formula, overhead, target bit rates,
+    the default video table); `/api/info` `tx_slots`, `tx_sym_rates`;
+    `/api/stats` `tx`; config `[tx]`;
+  * narrowband audio has its own real-time queue per client (3.5): it no
+    longer waits behind queued DATV video;
+  * `nb.sessions` to every client on session changes; an optional session
+    `name` (`nb.open` / `nb.set`, session objects); `nb.smeter_cal_db`
+    (default -24, `PUT /api/nb`);
+  * `GET /cert.pem`, `/cert.crt`: the HTTPS certificate (also on
+    `redirect_listen`);
+  * receive slots: on RX cores >= 1.2 the timing integrator starts at the
+    requested rate (section 2, symbol rates);
+  * removed a duplicated table fragment in 6.6.
