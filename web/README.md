@@ -391,8 +391,11 @@ messages.
 ## FT8 / FT4 decoding
 
 The browser decodes the foreground user's receiver (this browser's
-narrowband session); the board will decode one background channel on its
-ARM (a daemon feature, not this page).
+narrowband session); the daemon can also decode one background channel on
+the board's ARM (`docs/api.md` 6.5, set up by an admin over the REST
+API). While this browser's decoder is off, the decodes card shows the
+daemon's decodes instead (the `ft8` WebSocket stream; nothing if its
+decoder is not running).
 
 * **On / off.** "Decode: Off · FT8 · FT4" in the receiver card (kept in the
   browser). Turning it on switches the receiver to USB if it was in LSB or

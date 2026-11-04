@@ -1,5 +1,5 @@
 //! Allocation of the user channels (nbiq 0..3) to their owners: the users'
-//! narrowband sessions and, later, background decoders (FT8 / FT4) that
+//! narrowband sessions and background decoders (the FT8 / FT4 decoder) that
 //! take one of the same channels. Every owner holds at most one channel;
 //! the lowest free channel is given out; a request when all are taken fails
 //! with [`NoFreeChannel`].
@@ -12,7 +12,7 @@ use serde::Serialize;
 pub enum Owner {
     /// A user's narrowband session.
     Session { id: u32 },
-    /// A background task (e.g. "ft8"); none in this milestone.
+    /// A background task ("ft8": the FT8 / FT4 decoder).
     Background { name: String },
 }
 
