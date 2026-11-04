@@ -748,8 +748,12 @@ pub struct MuxConfig {
     /// Decode time of the first access unit after its arrival, ms: the
     /// muxer maps the input timestamps so that DTS = arrival PCR + delay.
     pub delay_ms: f64,
-    /// Service and provider name for the SDT (None: no SDT).
+    /// (provider, service name) for the SDT (None: no SDT).
     pub service: Option<(String, String)>,
+    /// Audio channels, for the Opus channel configuration descriptor of
+    /// the PMT (DVB extension descriptor 0x7F, tag 0x80, as ffmpeg writes
+    /// it; 0 = none).
+    pub audio_channels: u8,
 }
 
 impl Default for MuxConfig {
@@ -765,6 +769,7 @@ impl Default for MuxConfig {
             pcr_interval_ms: 30.0,
             delay_ms: 500.0,
             service: None,
+            audio_channels: 2,
         }
     }
 }
@@ -802,7 +807,11 @@ impl Muxer {
         let mut es = Vec::new();
         for (pid, codec) in [cfg.video, cfg.audio].into_iter().flatten() {
             let (st, reg) = codec.stream_type();
-            let descriptors = reg.map(|r| [vec![0x05, 4], r.to_vec()].concat()).unwrap_or_default();
+            let mut descriptors = reg.map(|r| [vec![0x05, 4], r.to_vec()].concat()).unwrap_or_default();
+            if codec == Codec::Opus && cfg.audio_channels > 0 {
+                // DVB extension descriptor, tag 0x80: channel_config_code
+                descriptors.extend_from_slice(&[0x7F, 2, 0x80, cfg.audio_channels.min(8)]);
+            }
             es.push(EsInfo { stream_type: st, pid, codec, descriptors });
             streams.push(MuxStream { pid, codec, cc: 0, queue: VecDeque::new(), pos: 0 });
         }
@@ -846,6 +855,25 @@ impl Muxer {
     /// Current time of the mux clock, 90 kHz.
     pub fn now_90k(&self) -> u64 {
         self.pcr_at_byte(self.packets * TS_LEN as u64) / 300
+    }
+
+    /// Advance the mux clock by `n` packet times without output (the
+    /// transmitter sent dummy PLFRAMEs instead: the PCRs keep following the
+    /// air time). Continuity counters are not touched.
+    pub fn skip_packets(&mut self, n: u64) {
+        self.packets += n;
+    }
+
+    /// Map the input timestamps with this offset (90 kHz units) instead of
+    /// the one the first access unit would set: with 0 the timestamps given
+    /// are mux-clock time (DTS = PCR at which the AU must be decoded).
+    pub fn set_ts_offset(&mut self, off: i64) {
+        self.offset = Some(off);
+    }
+
+    /// The muxer's configuration.
+    pub fn config(&self) -> &MuxConfig {
+        &self.cfg
     }
 
     /// Bytes waiting (all streams).
@@ -999,6 +1027,23 @@ impl Muxer {
     }
 }
 
+/// One Opus packet as an access unit of an Opus PES in TS (the Opus TS
+/// mapping ffmpeg and the receivers use): `opus_control_header` (0x7FE, no trim, no
+/// extension) and `au_size` in 0xFF-continued bytes, then the packet.
+/// Several may be concatenated in one PES.
+pub fn opus_ts_au(packet: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(packet.len() + 3 + packet.len() / 255);
+    v.extend_from_slice(&[0x7F, 0xE0]);
+    let mut n = packet.len();
+    while n >= 255 {
+        v.push(0xFF);
+        n -= 255;
+    }
+    v.push(n as u8);
+    v.extend_from_slice(packet);
+    v
+}
+
 fn write_pcr(b: &mut [u8], pcr: u64) {
     let base = (pcr / 300) & TS_MASK;
     let ext = pcr % 300;
@@ -1140,6 +1185,40 @@ mod tests {
         assert!(pat.windows(2).all(|w| ((w[1] - w[0]) as f64 * 1504.0 / 1e6 - 0.1).abs() < 0.002));
         assert!(mux.nulls > 4000);
         assert_eq!(ts.len(), 5000 * TS_LEN);
+    }
+
+    #[test]
+    fn skip_keeps_pcr_on_air_time_and_opus_au() {
+        let mut mux = Muxer::new(MuxConfig { rate_bps: 1e6, audio: Some((0x101, Codec::Opus)), audio_channels: 1, ..Default::default() });
+        mux.set_ts_offset(0);
+        let mut ts = Vec::new();
+        mux.fill(100, &mut ts);
+        mux.skip_packets(50);
+        mux.push_video(&fake_au(0, true), 30_000, None, true);
+        mux.fill(200, &mut ts);
+        let mut pcrs = vec![];
+        for (k, p) in ts.chunks_exact(TS_LEN).enumerate() {
+            if let Some(pcr) = Packet::parse(p).unwrap().af.and_then(|a| a.pcr) {
+                let pos = if k >= 100 { k + 50 } else { k };
+                assert_eq!(pcr, ((pos * TS_LEN + 10) as u128 * 8 * 27_000_000 / 1_000_000) as u64);
+                pcrs.push(pcr);
+            }
+        }
+        assert!(pcrs.len() > 5);
+        let mut d = Demux::new();
+        let mut got = vec![];
+        for p in ts.chunks_exact(TS_LEN) {
+            d.push(p, &mut |au| got.push(au));
+        }
+        d.flush(&mut |au| got.push(au));
+        assert_eq!(d.stats.cc_errors, 0);
+        assert_eq!(got[0].pts, Some(30_000), "offset 0: the timestamps as given");
+        let es = &d.pmt.as_ref().unwrap().streams[1];
+        assert_eq!(es.codec, Codec::Opus);
+        assert!(es.descriptors.windows(4).any(|w| w == [0x7F, 2, 0x80, 1]));
+        let a = opus_ts_au(&[0xFC; 300]);
+        assert_eq!(&a[..4], &[0x7F, 0xE0, 0xFF, 45]);
+        assert_eq!(a.len(), 304);
     }
 
     #[test]
