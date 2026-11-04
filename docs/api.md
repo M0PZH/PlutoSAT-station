@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.4)
+# plutosatd API (protocol version 1.5)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -212,6 +212,11 @@ Slot configuration (`config`), all fields optional on `PUT`:
     "pls": true,             // take hints from the RX core's PLS decoder (core >= 1.2), section 4
     "pls_count": 3           // PLS decodes that count as a detection (dvbs2-rx --detect-count), 1..100
   },
+  "watchdog": {              // fixed MODCOD: restart on a false lock of the frame sync (section 4, 1.5)
+    "enabled": true,
+    "frames": 12,            // frames of lock without a decoded frame or PLS header, 2..1000
+    "min_s": 0.5             // the timeout is at least this long, 0..600 s
+  },
   "auto_start": false        // start this slot when the daemon starts
 }
 ```
@@ -400,7 +405,7 @@ audio and meter messages to that client without subscribing.
 `hello` (first message after the upgrade):
 
 ```json
-{"type": "hello", "protocol": 1, "protocol_minor": 3, "server": "plutosatd 0.1.0", "role": "user",
+{"type": "hello", "protocol": 1, "protocol_minor": 5, "server": "plutosatd 0.1.0", "role": "user",
  "client": 7,
  "streams": ["rx0.status", "rx0.constellation", "rx0.video", "rx0.audio",
              "rx1.status", ..., "spectrum", "nb.spectrum", "nb.zoom", "radio", "events", ..., "ft8"]}
@@ -460,7 +465,7 @@ request's type) and `id` (the request's `id`, null without one).
     "frames": 1234, "ldpc_frames": 1230, "ldpc_failed": 2,
     "bch_corrected": 15, "bch_failed": 1, "pkt_dropped": 0,
     "fs_found": 3, "fs_flywheel": 12, "fs_lost": 1,
-    "carrier_acq": 2, "false_lock": 0, "retype": 0, "overflows": 0,
+    "carrier_acq": 2, "false_lock": 0, "retype": 0, "overflows": 0, "watchdog": 0,
     "bad": 1, "lost": 0, "crc_errors": 0, "ts_packets": 330000,
     "ts_cc_errors": 0, "discontinuities": 2, "udp_datagrams": 47140, "udp_errors": 0
   },
@@ -468,6 +473,17 @@ request's type) and `id` (the request's `id`, null without one).
   "error": null                    // text when state is "error"
 }
 ```
+
+`counters`: `frames` .. `overflows` are the RX core's own counters, summed
+over the core restarts of the run (each restart clears them in the core);
+`carrier_acq` its carrier frequency acquisitions, `false_lock` the carrier
+loop's 1/1476 false-lock corrections (pilots on; the core's
+`CARRIER_ACQ[31:16]`), `retype` the frame types changed by its coherent
+decision. `watchdog` (1.5) counts the daemon's restarts of the core on a
+suspected false lock of the frame sync (frame sync locked, frames failing,
+no PLS header decoded): the fixed-MODCOD watchdog's and the scan's
+restarts in place (section 4). `bad` .. `udp_errors` are the daemon's
+(deframer, TS, UDP).
 
 `pls` (RX cores >= 1.2; `null` on older ones): what the PLHEADERs of the
 received frames say, whatever MODCOD the receiver is set to. Counters
@@ -867,6 +883,85 @@ pass; earlier measurements on core 1.2 at 500 kS/s: qpsk1/4 pilots
 1.5-1.6 s, qpsk9/10 pilots 1.5-1.7 s, qpsk2/3 0.2-0.5 s.)
 
 `scan.pls: false`, or a core < 1.2, gives the 22-hypothesis scan above.
+
+**False locks** (1.5). With nearly identical consecutive PLFRAMEs (a TS
+of null packets, PSI and PCR) RX core 1.3 often acquires wrongly after a
+restart: the frame sync reports `locked` within 2-3 frames, every frame
+fails (LDPC / BCH) and the PLS decoder decodes no header, for seconds
+(`state` stays `acquiring`). Another restart has the usual chance of
+acquiring right, so the daemon restarts the core (a full restart, as on a
+configuration change) when it sees that signature; `counters.watchdog`
+counts the restarts:
+
+* Fixed MODCOD (`watchdog`, slot configuration): after the frame sync has
+  been locked for `max(watchdog.frames x T_frame, watchdog.min_s)`
+  (default 12 frames, at least 0.5 s: 0.5 s at 1 MS/s, 1.2 s at 333 kS/s,
+  12 s at 33 kS/s) with at least half as many failed frames, no frame that
+  decodes and (core >= 1.2) no confident PLS decode of the loaded code
+  (MODCOD and pilots). A decode of the loaded code only defers the restart,
+  for up to 6 timeouts without a decoded frame: a false lock reads the same
+  wrong symbols in every frame and may decode them consistently as some
+  code (seen on the board with qpsk9/10 pilots loaded: `8psk3/5`,
+  `reserved31`, qpsk9/10 without pilots, and qpsk5/6 pilots for 9.6 s).
+  Decodes of other codes count for nothing: a transmitter on another code
+  rate gets restarts that do not help but cost nothing either (the slot
+  could not decode it anyway; `pls.data` names its code). On the board
+  most right acquisitions decode their first header 0.1-0.4 s after the
+  start (a slow tail up to about 0.9 s) and their first frame at most
+  1.7 s after the first header; a locked signal that fades keeps decoding
+  its headers far below the threshold of its frames, so a fade restarts
+  the core only after 6 timeouts without a frame (one that takes the
+  headers too while the frame sync flywheels costs a re-acquisition when
+  the signal is back). Without the PLS decoder only decoded frames count,
+  with twice the timeout. A run of restarts without a decoded frame in
+  between (the frame sync locking on noise, on another code rate, on a
+  signal it cannot decode) doubles the timeout from the 6th restart on, up
+  to 8 x. Event (once per run of restarts): `false lock suspected: frame
+  sync locked 0.6 s without a decoded frame or PLS header: restarting the
+  receiver`.
+* MODCOD auto (PLS decoder): the scan owns the restarts. A hint that ends
+  its dwell unconfirmed with the signature (frame sync locked,
+  `fail_frames` failed frames, no PLS decode of a QPSK code with its
+  pilots since it was loaded) is restarted in place, up to 4 times in a
+  row (each counts as one of its
+  8 tries), instead of going back to the interrupted hypothesis (which,
+  with the same pilots, tends to lock falsely too). While lost, the found
+  code with the signature is restarted in place once before its pilots
+  are flipped. Event per restart: `false lock suspected: frame sync locked
+  without a decoded frame or PLS header: restarting qpsk1/4 pilots`.
+
+Measured on pluto2 (2026-11-04, RX core 0x0001_0300, digital loopback,
+tx0 sending null packets; `examples/scanclient.rs`, the time from the
+start to an `rx.status` locked on the transmitted code, a trial without a
+lock within 25 s counted as 25 s), before (03de2cf) and with the
+watchdog:
+
+| case | starts | before: median / mean / max | with: median / mean / max | restarts |
+|---|---|---|---|---|
+| fixed qpsk9/10 pilots, 1 MS/s | 20 / 20 | 0.86 / 2.29 / 12.5 s | 1.07 / 1.04 / 3.9 s | 15 |
+| fixed qpsk1/4 pilots, 1 MS/s | 20 / 20 | 0.46 / 0.65 / 3.2 s | 0.45 / 0.70 / 2.5 s | 4 |
+| fixed qpsk9/10 pilots, 333 kS/s | 20 / 20 | 0.76 / 4.30 / > 25 s (1 not locked) | 0.78 / 1.66 / 6.6 s | 11 |
+| auto, qpsk9/10 pilots, 1 MS/s | 10 / 20 | 1.76 / 2.45 / 6.1 s | 1.77 / 1.93 / 4.3 s | 24 |
+| auto, qpsk1/4 pilots, 1 MS/s | 10 / 20 | 1.87 / 1.82 / 2.9 s | 1.58 / 1.81 / 3.9 s | 9 |
+| auto, qpsk9/10 pilots, 333 kS/s | 8 / 8 | 9.1 / 8.9 / 17.6 s | 2.6 / 4.4 / 9.4 s | 0 |
+| auto, qpsk1/4 pilots, 333 kS/s | 8 / 8 | 10.8 / 13.0 / > 25 s (2 not locked) | 3.7 / 5.3 / 12.1 s | 9 |
+
+(Earlier runs of the same fixed cases before: qpsk9/10 pilots up to
+19.6 s and once not within 30 s, qpsk1/4 pilots over 8 s in 2 of 10. The
+medians move with the luck of the first acquisition; the watchdog cuts
+the tail. Auto at 1 MS/s: 10 of the 20 starts with a test build whose
+signature counted any PLS decode.) With `plutosat tx -i prbs` (every
+frame different) fixed qpsk9/10 pilots and qpsk1/4 pilots locked in
+0.25 s (max 0.66 s, 20 starts) without a restart. On a good signal,
+locked: no restart and no loss of lock in the 3 s after each of the 60
+fixed starts above and the 20 PRBS starts, nor in 8 x 120 s (null
+packets: qpsk9/10 pilots, qpsk2/3 and qpsk1/4 without pilots); none in
+160 further holds with the test builds either. What remains is the
+core's own runs of false acquisitions (a test build needed 5 restarts in
+a row once, 8.2 s at 333 kS/s), and in the scan the time to the first
+hint: the scan's own steps with the right pilots lock falsely as well and
+then decode no header that names the code (at 333 kS/s up to 7.6 s
+before the first hint).
 
 ---
 
@@ -2014,3 +2109,19 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     core 1.3 at 1 MS/s: start to lock median 0.45 s (was 0.55 s), from
     a null-packet TS 1.05 s (was 2.5 s, up to 29 s), a switch of the
     transmitter's pilots 0.9 s (was 6.6 s).
+* v1.5 (2026-11-04), RX false locks. Additions only:
+  * slot configuration `watchdog` (`enabled`, `frames`, `min_s`; 2,
+    section 4): a fixed-MODCOD slot restarts the RX core when the frame
+    sync is locked without a decoded frame or a PLS decode of the loaded
+    code for `max(12 frames, 0.5 s)` (RX core 1.3's false lock on nearly
+    identical frames, e.g. a TS of null packets); event `false lock
+    suspected: ...`;
+  * MODCOD auto: a hint that ends with that signature is restarted in
+    place (up to 4 times in a row) instead of going back to the
+    interrupted hypothesis; while lost the found code is restarted in
+    place once before its pilots flip;
+  * `rx.status` `counters.watchdog` (both kinds of restarts); the
+    `counters` described (`false_lock` is the carrier loop's 1/1476
+    correction count, not this; 3.3). Measured (4): fixed qpsk9/10 pilots
+    at 1 MS/s from null packets mean 2.29 -> 1.04 s, max 12.5 -> 3.9 s;
+    MODCOD auto at 333 kS/s median 9-11 -> 2.6-3.7 s.
