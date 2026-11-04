@@ -161,10 +161,10 @@ try {
       const muteBtn = '.hd-card[data-type="datv-video"] .ham-video-bar button[aria-label="Mute"]';
       await page.click(muteBtn);
       await sleep(600);
-      const m = await page.evaluate(() => { const p = window.plutosat.players.get(0); return { gain: p.gain?.gain.value, clock: p.stats().sync.clock }; });
+      const m = await page.evaluate(() => { const p = window.plutosat.players.get(0); return { gain: p.asp.gain?.gain.value, clock: p.stats().sync.clock }; });
       check('mute: gain 0, audio still the clock', m.gain === 0 && m.clock === 'audio', JSON.stringify(m));
       await page.click('.hd-card[data-type="datv-video"] .ham-video-bar button[aria-label="Unmute"]');
-      check('unmute: gain back to 1', await waitFor(page, () => window.plutosat.players.get(0).gain?.gain.value === 1, null, 2000));
+      check('unmute: gain back to 1', await waitFor(page, () => window.plutosat.players.get(0).asp.gain?.gain.value === 1, null, 2000));
     }
     await page.click('.hd-card[data-type="datv-video"] .ham-video-bar button:has-text("Stats")');
     await sleep(1200);

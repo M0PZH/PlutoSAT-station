@@ -1,31 +1,29 @@
 // DATV player for one receive slot: WebCodecs VideoDecoder and AudioDecoder,
-// an AudioWorklet playout buffer as the master clock, and a canvas. The sync
-// rules, the clocks, the worklet's ring buffer and the PTS helpers come from
-// hamui/media (they started here); this file is the glue: decoders, codec
-// configuration, the decode lead, stats. Feed it the parsed binary messages
-// of rxN.video / rxN.audio and the rx.media JSON.
+// hamui/media's AudioStreamPlayer (an AudioWorklet playout buffer) as the
+// master clock, and a canvas. The sync rules, the clocks, the audio output and
+// the PTS helpers come from hamui/media (they started here); this file is the
+// glue: decoders, codec configuration, the decode lead, stats. Feed it the
+// parsed binary messages of rxN.video / rxN.audio and the rx.media JSON.
 //
 //   const p = new Player(canvas, { serverClock });
 //   p.setMedia(msg);  p.video(frame);  p.audio(frame);
 //   await p.enableAudio();   // from a user gesture (autoplay rules)
-//   p.setVolume(gain);  p.level();  p.stats();  p.destroy();
+//   p.setVolume(volume, muted);  p.level();  p.stats();  p.destroy();
 //
-// The audio output is built from hamui/media's lower-level parts (loadWorklet,
-// AudioClock, JitterEstimator, audioTarget) rather than AudioStreamPlayer:
-// AudioStreamPlayer measures the arrival jitter when decoded PCM is pushed,
-// and this player measures it when the encoded frame arrives (before the
-// decoder, and before audio is held for the next key frame), which is what
-// the buffer target has to cover.
-import {
-  SyncCore, AudioClock, ArrivalClock, VideoQueue, JitterEstimator, backlogPolicy, audioTarget as adaptiveTarget,
-  ticksToUs, usToTicks, PTS_HZ, loadWorklet, PROCESSOR_NAME,
-} from 'hamui/media';
+// The audio buffer target has to cover the arrival jitter of the encoded
+// frames (before the decoder, and before audio is held for the next key
+// frame), so the player notes each audio frame's arrival with
+// AudioStreamPlayer.noteArrival() when it comes in and pushes the decoded PCM
+// with `arrival: false`.
+import { SyncCore, ArrivalClock, VideoQueue, backlogPolicy, AudioStreamPlayer, ticksToUs, usToTicks, PTS_HZ } from 'hamui/media';
 import { CODEC, codecName, videoCodecString, GENERIC_VIDEO_CODEC, isDisposable, parseAdts, adtsToAsc, parseMpegAudio, AAC_RATES } from './codecs.js';
 
 const VIDEO_CODECS = new Set([CODEC.H264, CODEC.H265, CODEC.AV1]);
 const now = () => performance.now() / 1000;
 // decode video this far ahead of its decode time (decoder latency + margin)
 const DECODE_LEAD = 0.25;
+// the user's audio buffer setting, seconds (the video card offers 40..500 ms)
+const clampTarget = (s) => Math.max(0.04, Math.min(0.5, +s || 0.12));
 
 /** What this browser can do, for the support notice. */
 export async function probeSupport() {
@@ -70,21 +68,19 @@ export class Player extends EventTarget {
     this.canvas = canvas;
     this.ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
     this.serverClock = serverClock;
-    this.audioTarget = audioTarget;
+    this.audioTarget = clampTarget(audioTarget);
     this.core = new SyncCore();
-    this.audioClock = new AudioClock();
+    // the audio output and master clock; the user's target is its minimum, arrival jitter raises it
+    this.asp = new AudioStreamPlayer({ target: this.audioTarget });
+    this.asp.addEventListener('statechange', () => this._emit());
     this.arrival = new ArrivalClock();
     this.vq = new VideoQueue();
     this.media = null;
     this.vdec = null; this.vcfg = null; this.vState = 'idle'; this.vMsg = '';
     this.adec = null; this.acfg = null; this.aState = 'off'; this.aMsg = '';
-    this.audioCtx = null; this.node = null; this.gain = null; this.analyser = null; this.gen = 0;
-    this.gainValue = 1;                // volume x mute, applied when the output exists
     this.skipToKey = true;
     this.pendingVideo = [];            // encoded AUs waiting for their decode time
     this.feedSkipToKey = false;
-    this.jitter = new JitterEstimator();
-    this.effTarget = audioTarget;
     this.lastVideoAt = -Infinity;
     this.mediaAt = -Infinity;
     this.timelineAt = 0;
@@ -129,7 +125,7 @@ export class Player extends EventTarget {
       this.vState = 'waiting'; this.vMsg = 'Waiting for a key frame';
       if (vid.codec_string) this._checkVideo(vid.codec_string);
     }
-    if (!aud) { this.aState = this.audioCtx ? 'none' : this.aState === 'off' ? 'off' : 'none'; this.aMsg = m ? 'No audio in this service' : ''; }
+    if (!aud) { this.aState = this.asp.ctx ? 'none' : this.aState === 'off' ? 'off' : 'none'; this.aMsg = m ? 'No audio in this service' : ''; }
     else this._checkAudio(aud);
     this.core.hasAudio = !!aud && this.aState !== 'unsupported';
     this._emit();
@@ -192,7 +188,7 @@ export class Player extends EventTarget {
       this.aState = 'unsupported';
       this.aMsg = `${name} audio is not supported by this browser: video only`;
       this.core.hasAudio = false;
-    } else if (this.aState === 'unsupported' || this.aState === 'none') this.aState = this.audioCtx ? 'starting' : 'off';
+    } else if (this.aState === 'unsupported' || this.aState === 'none') this.aState = this.asp.ctx ? 'starting' : 'off';
     this._emit();
   }
 
@@ -200,75 +196,32 @@ export class Player extends EventTarget {
 
   /** Start sound (call from a click / tap). */
   async enableAudio() {
-    if (this.audioCtx) { await this.audioCtx.resume(); this._emit(); return; }
-    if (typeof AudioWorkletNode !== 'function') {
+    if (!AudioStreamPlayer.supported) {
       this.aState = 'unsupported'; this.aMsg = 'This browser has no AudioWorklet (needs a secure page): video only';
       return this._emit();
     }
-    const ctx = new AudioContext({ latencyHint: 'interactive' });
-    this.audioCtx = ctx;
-    ctx.resume();          // still inside the click: Safari only starts audio from a user gesture
-    await loadWorklet(ctx);
-    if (this.destroyed) return ctx.close();
-    this.node = new AudioWorkletNode(ctx, PROCESSOR_NAME, { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { target: this.effTarget, gen: this.gen } });
-    this.gain = ctx.createGain();
-    this.gain.gain.value = this.gainValue;
-    this.analyser = ctx.createAnalyser();
-    this.analyser.fftSize = 1024;
-    this.node.connect(this.gain).connect(ctx.destination);
-    this.node.connect(this.analyser);  // the level meter reads the signal before the volume
-    this.node.port.onmessage = (e) => { if (e.data.gen === this.gen) { this.audioRep = e.data; this.audioClock.update(e.data); } };
-    await ctx.resume();
-    if (this.aState !== 'unsupported') this.aState = 'starting';
+    const first = !this.asp.ctx;
+    await this.asp.start();      // creates and resumes the AudioContext inside the click (Safari)
+    if (this.destroyed) return;
+    if (first && this.aState !== 'unsupported') this.aState = 'starting';
     this._emit();
   }
 
-  get audioEnabled() { return !!this.audioCtx && this.audioCtx.state === 'running'; }
-  /** Output gain 0..1 (VideoPanel's `ham:volume` gain: 0 when muted). The audio keeps running as the clock. */
-  setVolume(v) { this.gainValue = v; if (this.gain) this.gain.gain.value = v; }
+  get audioEnabled() { return this.asp.running; }
+  /** Volume 0..1 and mute (VideoPanel's `ham:volume`). They only set the output gain: the audio keeps running as the clock. */
+  setVolume(volume, muted = false) { this.asp.volume = volume; this.asp.muted = muted; }
 
-  /** Signal level for a meter: peak of the last ~20 ms on a -60..0 dBFS scale, as 0..1. */
-  level() {
-    const a = this.analyser;
-    if (!a || !this.audioEnabled) return 0;
-    if (!this._levelBuf) this._levelBuf = new Float32Array(a.fftSize);
-    a.getFloatTimeDomainData(this._levelBuf);
-    let peak = 0;
-    for (const v of this._levelBuf) { const x = Math.abs(v); if (x > peak) peak = x; }
-    return peak > 0 ? Math.max(0, Math.min(1, 1 + (20 * Math.log10(peak)) / 60)) : 0;
-  }
+  /** Signal level for a meter (before the volume): 0..1 on a -60..0 dBFS scale. */
+  level() { return this.audioEnabled ? this.asp.level() : 0; }
   /** The user's audio buffer target (40..500 ms): the minimum; arrival jitter can raise it. */
   setAudioTarget(sec) {
-    this.audioTarget = Math.max(0.04, Math.min(0.5, sec));
-    this._adaptTarget(true);
+    this.audioTarget = clampTarget(sec);
+    this.asp.setTarget(this.audioTarget);
   }
 
-  _adaptTarget(force = false) {
-    const t = now();
-    if (!force && t - (this._adaptAt || 0) < 1) return;
-    this._adaptAt = t;
-    // until a few seconds of arrivals are known, start with some reserve
-    const j = this.jitter, known = j.t.length > 1 ? j.t[j.t.length - 1] - j.t[0] : 0;
-    const eff = adaptiveTarget(known < 3 ? Math.max(this.audioTarget, 0.25) : this.audioTarget, j.spread);
-    if (force || Math.abs(eff - this.effTarget) > 0.015) {
-      this.effTarget = eff;
-      this.node?.port.postMessage({ type: 'target', value: eff });
-    }
-  }
-
-  /** Heard time on the AudioContext timeline (the output latency included). */
-  _heard() {
-    const c = this.audioCtx;
-    const ts = c.getOutputTimestamp?.();
-    if (ts && ts.contextTime > 0 && ts.performanceTime > 0) return ts.contextTime + (performance.now() - ts.performanceTime) / 1000;
-    return c.currentTime - (c.outputLatency || c.baseLatency || 0);
-  }
-
+  /** Drop the buffered audio (and its jitter history): the next audio prefills again. */
   _flushAudio() {
-    this.gen++;
-    this.audioRep = null;
-    this.audioClock.reset();
-    this.node?.port.postMessage({ type: 'flush', gen: this.gen });
+    this.asp.flush();
     this.audioArrivals.length = 0;
   }
 
@@ -285,7 +238,7 @@ export class Player extends EventTarget {
     if (r.action !== 'decode') return;
     if (r.timeline) this._newTimeline();
     for (const h of r.release) this._decodeAudio(h.f, h.ticks);
-    if (this.audioClock.running) this.arrival.align(this.audioClock.ticksAt(this._heard()), t);
+    if (this.asp.clock.running) this.arrival.align(this.asp.position(), t);
     this.arrival.arrive(r.decodeTicks, t);
     if (f.pcr != null && f.pts != null) this._ema('pcrLead', ((f.pts - f.pcr) / PTS_HZ) * 1000);
 
@@ -347,7 +300,6 @@ export class Player extends EventTarget {
     for (const it of this.vq.clear()) it.frame.close();
     this.pendingVideo.length = 0;
     this.feedSkipToKey = false;
-    this.jitter.reset();
     this._flushAudio();
     this.arrival.reset();
     this.timelineAt = now();
@@ -406,11 +358,13 @@ export class Player extends EventTarget {
   audio(f) {
     if (this.destroyed) return;
     this.rates.audio.add(f.payload.length);
-    if (!this.audioCtx || this.aState === 'unsupported' || !this.core.hasAudio) return;
+    if (!this.asp.ctx || this.aState === 'unsupported' || !this.core.hasAudio) return;
+    const t = now();
     const dur = f.samples && f.sampleRate ? (f.samples * PTS_HZ) / f.sampleRate : 0;
     const r = this.core.audio(f, dur);
-    if (r.ticks != null) this.jitter.add(r.ticks / PTS_HZ - now(), now());
     if (r.timeline) this._newTimeline();
+    // the jitter the buffer covers: measured on the encoded frame, as it arrives
+    if (r.ticks != null) this.asp.noteArrival(r.ticks, t);
     for (const h of r.release) this._decodeAudio(h.f, h.ticks);
     if (r.action === 'decode') this._decodeAudio(f, r.ticks);
   }
@@ -457,7 +411,7 @@ export class Player extends EventTarget {
 
   _audioOut(d) {
     const ticks = usToTicks(d.timestamp);
-    if (this.destroyed || !this.node || (this.core.startTicks != null && ticks < this.core.startTicks - 1)) {
+    if (this.destroyed || !this.asp.node || (this.core.startTicks != null && ticks < this.core.startTicks - 1)) {
       this.counters.staleAudio++;
       d.close();
       return;
@@ -472,7 +426,7 @@ export class Player extends EventTarget {
     }
     const rate = d.sampleRate;
     d.close();
-    this.node.port.postMessage({ type: 'pcm', planes, ticks, rate, gen: this.gen }, planes.map((p) => p.buffer));
+    this.asp.push(planes, { rate, ticks, arrival: false });   // arrival noted in audio()
     if (this.aState !== 'playing') { this.aState = 'playing'; this.aMsg = ''; this._emit(); }
   }
 
@@ -480,7 +434,7 @@ export class Player extends EventTarget {
 
   /** The stream position to present at, or null to hold the picture. */
   position() {
-    if (this.audioEnabled && this.audioClock.running) { this.clockSource = 'audio'; return this.audioClock.ticksAt(this._heard()); }
+    if (this.audioEnabled && this.asp.clock.running) { this.clockSource = 'audio'; return this.asp.position(); }
     // audio expected for this timeline but not playing yet: start the picture with the sound
     const waitAudio = this.audioEnabled && this.core.hasAudio && this.aState !== 'unsupported' && now() - this.timelineAt < 1.0;
     if (waitAudio) { this.clockSource = 'waiting for audio'; return null; }
@@ -494,7 +448,6 @@ export class Player extends EventTarget {
     // audio waits for video key frames only while video can and does arrive
     this.core.hasVideo = this._videoUsable() && now() - Math.max(this.lastVideoAt, this.mediaAt) < 2;
     this._feedVideo();
-    this._adaptTarget();
     const pos = this.position();
     if (pos == null) return;
     const { show, dropped } = this.vq.pick(pos);
@@ -518,9 +471,9 @@ export class Player extends EventTarget {
 
   stats() {
     this.rates.video.tick(); this.rates.audio.tick();
-    const rep = this.audioRep;
-    if (this.audioEnabled && this.audioClock.running && this.audioArrivals.length) {
-      const pos = this.audioClock.ticksAt(this._heard());
+    const out = this.asp.stats();
+    if (this.audioEnabled && this.asp.clock.running && this.audioArrivals.length) {
+      const pos = this.asp.position();
       let e = null;
       for (const a of this.audioArrivals) { if (a.ticks <= pos) e = a; else break; }
       if (e) {
@@ -537,8 +490,8 @@ export class Player extends EventTarget {
         discontinuities: this.core.stats.videoDiscontinuities },
       audio: { state: this.aState, message: this.aMsg, codec: this.acfg?.codec ?? this.media?.audio?.codec_string ?? null,
         bitrate: this.rates.audio.bps, enabled: this.audioEnabled,
-        fill: rep?.fill ?? null, target: rep?.target ?? this.effTarget, minTarget: this.audioTarget, jitter: this.jitter.spread, ppm: rep ? rep.adj * 1e6 : null,
-        underruns: rep?.underruns ?? 0, drops: rep?.drops ?? 0, gaps: this.core.stats.audioGaps, dropped: this.core.stats.audioDropped },
+        fill: out.fill, target: out.target, minTarget: out.minTarget, jitter: out.jitter, ppm: out.ppm,
+        underruns: out.underruns, drops: out.drops, gaps: this.core.stats.audioGaps, dropped: this.core.stats.audioDropped },
       sync: { clock: this.clockSource ?? '—', avOffsetMs: this.ema.avOffset, timelines: this.core.stats.timelines, jumps: this.core.stats.jumps },
       latency: { video: this.ema.videoLatency, audio: this.ema.audioLatency, videoServer: this.ema.videoServerLatency,
         audioServer: this.ema.audioServerLatency, pcrLead: this.ema.pcrLead },
@@ -551,7 +504,6 @@ export class Player extends EventTarget {
     this.core.reset();
     for (const it of this.vq.clear()) it.frame.close();
     this.pendingVideo.length = 0;
-    this.jitter.reset();
     this._flushAudio();
     this.arrival.reset();
     this.skipToKey = true;
@@ -564,6 +516,6 @@ export class Player extends EventTarget {
     document.removeEventListener('visibilitychange', this._onVis);
     for (const it of this.vq.clear()) it.frame.close();
     for (const d of [this.vdec, this.adec]) { try { d && d.state !== 'closed' && d.close(); } catch { /* closed */ } }
-    this.audioCtx?.close();
+    this.asp.close();
   }
 }

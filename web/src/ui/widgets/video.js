@@ -1,6 +1,6 @@
-// DATV video and audio of the selected slot: one Player (WebCodecs + the
-// AudioWorklet clock) per slot, drawn in HamUI's VideoPanel (which brings
-// the mute button, volume slider and level meter).
+// DATV video and audio of the selected slot: one Player (WebCodecs, with
+// hamui/media's AudioStreamPlayer as the clock) per slot, drawn in HamUI's
+// VideoPanel (which brings the mute button, volume slider and level meter).
 import { VideoPanel } from 'hamui';
 import { Player } from '../../media/player.js';
 import { codecName } from '../../media/codecs.js';
@@ -41,11 +41,11 @@ export default {
       try { await player.enableAudio(); } catch (err) { console.warn(err); }
       update();
     };
-    player.setVolume(vp.gain);
+    player.setVolume(vp.volume, vp.muted);
     const offVp = [
       vp.on('unmute', () => startSound()),
       vp.on('volume', (e) => {
-        player.setVolume(e.detail.gain);
+        player.setVolume(e.detail.volume, e.detail.muted);
         if (!e.detail.muted && !player.audioEnabled && hasSound()) startSound();
         update();
       }),
