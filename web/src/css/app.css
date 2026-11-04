@@ -209,6 +209,7 @@ body.ps-is-on-air .ps-dash .hd-toolbar { box-shadow: inset 0 -3px 0 var(--ham-tx
 .ps-tx-prev-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border-bottom: 1px solid var(--ham-border); }
 .ps-tx-prev > .ps-video { flex: 1; min-height: 0; }
 .ps-tx-lat { font-size: 12px; color: var(--ham-accent); }
+.ps-tx-prev-bar .ps-tx-path { width: auto; flex: 0 0 auto; min-width: 0; }
 
 @media (max-width: 600px) {
   .ps-tx-state-word { font-size: 28px; }
@@ -216,6 +217,7 @@ body.ps-is-on-air .ps-dash .hd-toolbar { box-shadow: inset 0 -3px 0 var(--ham-tx
   .ps-dash[data-view="tx"] .hd-board > [data-type="tx-control"][data-size="L"] { grid-row: span 5; }
   .ps-dash[data-view="tx"] .hd-board > [data-type="tx-source"][data-size="L"],
   .ps-dash[data-view="tx"] .hd-board > [data-type="tx-settings"][data-size="L"] { grid-row: span 6; }
-  .ps-dash[data-view="tx"] .hd-board > [data-type="tx-preview"][data-size="L"] { grid-row: span 3; }
+  .ps-dash[data-view="tx"] .hd-board > [data-type="tx-preview"][data-size="L"] { grid-row: span 4; }
+  .ps-tx-prev-bar { gap: 6px; padding: 4px 6px; }
   .ps-tx-local { flex-basis: 100%; }
 }

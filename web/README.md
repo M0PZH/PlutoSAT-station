@@ -1,13 +1,14 @@
 # PlutoSAT web front end
 
 The browser UI of the PlutoSAT station: DATV receive (milestone M3),
-narrowband SSB / CW receive (M4) and FT8 / FT4 decoding of the narrowband
-receiver's sound in the browser. Plain JavaScript (ES modules), built with
+narrowband SSB / CW receive (M4), FT8 / FT4 decoding of the narrowband
+receiver's sound in the browser, and DATV transmit from the browser (M5). Plain JavaScript (ES modules), built with
 Vite, served by `plutosatd` (`http.web_root`). It talks to the daemon only
-through the protocol in [`../docs/api.md`](../docs/api.md) (version 1.1):
-REST under `/api/` and the multiplexed WebSocket `/ws`.
+through the protocol in [`../docs/api.md`](../docs/api.md) (version 1.2):
+REST under `/api/`, the multiplexed WebSocket `/ws` and, for transmitting,
+the uplink WebSocket `/ws/tx`.
 
-Two views, switched in the toolbar (each its own dashboard layout):
+Three views, switched in the toolbar (each its own dashboard layout):
 
 * **DATV RX**: wideband spectrum with the channel strip, video and sound,
   receiver status, constellation, settings of the selected receive slot.
@@ -16,6 +17,10 @@ Two views, switched in the toolbar (each its own dashboard layout):
   (VFO, mode, filter, AGC, S-meter, sound, FT8 / FT4 decoding), its zoom,
   the FT8 / FT4 decodes, and who listens where. Entering the view opens a receiver on the station, leaving it
   closes it (see "Narrowband receive").
+* **DATV TX** (admins only; not offered to users): the transmitter, its
+  source and encoders, settings, status, plan, and a preview of what is
+  on air (see "DATV transmit"). The toolbar shows **ON AIR** / **TX
+  ARMED** in every view and to every user, with **TX OFF** for admins.
 
 UI framework: [HamUI](https://github.com/M0PZH/HamUI) (spectrum, waterfall,
 channel strip, constellation, MER meter, lock steps, the video panel, forms,
@@ -161,7 +166,7 @@ checkouts instead of the pinned git dependencies.
 ## Build
 
 ```sh
-npm run build        # -> dist/ (about 234 kB JS / 77 kB gzipped, 56 kB CSS / 11 kB gzipped; no web fonts, no CDN)
+npm run build        # -> dist/ (about 313 kB JS / 104 kB gzipped, 61 kB CSS / 11 kB gzipped; no web fonts, no CDN)
                      #    + the FT8 worker (4 kB) and plutosat_ft8.wasm (244 kB, 95 kB gzipped),
                      #    loaded only when decoding is switched on
 ```
@@ -178,11 +183,16 @@ npm test             # unit tests (node:test): binary frames (NB audio / meter, 
                      # audio timeline and gap filling, HamUI's NB band plan, the epoch rules of HamUI's
                      # SyncCore, the hamui/media imports and the AudioStreamPlayer contract the player uses,
                      # FT8: slot timing, the counter -> UTC mapping, the worker stream, the decode rows,
-                     # and a synthesized slot through NbFt8 and plutosat-ft8's worker with the wasm
+                     # and a synthesized slot through NbFt8 and plutosat-ft8's worker with the wasm;
+                     # TX: the uplink header, tx.stream, /ws/tx requests / errors / heartbeats (a fake
+                     # WebSocket), band and offset checks, encoder settings from the plan, codec strings,
+                     # the rate control and frame thinning, the audio time stamps, the clock code, the
+                     # confirmation summary, the glass-to-air estimate, rx0 settings for the own signal
 npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
 npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
 npm run e2e:nb -- --daemon ../rust/target/debug/plutosatd --shots /tmp/shots
+npm run e2e:tx -- --daemon ../rust/target/debug/plutosatd --shots /tmp/shots [--rates 1000000,125000] [--quick]
 ```
 
 The end-to-end test starts a fresh `plutosatd --sim` (its own config with
@@ -218,6 +228,25 @@ feeds it as kind-5 blocks of a fake session into the page's decoder (from
 DecodeList, a click highlighting the signal), with the callsign set in
 Settings; on the phone the list opens under the S-meter.
 
+The transmit test (`test/e2e/tx.mjs`) uses Chromium's fake camera and
+microphone and the simulated TX core of `--sim` (it consumes the DMA at
+the symbol rate and loops the signal into the simulated receiver): a user
+gets no TX view and a 403 on the TX config; the admin's view connects
+`/ws/tx` and falls back to the codecs the browser encodes (headless
+Chromium: AV1 and Opus only); the settings refuse a signal outside the
+band and apply a new symbol rate (the plan follows); Arm shows the
+daemon's summary (frequency, downlink, LO, rate, MODCOD, attenuation,
+band, callsign), Go on air needs the checkbox, Cancel switches off; on
+air: PLFRAMEs, the uplink takes video and audio, nothing dropped, the
+video rate near the target, the tx0 preview plays and the clock code is
+read back; rx0 tuned to the transmission locks on the own service;
+PTT toggle and hold; the watchdogs (heartbeat stopped: off after 2.9 s;
+REST emergency off from a second admin, who sees ON AIR like a user;
+take-over; page hidden; page closed; arm timeout; time limit), each
+shown in the controlling browser; the phone layout. `--rates` measures
+the latency per symbol rate (`--latency-only --url ... --path loopback`
+does only that, e.g. against the board through an SSH tunnel).
+
 ### Simulated daemon
 
 ```toml
@@ -249,6 +278,13 @@ index.html, vite.config.js
 src/main.js              boot: theme, session, login page or the station
 src/station.js           REST state + /ws connection -> the dashboard store; actions (tune, start, radio)
 src/freq.js              downlink <-> IF <-> slot offset, symbol rate presets and rules, formatting
+src/tx/
+  controller.js          the transmitter: /ws/tx, sources, encoders, arm / confirm / PTT / off, page hide, store keys
+  uplink.js              uplink messages (kinds 16 / 17, 32-byte header), tx.stream, TxLink (/ws/tx)
+  capture.js             picture (pattern, camera, screen) into a canvas at the encoder size; sound (mic worklet, tone)
+  encoder.js             WebCodecs VideoEncoder / AudioEncoder with the low-latency settings, codec probing
+  plan.js                band / offset checks, encoder settings from the plan, rate control, audio stamps (pure)
+  pattern.js, clockcode.js  the test pattern; the clock code (capture time as cells) and its reader (pure)
 src/nb/
   controller.js          the narrowband session: nb.open / nb.set / nb.close, replies, the channel table
   tuning.js              S-meter, click-to-tune, mode changes, passbands (pure)
@@ -267,11 +303,13 @@ src/ui/
   app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
   login.js               login page and admin dialog
   widgets/               dashboard cards: spectrum, video, status, constellation, control, radio, events;
-                         nb-overview, nb-receiver, nb-zoom, nb-decodes, nb-users (narrowband)
+                         nb-overview, nb-receiver, nb-zoom, nb-decodes, nb-users (narrowband);
+                         tx-control, tx-preview, tx-source, tx-settings, tx-status, tx-plan (transmit)
 src/css/app.css          page layout and card internals
 test/unit/               node:test unit tests
 test/e2e/e2e.mjs         headless browser test against plutosatd --sim (DATV)
 test/e2e/nb.mjs          the same for the narrowband view (and FT8: ft8-slot.mjs synthesizes a slot)
+test/e2e/tx.mjs          the same for the transmit view (and the latency per symbol rate)
 tools/                   make-test-ts.mjs, ws-probe.mjs, build-ft8-wasm.mjs
 ```
 
@@ -440,6 +478,131 @@ decoder is not running).
   10489.580-.650 MHz up to 2.7 kHz) but no FT8 or FT4 frequencies; the
   segment the dial is in shows in the receiver card's status.
 
+## DATV transmit
+
+The DATV TX view drives the daemon's transmit slot `tx0` (api.md section
+7). Everything about transmitting needs the admin role; the view is not
+offered to users (the daemon refuses `/ws/tx` and the TX config to them
+anyway).
+
+* **Safety.** *Arm…* sends `tx.stream` and `tx.arm`: the daemon opens the
+  core at its idle attenuation (89.75 dB, no signal) and returns a nonce
+  and a summary, which the confirmation dialog shows (uplink carrier, the
+  QO-100 downlink, the occupied span against the band, TX LO and NCO
+  offset, symbol rate, MODCOD, attenuation, callsign, the limits). *Go on
+  air* is enabled only with the checkbox ticked (and never for a signal
+  outside the band); Cancel, Escape or the arm timeout switch off. The
+  state is shown large (OFF / ARMED / ON AIR, red on air), and in the
+  toolbar of every view. **OFF** is always there: it sends `tx.off` over
+  the uplink and `POST /api/tx/0/off` (which also works from another
+  admin's browser without the uplink: the toolbar's *TX OFF*).
+* **PTT.** Toggle (a click goes on air, the next one releases) or hold
+  (press and hold with the mouse, a finger or Space; letting go, a
+  cancelled pointer or the button losing focus releases). Release goes
+  back to armed; on air again uses the same confirmation until the slot
+  goes off.
+* **Watchdogs.** Heartbeats every 0.75 s while armed or on air (the daemon
+  stops after `heartbeat_s`, 3 s). The page switches off when it is hidden
+  (another tab, the phone locked) or closed (`pagehide`: `tx.off` plus a
+  `sendBeacon` of the REST off; the closing uplink stops it anyway). Every
+  stop that this browser did not ask for (heartbeat, disconnected, time
+  limit, arm timeout, taken over, REST off, error, shutdown, page hidden)
+  is shown as an alert in the control card and a toast. Sharing a Chrome
+  *tab* with *Screen or window* hides this page and therefore switches
+  off: share a window or the screen instead.
+* **Sources.** The picture is drawn into a canvas at the encoder's size and
+  frame rate (letterboxed), each frame a `VideoFrame` stamped with its
+  capture time (`performance.now()`; the camera's own capture time when
+  the browser reports it, `requestVideoFrameCallback` `captureTime`):
+  the test pattern (colour bars, a moving bar, a flash every full second,
+  the clock as text and as the clock code), the camera (`getUserMedia`)
+  or a screen / window (`getDisplayMedia`). Sound: a test tone (1 kHz
+  beeps of 100 ms at every full second, with the pattern's flash),
+  the microphone (no echo cancellation, noise suppression or AGC; an
+  AudioWorklet delivers 512-sample blocks, stamped on the sample count
+  and kept on the page clock), or silence.
+* **Encoders** (WebCodecs, whatever the browser offers; the choices it
+  lacks are disabled, a preference it lacks falls back): H.265, H.264
+  (High / Main / Constrained Baseline, the level from the picture) or
+  AV1; Opus (the plan's frame duration) or AAC-LC (ADTS). `latencyMode:
+  "realtime"`, `bitrateMode: "constant"` (variable where constant is not
+  supported), H.264 / H.265 `format: "annexb"` (else the avcC / hvcC
+  description goes in `tx.stream` and the daemon converts). Frames are
+  dropped, not queued, while the encoder is behind. Key frames every
+  key-frame interval (default the plan's: 2 s at 2 MS/s .. 4 s at 33 kS/s)
+  and on `tx.keyframe`. Picture size, frame rate and key-frame interval
+  default to the plan's `recommended`; the user can choose others.
+* **Rate control.** The encoder's target is the daemon's `video_bps`
+  (`tx.rate`, times the user's *Video rate* of 50-100 %), lowered by 15 %
+  when the station drops video, by 5 % steps when its mux queue is more
+  than half full (the swing of one PLFRAME not counted), and to what the
+  encoder overshoots; it recovers by 2 % per second (reconfigured in steps
+  of at least 4 %, down to 60 % of the target). Browser encoders have a
+  floor (libaom realtime: ~400 B per P frame at 320x180): when the output
+  stays above 1.25 x the target at the lowest rate for 3 s, every 2nd
+  (then 4th) frame is encoded, the key-frame interval kept in time; back
+  when far below. Without this, 33 kS/s (19 kbit/s of video) dropped video
+  every few seconds. A full socket buffer (the uplink slower than the
+  stream) drops video, never sound, until the next key frame.
+* **Uplink.** Only while on air are the chunks sent (kind 16 / 17, the
+  32-byte header with the chunk's capture time stamp and duration, the
+  key flag, per-kind sequence numbers).
+* **Preview.** *Sent (tx0)* plays `tx0.video` / `tx0.audio` (the TS the
+  daemon sends, demultiplexed like a receive slot: what was dropped is
+  missing) in the same `Player` as the receive view; *Downlink (rx0)*
+  plays rx0. *Tune rx0 to TX* sets rx0 to the transmission (rate, MODCOD,
+  pilots, roll-off, Gold code) at the TX offset (*Loopback*: `--sim`, or
+  the AD9363 digital loopback) or at the QO-100 downlink (uplink + 8089.5
+  MHz − LNB LO − RX LO); *Auto* takes the loopback in `--sim` only.
+* **Status.** `tx.status` (5 Hz): PLFRAMEs (data, dummy, underruns,
+  errors, in flight), TS capacity / out / useful / null, the media into the
+  mux against the targets, the mux queue, the uplink counters and drops,
+  the station's latency (queue wait + air wait), the TX thread's CPU; and
+  this browser's encoder (configured and actual rate, fps, key frames,
+  local drops, thinning, capture -> encoded), the rate control and the
+  uplink (sent, socket buffer, round trip).
+
+### Latency
+
+The test pattern carries its capture time as a strip of 26 large cells
+(marker, 20 bits of milliseconds, 4 check bits; `clockcode.js`); the
+preview reads it back from every frame it shows (one row of the canvas),
+so **glass → screen** is measured on the page's own clock. The status
+also gives a **glass → air estimate**: capture -> encoded + half the
+uplink round trip + the socket buffer + the daemon's `daemon_to_air_ms` +
+the access unit's air time. "Glass" is the moment the frame is drawn; a
+camera adds its own pipeline before that (not measured).
+
+Measured with `tx.mjs --rates` (headless Chromium, software AV1 + Opus,
+the pattern at the plan's size and rate, QPSK 2/3; median ms, p90 in
+brackets):
+
+| | 2 M | 1 M | 500 k | 333 k | 250 k | 125 k | 66 k | 33 k |
+|---|---|---|---|---|---|---|---|---|
+| **pluto2**, glass → tx0 preview | | 224 (234) | | 312 (328) | | 541 (547) | | 1143 (1160) |
+| **pluto2**, glass → rx0 downlink screen | | 375 (386) | | 765 (795) | | 1425 (1445) | | 4744 (5431) |
+| pluto2, glass → air (estimate) | | 160 | | 395 | | 891 | | 3253 |
+| pluto2, `daemon_to_air_ms` | | 120 | | 351 | | 834 | | 3124 |
+| `--sim`, glass → tx0 preview | 164 (170) | 245 (249) | 333 (340) | 362 (365) | 446 (450) | 544 (548) | 945 (961) | 1130 (1131) |
+| `--sim`, glass → rx0 downlink screen | 249 (255) | 312 (319) | 434 (442) | 512 (515) | 730 (732) | 1344 (1347) | 1910 (1911) | 5213 (5216) |
+| `--sim`, glass → air (estimate) | 119 | 154 | 265 | 385 | 495 | 864 | 1548 | 3134 |
+
+pluto2 (2026-11-04): this front end on a PC, the daemon (this branch,
+armv7 release) on the board through an SSH tunnel (round trip 14-18 ms,
+33 ms at 33 kS/s), the AD9363 digital loopback (debugfs `loopback` = 1
+for the session only), TX and rx0 at +1.25 MHz, attenuation 60 dB.
+rx0 MER 40.6 / 43.5 / 43.2 / 39.5 dB; no video dropped at 1 M, 333 k and
+125 k; at 33 kS/s three drops at the start, then every 2nd frame (the
+encoder's floor); capture -> encoded 3-7 ms; TX thread 3.4-5.3 % of a
+core. The downlink figure adds, to glass → air, the PLFRAME on air and
+its decoding, the one frame period the demultiplexer waits for the end of
+a video PES, the WebSocket and the player's playout buffer (its arrival
+clock; ~100 ms); the preview figure ends when the TS is muxed (before
+the air wait) plus the same player buffer. At low rates the PLFRAME
+duration dominates (1 s at 33 kS/s); there the downlink figure moves by
+a PLFRAME between runs. In `--sim`, too, 33 kS/s dropped two frames at
+the start and then ran with every 2nd frame.
+
 ## Notes
 
 * The LNB LO (downlink = IF + LNB LO) comes from the daemon
@@ -450,6 +613,6 @@ decoder is not running).
   333, 500 kS, 1, 1.5, 2 MS), sent as integer kS; the daemon runs the exact
   rate of the nearest decimation of 12 MS/s, which the settings show next to
   the choice ("333 kS (running 333.333 kS/s, 2 x 9)").
-* Admin-only controls (the Radio card) are offered only to admins; the daemon
-  enforces the roles anyway.
+* Admin-only controls (the Radio card, the DATV TX view) are offered only to
+  admins; the daemon enforces the roles anyway.
 * Receive slot 1 is shown as unavailable while `/api/info` / `/api/rx` say so.
