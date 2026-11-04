@@ -176,8 +176,11 @@ try {
   s = await state(a);
   check('A: USB click: dial 1 kHz below the click', usb, `dial ${((s.session?.freq_hz + s.lnbLo) / 1e6).toFixed(6)} MHz`);
   await sleep(1500);
-  const vm = await meterSamples(a, 3000);
-  check('A: S-meter higher on the strong SSB station than on the band noise', Math.max(...vm) > -88, `max ${Math.max(...vm).toFixed(1)} dBFS`);
+  // the simulated voice pauses in a quarter of its 6 s talk spurts (seed 7: 18 s from about 18 s
+  // after the daemon start): listen up to 21 s
+  let vm = [];
+  for (let i = 0; i < 6 && !(Math.max(...vm) > -88); i++) vm = vm.concat(await meterSamples(a, 3500));
+  check('A: S-meter higher on the strong SSB station than on the band noise', Math.max(...vm) > -88, `max ${Math.max(...vm).toFixed(1)} dBFS over ${(vm.length / 10).toFixed(1)} s`);
   await shot(a, 'nb-desktop-usb');
 
   // ------------------------------------------------------------ B: a second receiver
