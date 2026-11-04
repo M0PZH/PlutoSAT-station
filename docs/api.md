@@ -198,7 +198,9 @@ Slot configuration (`config`), all fields optional on `PUT`:
     "fail_frames": 4,
     "relock_s": 5.0,
     "order": ["qpsk2/3", "qpsk3/4", "qpsk1/2", "qpsk4/5", "qpsk5/6", "qpsk3/5",
-              "qpsk8/9", "qpsk9/10", "qpsk2/5", "qpsk1/3", "qpsk1/4"]
+              "qpsk8/9", "qpsk9/10", "qpsk2/5", "qpsk1/3", "qpsk1/4"],
+    "pls": true,             // use the RX core's PLS decoder (core >= 1.2) for the scan
+    "pls_count": 3           // equal PLS decodes in a row that count as a detection, 1..100
   },
   "auto_start": false        // start this slot when the daemon starts
 }
@@ -408,7 +410,9 @@ request's type) and `id` (the request's `id`, null without one).
   "pilots": false,
   "modcod_auto": true,
   "scan": null,                    // or, while searching: {"index": 3, "count": 22, "pass": 1,
-                                   //   "modcod": "qpsk1/2", "pilots": true, "dwell_s": 1.2, "elapsed_s": 0.4}
+                                   //   "modcod": "qpsk1/2", "pilots": true, "dwell_s": 1.2, "elapsed_s": 0.4,
+                                   //   "pls": false, "detected": false, "unsupported": null} (section 4)
+  "pls": { ... },                  // the PLS decoder, see below (null: core < 1.2)
   "sym_rate": 333000,
   "offset_hz": 1250000,
   "freq_hz": -1834.2,              // carrier frequency offset the receiver tracks (null when not locked)
@@ -430,6 +434,32 @@ request's type) and `id` (the request's `id`, null without one).
   },
   "service": {"name": "M0XYZ", "provider": "QO-100"},   // from the SDT, null if none
   "error": null                    // text when state is "error"
+}
+```
+
+`pls` (RX cores >= 1.2; `null` on older ones): what the PLHEADERs of the
+received frames say, whatever MODCOD the receiver is set to. Counters
+since the last core restart (a configuration change or a scan step):
+
+```json
+"pls": {
+  "data": {                        // the last confident decode of a data header (null: none yet)
+    "modcod": "qpsk3/4",           // "dummy", "qpsk1/4" .. "qpsk9/10", "8psk3/5" .. "32apsk9/10", "reserved29".."31"
+    "pilots": true, "short": false,
+    "supported": true,             // QPSK and normal frames: this receiver decodes it
+    "matches": true,               // equals the configured MODCOD / pilots (dvbs2-rx: no "!")
+    "confident": true,
+    "carrier": true,               // decided at the carrier loop's frequency (else the grid's)
+    "grid": false                  // the frequency grid was searched
+  },
+  "last": { ... },                 // the last decode, data or dummy, confident or not (no "matches"), null: none
+  "data_decodes": 812,             // confident data decodes (16 bits, wrap)
+  "decodes": 815,                  // all decodes (16 bits, wrap)
+  "freq_hz": -1834.2,              // signal frequency from the DDC by the last confident decode, null if none
+  "best": 1460, "second": 210,     // metrics of the last decode (noise alone <= ~220)
+  "diff_modcod": 0, "diff_pilots": 0,  // confident data decodes unlike the configuration (wrap)
+  "skipped": 0,                    // headers the decoder skipped (busy; wrap)
+  "seen": ["dummy", "qpsk3/4"]     // MODCODs of confident normal-frame decodes since the restart
 }
 ```
 
@@ -733,6 +763,29 @@ Measured on the board at 1 MS/s (digital loopback): qpsk2/3 (first in the
 order) 0.26 s, qpsk1/2 1.5 s, qpsk1/4 pilots off 7.4 s, qpsk1/4 pilots on
 (the last hypothesis) 7.0 s (once 13.9 s: found only in the second pass).
 At 333 kS/s expect up to about 3x that.
+
+**With the PLS decoder** (RX core >= 1.2 and `scan.pls`, the default) the
+core reads MODCOD, frame size and pilots from every PLHEADER it finds, so
+the scan does not step through MODCODs:
+
+* The frame sync needs the right pilot setting to find the data headers
+  (without dummy frames), so the scan alternates pilots off / on with the
+  first MODCOD of `scan.order` (`count` 2, `pls: true`), with the dwell
+  computed for `dwell_frames + pls_count` frames and no early move on
+  failed frames.
+* `pls_count` equal confident decodes of data headers in a row are a
+  detection (the `--detect` rule of `dvbs2-rx`). A detection of a QPSK
+  normal-frame code other than the loaded one is loaded at once (event
+  `PLS: qpsk3/4 pilots detected`), in any state: also when the transmitter
+  changes its MODCOD while the slot was locked, without waiting for
+  `relock_s`.
+* A hypothesis the decodes confirm (`detected: true`) is kept while its
+  frames fail (an SNR below the code's threshold: nothing else to try).
+* A code this receiver cannot decode (8PSK, 16APSK, 32APSK, short frames)
+  is not loaded: `scan.unsupported` names it (e.g. `"8psk2/3"`) and a
+  `warn` event says so once.
+
+`scan.pls: false`, or a core < 1.2, gives the 22-hypothesis scan above.
 
 ---
 

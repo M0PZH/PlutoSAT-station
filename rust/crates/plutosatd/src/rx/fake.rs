@@ -10,6 +10,13 @@
 //! transport stream with the real [`BbFramer`]) arrives as a DMA packet,
 //! otherwise frames fail (LDPC / BCH) like a wrong code rate does. The
 //! status registers, BER counters and constellation snapshot follow.
+//!
+//! The PLS decoder (core >= 1.2, the default; [`FakeRxDevice::set_version`]
+//! pretends an older core) decodes the signal's PLHEADER on every frame
+//! while frame sync is locked with the right pilot setting (with the wrong
+//! one the board's frame sync predicts the wrong frame length and, without
+//! dummy frames, finds no data headers); [`FakeRxDevice::set_pls_code`]
+//! makes it report another code (e.g. an 8PSK MODCOD).
 
 use super::driver::{PlRx, NSLOTS, PKT_BYTES};
 use plutosat_dsp::bbframe::BbFramer;
@@ -313,6 +320,14 @@ struct State {
     snap_addr: u32,
     rng: u64,
     pkt: Vec<u8>,
+    // PLS decoder
+    version: u32,
+    pls_code: Option<u32>,
+    pls_last: u32,
+    pls_data: u32,
+    pls_n: u16,
+    pls_data_n: u16,
+    pls_seen: u32,
 }
 
 fn erfc(x: f64) -> f64 {
@@ -404,6 +419,26 @@ impl State {
                 self.c.fs_found += 1;
             }
             self.frame();
+            self.pls_decode();
+        }
+    }
+
+    /// The PLS decoder sees this frame's header (frame sync locked).
+    fn pls_decode(&mut self) {
+        if self.version < plutosat_dsp::dvbs2::rx::VERSION_PLS || self.cfg_pilots() != self.sig.pilots {
+            return;
+        }
+        use plutosat_dsp::dvbs2::rx::{PLS_CARRIER, PLS_CONF, PLS_VALID};
+        let code = self.pls_code.unwrap_or(self.sig.modcod.modcod() | (self.sig.pilots as u32) << 8);
+        let car = if self.decode_ok() { PLS_CARRIER } else { 0 };
+        self.pls_n = self.pls_n.wrapping_add(1);
+        self.pls_last = code | PLS_CONF | car | PLS_VALID | (self.pls_n as u32) << 16;
+        if code & plutosat_dsp::dvbs2::rx::PLS_SHORT == 0 {
+            self.pls_seen |= 1 << (code & 31);
+        }
+        if code & 31 != 0 {
+            self.pls_data_n = self.pls_data_n.wrapping_add(1);
+            self.pls_data = code | PLS_CONF | car | PLS_VALID | (self.pls_data_n as u32) << 16;
         }
     }
 
@@ -499,6 +534,10 @@ impl State {
             o if o == r(reg::RAW_BITS) => self.c.raw_bits,
             o if o == r(reg::BCH_BITERR) => self.c.bch_biterr,
             o if o == r(reg::CARRIER_ACQ) => self.c.fs_found,
+            o if o == r(reg::PLS_LAST) && self.version >= plutosat_dsp::dvbs2::rx::VERSION_PLS => self.pls_last,
+            o if o == r(reg::PLS_DATA) && self.version >= plutosat_dsp::dvbs2::rx::VERSION_PLS => self.pls_data,
+            o if o == r(reg::PLS_FREQ) => 0,
+            o if o == r(reg::PLS_SEEN) && self.version >= plutosat_dsp::dvbs2::rx::VERSION_PLS => self.pls_seen,
             o if o == r(reg::SNAP_CTRL) => match self.snap_at {
                 None => 0,
                 Some(t) if t.elapsed().as_secs_f64() < 1024.0 / self.sig.sym_rate => 1,
@@ -530,6 +569,7 @@ impl State {
                 if v & 2 != 0 {
                     // soft reset: counters and state restart
                     self.c = Counters::default();
+                    (self.pls_last, self.pls_data, self.pls_n, self.pls_data_n, self.pls_seen) = (0, 0, 0, 0, 0);
                     self.enabled = false;
                     self.locked = false;
                     self.framer = None;
@@ -555,6 +595,7 @@ impl State {
                 }
             }
             o if o == r(reg::SNAP_ADDR) => self.snap_addr = v,
+            o if o == r(reg::PLS_SEEN) => self.pls_seen &= !v,
             _ => {}
         }
     }
@@ -600,6 +641,13 @@ impl FakeRxDevice {
             snap_addr: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
             pkt: Vec::with_capacity(PKT_BYTES),
+            version: reg::CORE.version_value,
+            pls_code: None,
+            pls_last: 0,
+            pls_data: 0,
+            pls_n: 0,
+            pls_data_n: 0,
+            pls_seen: 0,
         }));
         let st = state.clone();
         let regs = Arc::new(MockRegs::with_hook(reg::CORE.size, move |w, op| {
@@ -699,6 +747,19 @@ impl FakeRxDevice {
         let mut s = self.state.lock().unwrap();
         s.sig.modcod = m;
         s.sig.pilots = pilots;
+    }
+
+    /// Pretend a core of this VERSION (before [`FakeRxDevice::open`]); below
+    /// 1.2 it has no PLS decoder (its registers read 0).
+    pub fn set_version(&self, v: u32) {
+        self.state.lock().unwrap().version = v;
+        self.regs.poke(reg::CORE.version_offset, v);
+    }
+
+    /// The PLS decoder reports this code (MODCOD | pilots << 8 | short <<
+    /// 9) instead of the signal's; None: the signal's.
+    pub fn set_pls_code(&self, code: Option<u32>) {
+        self.state.lock().unwrap().pls_code = code;
     }
 
     /// Whether the simulated core is enabled.

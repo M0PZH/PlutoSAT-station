@@ -1,6 +1,16 @@
 //! MODCOD "auto": the software scan over the QPSK MODCOD x pilots
 //! hypotheses (the PL frame sync must be told the PLHEADER to correlate).
 //!
+//! With the RX core's PLS decoder (VERSION >= 1.2, [`Scanner::new`] `pls`)
+//! the hardware reads MODCOD, frame size and pilots from the PLHEADERs:
+//! the scan then only alternates pilots off / on (the frame sync needs the
+//! right pilot setting to find the data headers) until `pls_count` equal
+//! confident decodes come in ([`Obs::pls`]), and loads what they say. A
+//! hypothesis the decodes confirm is kept while its frames fail (low SNR:
+//! nothing better to try). A code this receiver cannot decode (8PSK and
+//! up, short frames) is reported ([`ScanStatus::unsupported`]), not loaded.
+//! Older cores get the full scan below.
+//!
 //! While not locked, each hypothesis gets
 //! `clamp(dwell_frames * T_frame, min_dwell_s, max_dwell_s)` (`T_frame`
 //! from `plframe_symbols(pilots) / sym_rate`), or less when frame sync is
@@ -14,6 +24,7 @@
 //! Pure logic on a caller-supplied clock: the slot thread feeds it
 //! observations, it answers with the hypothesis to load.
 
+use plutosat_dsp::dvbs2::rx::PlsDecode;
 use plutosat_dsp::modcod::{plframe_symbols, Modcod};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +41,10 @@ pub struct ScanCfg {
     pub relock_s: f64,
     /// Order of the MODCODs (all 11 if empty; missing ones are appended).
     pub order: Vec<String>,
+    /// Use the core's PLS decoder when it has one (core >= 1.2).
+    pub pls: bool,
+    /// Equal confident PLS decodes in a row that count as a detection.
+    pub pls_count: u32,
 }
 
 /// Common QO-100 MODCODs first.
@@ -46,6 +61,8 @@ impl Default for ScanCfg {
             fail_frames: 4,
             relock_s: 5.0,
             order: DEFAULT_ORDER.iter().map(|s| s.to_string()).collect(),
+            pls: true,
+            pls_count: 3,
         }
     }
 }
@@ -60,6 +77,9 @@ impl ScanCfg {
         }
         if !(self.relock_s >= 0.0 && self.relock_s <= 3600.0) {
             return Err("scan.relock_s must be 0..3600".into());
+        }
+        if !(1..=100).contains(&self.pls_count) {
+            return Err("scan.pls_count must be 1..100".into());
         }
         for m in &self.order {
             m.parse::<Modcod>().map_err(|e| format!("scan.order: {e}"))?;
@@ -105,6 +125,10 @@ pub struct Obs {
     pub ok_frames: u32,
     /// Frames that failed (BCH / LDPC).
     pub failed_frames: u32,
+    /// The PLS decoder's latest detection since the previous update (a new
+    /// decode that completes or continues `pls_count` equal confident
+    /// decodes of data headers in a row).
+    pub pls: Option<PlsDecode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,6 +150,13 @@ pub struct ScanStatus {
     pub pilots: bool,
     pub dwell_s: f64,
     pub elapsed_s: f64,
+    /// The scan uses the PLS decoder (2 hypotheses: pilots off / on).
+    pub pls: bool,
+    /// The current hypothesis is what the PLS decoder detected.
+    pub detected: bool,
+    /// The PLS decoder detected a MODCOD this receiver cannot decode
+    /// (e.g. "8psk2/3", "qpsk3/4 short").
+    pub unsupported: Option<String>,
 }
 
 pub struct Scanner {
@@ -138,13 +169,25 @@ pub struct Scanner {
     pub current: Hyp,
     consec_fail: u32,
     last_ok: f64,
+    /// PLS mode (the core decodes the PLHEADERs).
+    pls: bool,
+    /// The last PLS detection, if it was a code this receiver decodes.
+    pub detected: Option<Hyp>,
+    /// When the PLS decoder last confirmed the current hypothesis.
+    confirmed_at: Option<f64>,
+    /// The last PLS detection was a code this receiver cannot decode.
+    pub unsupported: Option<String>,
 }
 
 impl Scanner {
-    /// A scan starting now (`t`): load [`Scanner::current`].
-    pub fn new(cfg: ScanCfg, sym_rate: f64, t: f64) -> Scanner {
+    /// A scan starting now (`t`): load [`Scanner::current`]. `pls`: the
+    /// core has the PLS decoder (used if `cfg.pls`).
+    pub fn new(cfg: ScanCfg, sym_rate: f64, t: f64, pls: bool) -> Scanner {
+        let pls = pls && cfg.pls;
+        let mods = cfg.modcods();
+        let mods = if pls { &mods[..1] } else { &mods[..] };
         let list: Vec<Hyp> =
-            cfg.modcods().into_iter().flat_map(|m| [Hyp { modcod: m, pilots: false }, Hyp { modcod: m, pilots: true }]).collect();
+            mods.iter().flat_map(|&m| [Hyp { modcod: m, pilots: false }, Hyp { modcod: m, pilots: true }]).collect();
         Scanner {
             cfg,
             sym_rate,
@@ -154,11 +197,57 @@ impl Scanner {
             pass: 1,
             consec_fail: 0,
             last_ok: t,
+            pls,
+            detected: None,
+            confirmed_at: None,
+            unsupported: None,
         }
     }
 
+    /// The PLS decoder confirmed the current hypothesis within its dwell.
+    fn confirmed(&self, t: f64) -> bool {
+        self.confirmed_at.is_some_and(|c| t - c < self.dwell(self.current))
+    }
+
+    /// Whether the scan uses the PLS decoder.
+    pub fn uses_pls(&self) -> bool {
+        self.pls
+    }
+
+    /// Equal decodes a PLS detection needs.
+    pub fn pls_count(&self) -> u32 {
+        self.cfg.pls_count
+    }
+
+    /// A PLS detection: Some(hypothesis) to load when it is a decodable
+    /// code other than the current one.
+    fn pls_detection(&mut self, d: PlsDecode, t: f64) -> Option<Hyp> {
+        let Some(m) = d.qpsk() else {
+            self.unsupported = Some(format!("{}{}", d.name(), if d.short { " short" } else { "" }));
+            return None;
+        };
+        self.unsupported = None;
+        let h = Hyp { modcod: m, pilots: d.pilots };
+        self.detected = Some(h);
+        self.confirmed_at = Some(t);
+        if h == self.current {
+            return None;
+        }
+        // the detected code first, then the other pilot setting
+        self.list = vec![h, Hyp { modcod: m, pilots: !h.pilots }];
+        self.pass = 1;
+        self.phase = Phase::Scanning { idx: 0, since: t };
+        self.consec_fail = 0;
+        let changed = h != self.current;
+        self.current = h;
+        changed.then_some(h)
+    }
+
+    /// Time per hypothesis; with the PLS decoder `pls_count` frames more
+    /// (the detection's decodes come after the acquisition).
     pub fn dwell(&self, h: Hyp) -> f64 {
-        (self.cfg.dwell_frames * frame_s(h.pilots, self.sym_rate)).clamp(self.cfg.min_dwell_s, self.cfg.max_dwell_s)
+        let n = self.cfg.dwell_frames + if self.pls { self.cfg.pls_count as f64 } else { 0.0 };
+        (n * frame_s(h.pilots, self.sym_rate)).clamp(self.cfg.min_dwell_s, self.cfg.max_dwell_s)
     }
 
     /// Time without decoded frames after which a lock counts as lost.
@@ -195,6 +284,11 @@ impl Scanner {
             }
             return None;
         }
+        if let (true, Some(d)) = (self.pls, o.pls) {
+            if let Some(h) = self.pls_detection(d, t) {
+                return Some(h);
+            }
+        }
         if o.fs_locked {
             self.consec_fail += o.failed_frames;
         } else {
@@ -202,8 +296,14 @@ impl Scanner {
         }
         match self.phase {
             Phase::Scanning { idx, since } => {
+                // what the PLHEADERs say: keep it (frames fail on SNR, not on the hypothesis)
+                if self.confirmed(t) {
+                    return None;
+                }
                 let dwell = self.dwell(self.current);
-                let early = o.fs_locked && self.cfg.fail_frames > 0 && self.consec_fail >= self.cfg.fail_frames;
+                // (with the PLS decoder failing frames say nothing: wait for its detection)
+                let early =
+                    !self.pls && o.fs_locked && self.cfg.fail_frames > 0 && self.consec_fail >= self.cfg.fail_frames;
                 if t - since >= dwell || early {
                     return self.goto(idx + 1, t);
                 }
@@ -245,6 +345,9 @@ impl Scanner {
                 pilots: self.current.pilots,
                 dwell_s: self.dwell(self.current),
                 elapsed_s: t - since,
+                pls: self.pls,
+                detected: self.detected == Some(self.current) && self.confirmed(t),
+                unsupported: self.unsupported.clone(),
             }),
             _ => None,
         }
@@ -264,7 +367,7 @@ mod tests {
     fn run(truth: Hyp, sym_rate: f64, cfg: ScanCfg, limit: f64) -> (f64, Scanner) {
         let mut t = 0.0;
         let dt = 0.05;
-        let mut s = Scanner::new(cfg, sym_rate, t);
+        let mut s = Scanner::new(cfg, sym_rate, t, false);
         let mut loaded_at = 0.0;
         let tf = frame_s(truth.pilots, sym_rate);
         let acq = 3.0 * tf;
@@ -272,9 +375,9 @@ mod tests {
             t += dt;
             let el = t - loaded_at;
             let o = if s.current == truth && el > acq {
-                Obs { fs_locked: true, ok_frames: 1, failed_frames: 0 }
+                Obs { fs_locked: true, ok_frames: 1, failed_frames: 0, pls: None }
             } else if el > acq {
-                Obs { fs_locked: true, ok_frames: 0, failed_frames: (dt / tf).ceil() as u32 }
+                Obs { fs_locked: true, ok_frames: 0, failed_frames: (dt / tf).ceil() as u32, pls: None }
             } else {
                 Obs::default()
             };
@@ -303,15 +406,15 @@ mod tests {
 
     #[test]
     fn dwell_scales_with_frame_time() {
-        let s = Scanner::new(ScanCfg::default(), 333e3, 0.0);
+        let s = Scanner::new(ScanCfg::default(), 333e3, 0.0, false);
         let h = Hyp { modcod: m("qpsk1/2"), pilots: false };
         assert!((s.dwell(h) - 8.0 * 32490.0 / 333e3).abs() < 1e-9);
-        let s = Scanner::new(ScanCfg::default(), 2e6, 0.0);
+        let s = Scanner::new(ScanCfg::default(), 2e6, 0.0, false);
         assert_eq!(s.dwell(h), 0.3);
         // a slow rate: about 1 s per frame, capped at max_dwell_s
-        let s = Scanner::new(ScanCfg::default(), 33e3, 0.0);
+        let s = Scanner::new(ScanCfg::default(), 33e3, 0.0, false);
         assert!((s.dwell(h) - 8.0 * 32490.0 / 33e3).abs() < 1e-9);
-        let s = Scanner::new(ScanCfg { dwell_frames: 20.0, ..Default::default() }, 33e3, 0.0);
+        let s = Scanner::new(ScanCfg { dwell_frames: 20.0, ..Default::default() }, 33e3, 0.0, false);
         assert_eq!(s.dwell(h), 12.0);
     }
 
@@ -331,7 +434,7 @@ mod tests {
 
     #[test]
     fn loss_and_rescan() {
-        let mut s = Scanner::new(ScanCfg::default(), 1e6, 0.0);
+        let mut s = Scanner::new(ScanCfg::default(), 1e6, 0.0, false);
         let truth = s.list[5];
         while s.current != truth {
             let t = match s.phase {
@@ -341,7 +444,7 @@ mod tests {
             s.update(t, Obs::default());
         }
         let t0 = 100.0;
-        s.update(t0, Obs { fs_locked: true, ok_frames: 3, failed_frames: 0 });
+        s.update(t0, Obs { fs_locked: true, ok_frames: 3, failed_frames: 0, pls: None });
         assert_eq!(s.phase, Phase::Locked);
         assert!(s.status(t0).is_none());
         // frames stop decoding (frame sync still locked): lost after ~1 s,
@@ -351,7 +454,7 @@ mod tests {
         s.update(t0 + 1.1, Obs { fs_locked: true, ..Default::default() });
         assert!(matches!(s.phase, Phase::Lost { .. }));
         // comes back within relock_s: locked again without a rescan
-        s.update(t0 + 3.0, Obs { fs_locked: true, ok_frames: 1, failed_frames: 0 });
+        s.update(t0 + 3.0, Obs { fs_locked: true, ok_frames: 1, failed_frames: 0, pls: None });
         assert_eq!(s.phase, Phase::Locked);
         s.update(t0 + 5.0, Obs::default());
         assert!(matches!(s.phase, Phase::Lost { .. }));
@@ -361,6 +464,110 @@ mod tests {
         assert!(matches!(s.phase, Phase::Scanning { idx: 0, .. }));
         assert_eq!(s.current, truth, "rescan starts with the found MODCOD");
         assert_eq!(s.status(t0 + 10.1).unwrap().count, 22);
+    }
+
+    /// The PL core with the PLS decoder: frame sync locks after `acq` on
+    /// every hypothesis; with the right pilots every frame's header is
+    /// decoded (`code`), a detection after `pls_count` frames.
+    fn run_pls(truth: Hyp, code: PlsDecode, sym_rate: f64, cfg: ScanCfg, limit: f64) -> (f64, Scanner, u32) {
+        let mut t = 0.0;
+        let dt = 0.05;
+        let mut s = Scanner::new(cfg, sym_rate, t, true);
+        let mut loaded_at = 0.0;
+        let tf = frame_s(truth.pilots, sym_rate);
+        let acq = 3.0 * tf;
+        let mut loads = 0;
+        while t < limit {
+            t += dt;
+            let el = t - loaded_at;
+            let pls = (s.current.pilots == truth.pilots && el > acq + s.pls_count() as f64 * tf).then_some(code);
+            let o = if s.current == truth && el > acq {
+                Obs { fs_locked: true, ok_frames: 1, failed_frames: 0, pls }
+            } else if el > acq {
+                Obs { fs_locked: true, ok_frames: 0, failed_frames: (dt / tf).ceil() as u32, pls }
+            } else {
+                Obs::default()
+            };
+            if s.update(t, o).is_some() {
+                loaded_at = t;
+                loads += 1;
+            }
+            if s.phase == Phase::Locked {
+                return (t, s, loads);
+            }
+        }
+        (f64::INFINITY, s, loads)
+    }
+
+    fn code_of(h: Hyp) -> PlsDecode {
+        PlsDecode { modcod: h.modcod.modcod(), pilots: h.pilots, confident: true, valid: true, ..Default::default() }
+    }
+
+    #[test]
+    fn pls_finds_every_hypothesis_in_two_steps() {
+        let cfg = ScanCfg::default();
+        for mc in Modcod::all() {
+            for pilots in [false, true] {
+                let truth = Hyp { modcod: mc, pilots };
+                let (t, s, loads) = run_pls(truth, code_of(truth), 1e6, cfg.clone(), 60.0);
+                assert!(t.is_finite(), "{mc} pilots {pilots} not found");
+                assert_eq!(s.current, truth);
+                assert_eq!(s.count(), 2);
+                // at most: pilots toggled once, then the detected code
+                assert!(loads <= 2, "{mc} {pilots}: {loads} loads");
+                // one dwell for the wrong pilots + acquisition + detection + acquisition
+                let tf = frame_s(pilots, 1e6);
+                assert!(t < s.dwell(truth) + 2.0 * (3.0 * tf + 3.0 * tf) + 0.3, "{mc} {pilots}: {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn pls_keeps_a_confirmed_hypothesis_and_reports_unsupported() {
+        let truth = Hyp { modcod: m("qpsk3/4"), pilots: true };
+        let mut s = Scanner::new(ScanCfg::default(), 333e3, 0.0, true);
+        assert!(s.uses_pls());
+        assert_eq!(s.status(0.0).unwrap().count, 2);
+        // a detection: loaded at once
+        let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 1, pls: Some(code_of(truth)) };
+        assert_eq!(s.update(0.5, o), Some(truth));
+        // frames keep failing (low SNR): the confirmed hypothesis stays
+        for k in 1..400 {
+            let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 5, pls: Some(code_of(truth)) };
+            assert_eq!(s.update(0.5 + k as f64 * 0.1, o), None);
+        }
+        let st = s.status(40.0).unwrap();
+        assert!(st.detected && st.pls && st.unsupported.is_none());
+        // 8PSK: reported, not loaded
+        let d = PlsDecode { modcod: 13, pilots: false, confident: true, valid: true, ..Default::default() };
+        let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 1, pls: Some(d) };
+        assert_eq!(s.update(41.0, o), None);
+        assert_eq!(s.status(41.0).unwrap().unsupported.as_deref(), Some("8psk2/3"));
+        assert_eq!(s.current, truth);
+        // short frames are not supported either
+        let d = PlsDecode { short: true, ..code_of(truth) };
+        s.update(41.1, Obs { pls: Some(d), ..Default::default() });
+        assert_eq!(s.status(41.1).unwrap().unsupported.as_deref(), Some("qpsk3/4 short"));
+        // locked, then the transmitter changes MODCOD: loaded on the first detection
+        s.update(42.0, Obs { fs_locked: true, ok_frames: 3, ..Default::default() });
+        assert_eq!(s.phase, Phase::Locked);
+        let new = Hyp { modcod: m("qpsk1/2"), pilots: false };
+        let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 2, pls: Some(code_of(new)) };
+        assert_eq!(s.update(42.5, o), Some(new));
+        assert!(matches!(s.phase, Phase::Scanning { idx: 0, .. }));
+    }
+
+    #[test]
+    fn pls_disabled_or_old_core_scans_all() {
+        let s = Scanner::new(ScanCfg { pls: false, ..Default::default() }, 1e6, 0.0, true);
+        assert!(!s.uses_pls());
+        assert_eq!(s.count(), 22);
+        let s = Scanner::new(ScanCfg::default(), 1e6, 0.0, false);
+        assert_eq!(s.count(), 22);
+        // detections are ignored without PLS mode
+        let mut s = s;
+        let o = Obs { fs_locked: true, pls: Some(code_of(Hyp { modcod: m("qpsk9/10"), pilots: true })), ..Default::default() };
+        assert_eq!(s.update(0.01, o), None);
     }
 
     #[test]

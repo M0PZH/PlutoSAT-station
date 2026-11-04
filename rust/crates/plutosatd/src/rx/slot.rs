@@ -2,7 +2,8 @@
 //! runs (opened on start, closed on stop so the CLI can use it again), polls
 //! the DMA packets at a rate that follows the frame duration, decodes the
 //! status at 5 Hz, reads constellation snapshots, runs the MODCOD scan and
-//! feeds the TS path.
+//! feeds the TS path. With the PLS decoder (core >= 1.2) it reads PLS_DATA
+//! on every poll for the scan's detections.
 
 use super::driver::{qpsk_mer_db, RxHw, PKT_BYTES};
 use super::scan::{frame_s, Hyp, Obs, Phase, Scanner};
@@ -13,7 +14,10 @@ use crate::proto;
 use crate::util::{num, round, unix_time, unix_us};
 use axum::body::Bytes;
 use axum::extract::ws::Message;
-use plutosat_dsp::dvbs2::rx::{BerMeter, FrameTracker, PacketHeader, PacketResult, RxStatus, StatusRegs};
+use plutosat_dsp::dvbs2::rx::{
+    BerMeter, FrameTracker, PacketHeader, PacketResult, PlsDecode, PlsDetector, PlsStatus, RxSetup, RxStatus, StatusRegs,
+    PLS_NAMES,
+};
 use plutosat_dsp::modcod::Modcod;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -341,6 +345,10 @@ struct Run {
     mer: Option<f64>,
     locked_at: Option<Instant>,
     scan_started: Instant,
+    /// PLS detections for the scan (core >= 1.2, scan.pls).
+    pls_det: Option<PlsDetector>,
+    pls_found: Option<PlsDecode>,
+    pls_unsupported: Option<String>,
 }
 
 impl Run {
@@ -352,7 +360,7 @@ impl Run {
         let (hyp, scanner) = match cfg.modcod {
             ModcodSel::Fixed(m) => (Hyp { modcod: m, pilots: cfg.pilots }, None),
             ModcodSel::Auto => {
-                let s = Scanner::new(cfg.scan.clone(), sr, t);
+                let s = Scanner::new(cfg.scan.clone(), sr, t, RxSetup::has_pls(hw.version()));
                 (s.current, Some(s))
             }
         };
@@ -395,6 +403,9 @@ impl Run {
             mer: None,
             locked_at: None,
             scan_started: now,
+            pls_det: None,
+            pls_found: None,
+            pls_unsupported: None,
             cfg,
         };
         r.load(hyp)?;
@@ -431,6 +442,12 @@ impl Run {
         self.trk_crc += self.tracker.deframer.stats.crc_errors;
         self.hw.stop();
         self.hw.start(&s)?;
+        // detections count decodes of this run of the core only
+        self.pls_found = None;
+        self.pls_det = match (&self.scanner, self.hw.pls_data()) {
+            (Some(sc), Some(v)) if sc.uses_pls() => Some(PlsDetector::new(sc.pls_count(), v)),
+            _ => None,
+        };
         self.hyp = h;
         self.tracker = FrameTracker::new(h.modcod);
         self.ber = BerMeter::default();
@@ -488,9 +505,21 @@ impl Run {
                 PacketResult::BadPacket => {}
             }
         }
-        // while scanning, judge a hypothesis as soon as frames come in
+        // the PLS decoder's detections (one register read)
+        if let (Some(det), Some(v)) = (self.pls_det.as_mut(), self.hw.pls_data()) {
+            if let Some(d) = det.update(v) {
+                self.pls_found = Some(d);
+            }
+        }
+        // (a detection of another code than the loaded one acts at once)
+        let detection = match (&self.pls_found, &self.scanner) {
+            (Some(d), Some(sc)) => d.qpsk() != Some(sc.current.modcod) || d.pilots != sc.current.pilots,
+            _ => false,
+        };
+        // while scanning, judge a hypothesis as soon as frames (or a new
+        // PLS detection) come in
         let scanning = self.scanner.as_ref().is_some_and(|s| matches!(s.phase, Phase::Scanning { .. }));
-        if scanning && self.ok_frames + self.failed_frames > 0 {
+        if (scanning && self.ok_frames + self.failed_frames > 0) || detection {
             let fs = self.hw.status().fs_state & 3 == 2;
             self.scan_update(fs)?;
         }
@@ -516,16 +545,28 @@ impl Run {
 
     /// Feed the scan with what happened since the last call.
     fn scan_update(&mut self, fs_locked: bool) -> Result<(), String> {
-        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames };
+        let pls = self.pls_found.take();
+        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames, pls };
         self.ok_frames = 0;
         self.failed_frames = 0;
         let t = self.now_s();
         let slot = format!("rx{}", self.sh.slot);
         if let Some((was, load)) = self.scanner.as_mut().map(|sc| (sc.phase, sc.update(t, obs))) {
             if let Some(h) = load {
+                let det = pls.is_some_and(|d| d.qpsk() == Some(h.modcod) && d.pilots == h.pilots);
                 self.load(h)?;
+                if det {
+                    let msg = format!("PLS: {}{} detected", h.modcod.name(), if h.pilots { " pilots" } else { "" });
+                    self.hub.event("info", &slot, &msg);
+                }
             }
             let sc = self.scanner.as_ref().unwrap();
+            if sc.unsupported != self.pls_unsupported {
+                self.pls_unsupported = sc.unsupported.clone();
+                if let Some(u) = &self.pls_unsupported {
+                    self.hub.event("warn", &slot, &format!("PLS: {u} detected: not supported by this receiver (QPSK, normal frames)"));
+                }
+            }
             match (was, sc.phase) {
                 (Phase::Scanning { .. }, Phase::Locked) => {
                     let msg = format!(
@@ -620,7 +661,9 @@ impl Run {
             "scan": self.scanner.as_ref().and_then(|s| s.status(t)).map(|s| json!({
                 "index": s.index, "count": s.count, "pass": s.pass, "modcod": s.modcod,
                 "pilots": s.pilots, "dwell_s": round(s.dwell_s, 3), "elapsed_s": round(s.elapsed_s, 3),
+                "pls": s.pls, "detected": s.detected, "unsupported": s.unsupported,
             })),
+            "pls": st.pls.as_ref().map(|p| self.pls_json(p, st.freq_hz, fs_locked)),
             "sym_rate": round(self.sr, 3),
             "sym_rate_config": self.cfg.sym_rate,
             "decimation": {"cic": self.decim.0, "fir": self.decim.1, "total": self.decim.0 * self.decim.1,
@@ -652,6 +695,38 @@ impl Run {
             },
             "service": self.ts.service().map(|(n, p)| json!({"name": n, "provider": p})),
             "error": null,
+        })
+    }
+
+    /// The PLS decoder's status (api.md 3.3 `pls`).
+    fn pls_json(&self, p: &PlsStatus, carrier_freq_hz: f64, fs_locked: bool) -> Value {
+        let dec = |d: &PlsDecode| {
+            json!({
+                "modcod": d.name(), "pilots": d.pilots, "short": d.short, "supported": d.qpsk().is_some(),
+                "confident": d.confident, "carrier": d.carrier, "grid": d.grid,
+            })
+        };
+        let data = p.data.valid.then(|| {
+            let mut v = dec(&p.data);
+            v["matches"] = json!(!p.data.differs(self.hyp.modcod, self.hyp.pilots));
+            v
+        });
+        let seen: Vec<&str> = (0..32).filter(|m| p.seen >> m & 1 != 0).map(|m| PLS_NAMES[m]).collect();
+        // the signal's frequency from the DDC by the last confident decode
+        // (the carrier's estimate if it used it: valid only while frame sync is locked)
+        let freq = p.signal_freq_hz(carrier_freq_hz).filter(|_| !p.last.carrier || fs_locked);
+        json!({
+            "data": data,
+            "last": p.last.valid.then(|| dec(&p.last)),
+            "data_decodes": p.data.count,
+            "decodes": p.last.count,
+            "freq_hz": freq.map(|f| round(f, 1)),
+            "best": p.best,
+            "second": p.second,
+            "diff_modcod": p.diff_modcod,
+            "diff_pilots": p.diff_pilots,
+            "skipped": p.skipped,
+            "seen": seen,
         })
     }
 

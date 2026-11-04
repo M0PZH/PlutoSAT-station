@@ -478,3 +478,94 @@ async fn service_back(ws: &mut Ws, secs: f64) -> (bool, Value, Value) {
     .await;
     (ok, st, media)
 }
+
+/// MODCOD auto with the PLS decoder (core 1.2) and without it (1.1): the
+/// same signal (qpsk1/4 pilots, the last of the 22 hypotheses) is found
+/// both ways, with PLS in two loads (pilots on, then the detected code);
+/// an 8PSK signal is reported, not loaded.
+#[tokio::test]
+async fn modcod_auto_with_and_without_pls() {
+    let (m, pilots) = ("qpsk1/4".parse::<Modcod>().unwrap(), true);
+    let sr = 1e6;
+    let rate = ts_bitrate(m, pilots, sr);
+    let mut times = Vec::new();
+    for version in [0x0001_0200u32, 0x0001_0100] {
+        let fake = FakeRxDevice::new(FakeSignal {
+            modcod: m,
+            pilots,
+            sym_rate: sr,
+            gold: 0,
+            offset_hz: 0.0,
+            esn0_db: 9.0,
+            adc_rate: 12e6,
+            ts: TsSource::Synth(Box::new(Synth::new(rate))),
+        });
+        fake.set_version(version);
+        let mut cfg = Config::default();
+        cfg.rx0.rx.sym_rate = sr;
+        cfg.rx0.rx.auto_start = true;
+        let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let r = plutosatd::api::router(app.clone());
+        tokio::spawn(async move { axum::serve(listener, r).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status"]})).await;
+        let t0 = Instant::now();
+        app.auto_start().await;
+        let (mut st, mut scan, mut events) = (Value::Null, Value::Null, Vec::new());
+        let ok = until(&mut ws, 20.0, |msg| {
+            if let Some(v) = json_of(msg) {
+                if v["type"] == "event" {
+                    events.push(v["message"].as_str().unwrap_or("").to_string());
+                }
+                if v["type"] == "rx.status" {
+                    if v["scan"].is_object() {
+                        scan = v["scan"].clone();
+                    }
+                    if v["locked"] == true {
+                        st = v;
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        let dt = t0.elapsed().as_secs_f64();
+        assert!(ok, "core {version:x}: no lock: {st} {events:?}");
+        assert_eq!((st["modcod"].as_str(), st["pilots"].as_bool()), (Some(m.name()), Some(pilots)));
+        if version >= 0x0001_0200 {
+            assert_eq!(scan["pls"], true, "{scan}");
+            assert_eq!(scan["count"], 2, "{scan}");
+            assert!(events.iter().any(|e| e.contains("PLS: qpsk1/4 pilots detected")), "{events:?}");
+            let p = &st["pls"];
+            assert_eq!(p["data"]["modcod"], "qpsk1/4", "{p}");
+            assert_eq!((p["data"]["pilots"].as_bool(), p["data"]["matches"].as_bool()), (Some(true), Some(true)), "{p}");
+            assert!(p["seen"].as_array().unwrap().iter().any(|s| s == "qpsk1/4"), "{p}");
+        } else {
+            assert_eq!(scan["pls"], false, "{scan}");
+            assert_eq!(scan["count"], 22, "{scan}");
+            assert!(st["pls"].is_null(), "no PLS decoder: {st}");
+        }
+        eprintln!("core {version:08x}: qpsk1/4 pilots found after {dt:.2} s");
+        times.push(dt);
+        if version >= 0x0001_0200 {
+            // the transmitter switches to 8PSK: reported, not loaded
+            fake.set_pls_code(Some(13));
+            fake.set_modcod("qpsk2/3".parse().unwrap(), false);
+            let mut warned = false;
+            until(&mut ws, 10.0, |msg| {
+                if let Some(v) = json_of(msg) {
+                    warned |= v["type"] == "event" && v["message"].as_str().unwrap_or("").contains("8psk2/3");
+                }
+                warned
+            })
+            .await;
+            assert!(warned, "8PSK not reported");
+        }
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+    }
+    assert!(times[0] < times[1], "PLS scan not faster: {times:?}");
+}
