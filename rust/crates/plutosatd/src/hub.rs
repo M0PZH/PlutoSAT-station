@@ -15,6 +15,10 @@ use tokio::sync::Notify;
 
 /// RX slots in the API.
 pub const SLOTS: u8 = 2;
+/// "Latest only" queue key of the narrowband meter.
+pub const NB_METER_KEY: u32 = 0x500;
+/// Media stream id of narrowband audio of channel c: NB_AUDIO_STREAM + c.
+pub const NB_AUDIO_STREAM: u32 = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stream {
@@ -23,6 +27,10 @@ pub enum Stream {
     Video(u8),
     Audio(u8),
     Spectrum,
+    /// The narrowband overview (nbiq channel 4).
+    NbSpectrum,
+    /// A zoom on the client's own narrowband channel.
+    NbZoom,
     Radio,
     Events,
 }
@@ -35,6 +43,8 @@ impl Stream {
             Stream::Video(n) => format!("rx{n}.video"),
             Stream::Audio(n) => format!("rx{n}.audio"),
             Stream::Spectrum => "spectrum".into(),
+            Stream::NbSpectrum => "nb.spectrum".into(),
+            Stream::NbZoom => "nb.zoom".into(),
             Stream::Radio => "radio".into(),
             Stream::Events => "events".into(),
         }
@@ -43,6 +53,8 @@ impl Stream {
     pub fn parse(s: &str) -> Option<Stream> {
         match s {
             "spectrum" => return Some(Stream::Spectrum),
+            "nb.spectrum" => return Some(Stream::NbSpectrum),
+            "nb.zoom" => return Some(Stream::NbZoom),
             "radio" => return Some(Stream::Radio),
             "events" => return Some(Stream::Events),
             _ => {}
@@ -63,11 +75,13 @@ impl Stream {
     }
 
     /// Key of a "latest only" stream in the client queue.
-    fn latest_key(&self) -> u32 {
+    pub fn latest_key(&self) -> u32 {
         match self {
             Stream::Status(n) => 0x100 | *n as u32,
             Stream::Constellation(n) => 0x200 | *n as u32,
             Stream::Spectrum => 0x300,
+            Stream::NbSpectrum => 0x301,
+            Stream::NbZoom => 0x302,
             _ => 0x400,
         }
     }
@@ -88,8 +102,10 @@ impl Default for SpecOpts {
 pub struct Client {
     pub id: u64,
     pub role: Role,
+    /// The login session token the connection was opened with.
+    pub token: Option<String>,
     subs: Mutex<Vec<Stream>>,
-    spec: Mutex<SpecOpts>,
+    spec: Mutex<Vec<(Stream, SpecOpts)>>,
     queue: Mutex<ClientQueue>,
     notify: Notify,
     pub closed: AtomicBool,
@@ -121,8 +137,25 @@ impl Client {
         self.subs.lock().unwrap().contains(&s)
     }
 
-    pub fn set_spec_opts(&self, o: SpecOpts) {
-        *self.spec.lock().unwrap() = o;
+    /// Bins / format of one spectrum stream.
+    pub fn set_spec_opts(&self, s: Stream, o: SpecOpts) {
+        let mut v = self.spec.lock().unwrap();
+        v.retain(|x| x.0 != s);
+        v.push((s, o));
+    }
+
+    pub fn spec_opts(&self, s: Stream) -> SpecOpts {
+        self.spec.lock().unwrap().iter().find(|x| x.0 == s).map(|x| x.1).unwrap_or_default()
+    }
+
+    /// Narrowband audio (own limits: real time).
+    pub fn push_nb_audio(&self, m: Media, max_bytes: usize, max_ms: f64) {
+        self.with_queue(|q| q.push_audio_capped(m, max_bytes, max_ms));
+    }
+
+    /// Newest-only message under a raw key.
+    pub fn send_latest_key(&self, key: u32, msg: Message) {
+        self.with_queue(|q| q.push_latest(key, msg));
     }
 
     fn with_queue(&self, f: impl FnOnce(&mut ClientQueue)) {
@@ -179,12 +212,13 @@ impl Hub {
         Hub { clients: RwLock::new(Vec::new()), limits, next_id: AtomicU64::new(1) }
     }
 
-    pub fn add(&self, role: Role) -> Arc<Client> {
+    pub fn add(&self, role: Role, token: Option<String>) -> Arc<Client> {
         let c = Arc::new(Client {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             role,
+            token,
             subs: Mutex::new(Vec::new()),
-            spec: Mutex::new(SpecOpts::default()),
+            spec: Mutex::new(Vec::new()),
             queue: Mutex::new(ClientQueue::new(self.limits)),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
@@ -204,6 +238,29 @@ impl Hub {
 
     pub fn clients(&self) -> usize {
         self.clients.read().unwrap().len()
+    }
+
+    pub fn get(&self, id: u64) -> Option<Arc<Client>> {
+        self.clients.read().unwrap().iter().find(|c| c.id == id).cloned()
+    }
+
+    /// Clients subscribed to a stream.
+    pub fn count(&self, s: Stream) -> usize {
+        self.clients.read().unwrap().iter().filter(|c| c.is_subscribed(s)).count()
+    }
+
+    /// Per client: id, role, queued bytes, drop counters.
+    pub fn client_stats(&self) -> Vec<serde_json::Value> {
+        self.clients
+            .read()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let (bytes, st) = c.queue_info();
+                serde_json::json!({"id": c.id, "role": c.role.as_str(), "queued_bytes": bytes,
+                    "streams": c.subscriptions().iter().map(|s| s.name()).collect::<Vec<_>>(), "queue": st})
+            })
+            .collect()
     }
 
     /// Close every client (shutdown).
@@ -254,14 +311,25 @@ impl Hub {
         self.each(Stream::Audio(slot), |c| c.with_queue(|q| q.push_audio(m.clone())));
     }
 
-    /// A spectrum frame, encoded once per distinct client option set.
-    pub fn publish_spectrum(&self, encode: impl Fn(SpecOpts) -> Vec<u8>) {
+    /// A spectrum frame of stream `s`, encoded once per distinct client
+    /// option set.
+    pub fn publish_spectrum(&self, s: Stream, encode: impl Fn(SpecOpts) -> Vec<u8>) {
         let mut cache: HashMap<SpecOpts, Bytes> = HashMap::new();
-        self.each(Stream::Spectrum, |c| {
-            let o = *c.spec.lock().unwrap();
+        self.each(s, |c| {
+            let o = c.spec_opts(s);
             let b = cache.entry(o).or_insert_with(|| Bytes::from(encode(o))).clone();
-            c.send_latest(Stream::Spectrum, Message::Binary(b));
+            c.send_latest(s, Message::Binary(b));
         });
+    }
+
+    /// A spectrum frame of stream `s` to one client (if subscribed).
+    pub fn publish_spectrum_to(&self, client: u64, s: Stream, encode: impl Fn(SpecOpts) -> Vec<u8>) {
+        if let Some(c) = self.get(client) {
+            if c.is_subscribed(s) {
+                let o = c.spec_opts(s);
+                c.send_latest(s, Message::Binary(Bytes::from(encode(o))));
+            }
+        }
     }
 
     /// An `event` message to everyone (and the log).
@@ -282,7 +350,7 @@ mod tests {
 
     #[test]
     fn names() {
-        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::Radio, Stream::Events] {
+        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::NbSpectrum, Stream::NbZoom, Stream::Radio, Stream::Events] {
             assert_eq!(Stream::parse(&s.name()), Some(s));
         }
         assert_eq!(Stream::parse("rx2.video"), None);

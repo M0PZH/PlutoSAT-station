@@ -13,20 +13,25 @@
 //! | [`media`] | codec strings, audio frame splitting (browser path) |
 //! | [`queue`], [`hub`] | per-client queues and their drop policies, fan-out |
 //! | [`proto`] | binary WebSocket message layout |
-//! | [`spectrum`] | spectrum sources (PL FFT, simulation) and broadcast |
+//! | [`spectrum`], [`fftsched`] | spectrum sources (PL FFT, simulation), FFT time-sharing, broadcast |
+//! | [`nb`] | narrowband receive: nbiq driver, simulated core, channel allocation, sessions, demodulation |
 //! | [`radio`] | AD9363 settings |
 //! | [`api`], [`ws`] | HTTP routes and the `/ws` protocol |
+//! | [`tls`] | HTTPS (rustls): configured or self-signed certificate, HTTP redirect |
 
 pub mod api;
 pub mod app;
 pub mod auth;
 pub mod config;
+pub mod fftsched;
 pub mod hub;
 pub mod media;
+pub mod nb;
 pub mod proto;
 pub mod queue;
 pub mod radio;
 pub mod rx;
 pub mod spectrum;
+pub mod tls;
 pub mod util;
 pub mod ws;

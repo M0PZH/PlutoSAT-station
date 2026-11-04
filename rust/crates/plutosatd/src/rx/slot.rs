@@ -13,7 +13,7 @@ use crate::proto;
 use crate::util::{num, round, unix_time, unix_us};
 use axum::body::Bytes;
 use axum::extract::ws::Message;
-use plutosat_dsp::dvbs2::rx::{BerMeter, FrameTracker, PacketHeader, PacketResult, RxParams, RxStatus, StatusRegs};
+use plutosat_dsp::dvbs2::rx::{BerMeter, FrameTracker, PacketHeader, PacketResult, RxStatus, StatusRegs};
 use plutosat_dsp::modcod::Modcod;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +38,10 @@ pub struct SlotShared {
     pub status: Mutex<Value>,
     /// The latest `rx.media` message (JSON text, empty before the first).
     pub media: Arc<Mutex<String>>,
+    /// Media counters of the TS path (`GET /api/stats` `slots`).
+    pub media_stats: Mutex<Value>,
+    /// Timeline epoch of the slot's media (api.md 3.4).
+    pub epoch: Arc<std::sync::atomic::AtomicU32>,
     pub adc_rate: f64,
 }
 
@@ -74,6 +78,8 @@ impl Slot {
             running: AtomicBool::new(false),
             status: Mutex::new(idle_status(slot, available, None)),
             media: Arc::new(Mutex::new(String::new())),
+            media_stats: Mutex::new(json!({"slot": slot})),
+            epoch: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             adc_rate,
         });
         let (tx, thread) = match factory {
@@ -297,7 +303,9 @@ struct Run {
     hub: Arc<Hub>,
     hw: Box<dyn RxHw>,
     cfg: RxConfig,
-    decim: u32,
+    /// DDC decimation R x D and the exact symbol rate.
+    decim: (u32, u32),
+    sr: f64,
     hyp: Hyp,
     scanner: Option<Scanner>,
     tracker: FrameTracker,
@@ -337,23 +345,25 @@ struct Run {
 
 impl Run {
     fn new(sh: Arc<SlotShared>, hub: Arc<Hub>, hw: Box<dyn RxHw>, cfg: RxConfig, udp: &UdpCfg) -> Result<Run, String> {
-        let decim = cfg.decimation(sh.adc_rate)?;
+        let (cr, fd, sr) = cfg.decimation(sh.adc_rate)?;
+        let decim = (cr, fd);
         let now = Instant::now();
         let t = 0.0;
         let (hyp, scanner) = match cfg.modcod {
             ModcodSel::Fixed(m) => (Hyp { modcod: m, pilots: cfg.pilots }, None),
             ModcodSel::Auto => {
-                let s = Scanner::new(cfg.scan.clone(), cfg.sym_rate, t);
+                let s = Scanner::new(cfg.scan.clone(), sr, t);
                 (s.current, Some(s))
             }
         };
         let udp_out = if udp.enabled { Some(UdpOut::new(udp)?) } else { None };
-        let ts = TsPath::new(sh.slot, hub.clone(), udp_out, sh.media.clone());
+        let ts = TsPath::new(sh.slot, hub.clone(), udp_out, sh.media.clone()).with_epoch(sh.epoch.clone());
         let mut r = Run {
             sh,
             hub,
             hw,
             decim,
+            sr,
             hyp,
             scanner,
             tracker: FrameTracker::new(hyp.modcod),
@@ -393,9 +403,10 @@ impl Run {
 
     fn describe(&self) -> String {
         format!(
-            "{} S/s (decimation {}), offset {:.0} Hz, MODCOD {}{}",
-            self.cfg.sym_rate,
-            self.decim,
+            "{:.1} S/s (decimation {} x {}), offset {:.0} Hz, MODCOD {}{}",
+            self.sr,
+            self.decim.0,
+            self.decim.1,
             self.cfg.offset_hz,
             match self.cfg.modcod {
                 ModcodSel::Auto => "auto".to_string(),
@@ -411,21 +422,7 @@ impl Run {
 
     /// Load a MODCOD / pilots hypothesis: register values, core restart.
     fn load(&mut self, h: Hyp) -> Result<(), String> {
-        let p = RxParams {
-            sym_rate: self.cfg.sym_rate,
-            decim: Some(self.decim),
-            modcod: h.modcod,
-            pilots: h.pilots,
-            rolloff: self.cfg.rolloff,
-            gold: self.cfg.gold,
-            offset_hz: self.cfg.offset_hz,
-            ddc_gain: self.cfg.ddc_gain,
-            iterations: self.cfg.iterations,
-        };
-        let mut s = p.setup().map_err(|e| e.0)?;
-        // the ADC runs at adc_rate (not 2 x sym_rate x decim when the rate is
-        // not an exact divisor): the NCO step follows the real ADC rate
-        s.ddc_finc = ((-self.cfg.offset_hz / self.sh.adc_rate * 4294967296.0).round() as i64) as u32;
+        let s = self.cfg.rx_params(self.sh.adc_rate, h.modcod, h.pilots).setup().map_err(|e| e.0)?;
         // keep the counters of the previous run of the core
         self.acc = self.acc.add(&self.cur);
         self.cur = Acc::default();
@@ -445,7 +442,7 @@ impl Run {
     fn poll_interval(&self) -> Duration {
         // half a frame, 2..5 ms: the DMA queue (4 transfers) never runs dry
         // and a frame waits at most 5 ms in memory (latency)
-        Duration::from_secs_f64((frame_s(self.hyp.pilots, self.cfg.sym_rate) / 2.0).clamp(0.002, 0.005))
+        Duration::from_secs_f64((frame_s(self.hyp.pilots, self.sr) / 2.0).clamp(0.002, 0.005))
     }
 
     fn set_udp(&mut self, u: &UdpCfg) {
@@ -463,7 +460,7 @@ impl Run {
     }
 
     fn locked(&self) -> bool {
-        let loss = (4.0 * frame_s(self.hyp.pilots, self.cfg.sym_rate)).max(1.0);
+        let loss = (4.0 * frame_s(self.hyp.pilots, self.sr)).max(1.0);
         self.last_ok.is_some_and(|t| t.elapsed().as_secs_f64() < loss)
     }
 
@@ -551,7 +548,7 @@ impl Run {
 
     fn status_tick(&mut self) -> Result<(), String> {
         let regs = self.hw.status();
-        let st = RxStatus::decode(&regs, self.cfg.sym_rate);
+        let st = RxStatus::decode(&regs, self.sr);
         self.cur = Acc::of(&st, &regs);
         if self.ber_t.elapsed() >= Duration::from_secs(1) {
             self.ber_t = Instant::now();
@@ -582,6 +579,7 @@ impl Run {
             }
         }
         self.ts.tick();
+        *self.sh.media_stats.lock().unwrap() = self.ts.stats_json();
         let v = self.status_json(&st, fs_locked, locked);
         let s = v.to_string();
         *self.sh.status.lock().unwrap() = v;
@@ -623,7 +621,10 @@ impl Run {
                 "index": s.index, "count": s.count, "pass": s.pass, "modcod": s.modcod,
                 "pilots": s.pilots, "dwell_s": round(s.dwell_s, 3), "elapsed_s": round(s.elapsed_s, 3),
             })),
-            "sym_rate": self.cfg.sym_rate,
+            "sym_rate": round(self.sr, 3),
+            "sym_rate_config": self.cfg.sym_rate,
+            "decimation": {"cic": self.decim.0, "fir": self.decim.1, "total": self.decim.0 * self.decim.1,
+                           "text": format!("{} x {}", self.decim.0, self.decim.1)},
             "offset_hz": self.cfg.offset_hz,
             "freq_hz": opt(st.freq_hz),
             "esn0_db": if fs_locked && st.esn0_db < 98.0 { num(round(st.esn0_db, 2)) } else { Value::Null },

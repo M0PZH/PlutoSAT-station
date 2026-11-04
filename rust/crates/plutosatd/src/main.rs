@@ -45,7 +45,7 @@ fn main() {
         cfg.hardware.mode = "sim".into();
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-    rt.block_on(run(cfg));
+    rt.block_on(run(cfg, cfg_path));
 }
 
 fn die(msg: &str) -> ! {
@@ -62,29 +62,61 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run(cfg: Config) {
+async fn run(cfg: Config, cfg_path: PathBuf) {
     let hw = match cfg.hardware.mode.as_str() {
         "sim" => Hardware::sim(&cfg).unwrap_or_else(|e| die(&e)),
         "board" => Hardware::board(),
         m => die(&format!("hardware.mode '{m}' (board or sim)")),
     };
     let listen = cfg.http.listen.clone();
+    let tls = plutosatd::tls::from_config(&cfg.http, &cfg_path).unwrap_or_else(|e| die(&format!("TLS: {e}")));
+    let redirect = cfg.http.redirect_listen.clone();
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(&format!("{listen}: {e}")));
-    tracing::info!("plutosatd {} on {listen} ({} hardware)", env!("CARGO_PKG_VERSION"), hw.kind);
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(443);
+    tracing::info!(
+        "plutosatd {} on {}://{listen} ({} hardware)",
+        env!("CARGO_PKG_VERSION"),
+        if tls.is_some() { "https" } else { "http" },
+        hw.kind
+    );
     let app = App::new(cfg, hw);
     app.auto_start().await;
     let a2 = app.clone();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let shutdown = async move {
         shutdown_signal().await;
         tracing::info!("shutting down");
         a2.hub.close_all();
+        let _ = stop_tx.send(true);
     };
+    let router = plutosatd::api::router(app.clone());
+    if tls.is_some() && !redirect.is_empty() {
+        match tokio::net::TcpListener::bind(&redirect).await {
+            Ok(l) => {
+                tracing::info!("plain HTTP on {redirect} redirects to HTTPS port {port}");
+                let mut rx = stop_rx.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(l, plutosatd::tls::redirect_router(port))
+                        .with_graceful_shutdown(async move {
+                            let _ = rx.wait_for(|s| *s).await;
+                        })
+                        .await;
+                });
+            }
+            Err(e) => tracing::error!("{redirect}: {e} (no HTTP redirect)"),
+        }
+    }
     use axum::serve::ListenerExt;
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
-    let server = axum::serve(listener, plutosatd::api::router(app.clone())).with_graceful_shutdown(shutdown);
-    if let Err(e) = server.await {
+    let r = match tls {
+        Some(t) => axum::serve(plutosatd::tls::TlsListener::new(listener, t), router).with_graceful_shutdown(shutdown).await,
+        None => {
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
+            axum::serve(listener, router).with_graceful_shutdown(shutdown).await
+        }
+    };
+    if let Err(e) = r {
         tracing::error!("server: {e}");
     }
     // the hardware is left idle: cores disabled, DMA stopped, FFT stopped

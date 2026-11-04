@@ -64,7 +64,7 @@ struct Got {
 
 fn run(ts: &[u8]) -> Got {
     let hub = Arc::new(Hub::new(Limits { video_max_bytes: 1 << 30, video_max_ms: 1e9, audio_max_bytes: 1 << 30, audio_max_ms: 1e9, control_max: 1000 }));
-    let c = hub.add(Role::User);
+    let c = hub.add(Role::User, None);
     c.subscribe(Stream::Video(0));
     c.subscribe(Stream::Audio(0));
     let store = Arc::new(Mutex::new(String::new()));

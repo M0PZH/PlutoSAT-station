@@ -89,7 +89,9 @@ pub type FakeRx = PlRx<Quiet, Quiet, Arc<SimMem>>;
 pub enum TsSource {
     /// A recorded TS, looped, paced at `rate_bps` (null packets fill the
     /// rest of the channel, as a real transmitter does).
-    File { data: Vec<u8>, pos: usize, rate_bps: f64, sent: u64 },
+    /// `t_last` / `t_off`: the pacing clock continues across restarts of
+    /// the core (whose frame clock starts at 0 again).
+    File { data: Vec<u8>, pos: usize, rate_bps: f64, sent: u64, t_last: f64, t_off: f64 },
     /// Generated: H.264-like video (SPS/PPS/IDR every 25 frames, not
     /// decodable) and AAC ADTS audio in a constant-rate mux.
     Synth(Box<Synth>),
@@ -150,6 +152,11 @@ impl Synth {
         f
     }
 
+    /// The next packet of the generated stream.
+    pub fn next_packet(&mut self, out: &mut [u8; TS_LEN]) {
+        self.next(out)
+    }
+
     fn next(&mut self, out: &mut [u8; TS_LEN]) {
         // keep 0.6 s of media queued ahead of the mux clock
         while self.mux.queued_bytes() < 2_000_000 && self.t90 <= self.mux.now_90k() + 54_000 {
@@ -177,13 +184,21 @@ impl TsSource {
         let mut data = data;
         data.truncate(n);
         let rate = pcr_rate(&data).unwrap_or(default_rate);
-        TsSource::File { data, pos: 0, rate_bps: rate, sent: 0 }
+        TsSource::File { data, pos: 0, rate_bps: rate, sent: 0, t_last: 0.0, t_off: 0.0 }
     }
 
     /// The packet at media time `t` (s).
     fn next(&mut self, t: f64, out: &mut [u8; TS_LEN]) {
         match self {
-            TsSource::File { data, pos, rate_bps, sent } => {
+            TsSource::File { data, pos, rate_bps, sent, t_last, t_off } => {
+                // the core restarted (its media time went back): carry on
+                // from where the file was, else only null packets would go
+                // out until the new clock caught up with `sent`
+                if t + *t_off < *t_last {
+                    *t_off = *t_last - t;
+                }
+                let t = t + *t_off;
+                *t_last = t;
                 let allowed = (t * *rate_bps / (8.0 * TS_LEN as f64)) as u64;
                 if *sent < allowed && !data.is_empty() {
                     out.copy_from_slice(&data[*pos..*pos + TS_LEN]);
@@ -261,6 +276,7 @@ struct State {
     modcod_reg: u32,
     gold_xa: u32,
     ddc_cfg: u32,
+    ddc_cic: u32,
     ddc_finc: u32,
     /// Acquisition start (enable or the signal's appearance) and frames since.
     t0: Instant,
@@ -320,8 +336,10 @@ impl State {
     /// coherent frame-type decision follows the received frames, it locks
     /// whatever MODCOD and pilot setting it was told).
     fn sync_ok(&self) -> bool {
+        // total decimation R x D: DDC_CFG[5:0] = D, DDC_CIC[5:0] = R (0 / 1: no CIC)
         let want = (self.sig.adc_rate / (2.0 * self.sig.sym_rate)).round() as u32;
-        self.present && self.enabled && self.ddc_cfg & 0x3F == want && self.gold_xa == gold_init(self.sig.gold).0
+        let r = (self.ddc_cic & 0x3F).max(1);
+        self.present && self.enabled && r * (self.ddc_cfg & 0x3F) == want && self.gold_xa == gold_init(self.sig.gold).0
     }
 
     fn freq_err_hz(&self) -> f64 {
@@ -510,6 +528,7 @@ impl State {
             o if o == r(reg::MODCOD) => self.modcod_reg = v,
             o if o == r(reg::GOLD_XA) => self.gold_xa = v,
             o if o == r(reg::DDC_CFG) => self.ddc_cfg = v,
+            o if o == r(reg::DDC_CIC) => self.ddc_cic = v,
             o if o == r(reg::DDC_FINC) => self.ddc_finc = v,
             o if o == r(reg::SNAP_CTRL) => {
                 if v & 1 != 0 {
@@ -543,6 +562,7 @@ impl FakeRxDevice {
             modcod_reg: 0,
             gold_xa: 0,
             ddc_cfg: 0,
+            ddc_cic: 0,
             ddc_finc: 0,
             t0: Instant::now(),
             k: 0,

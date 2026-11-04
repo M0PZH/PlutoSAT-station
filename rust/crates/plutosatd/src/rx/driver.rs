@@ -70,6 +70,8 @@ impl<R: RegIo, D: RegIo, B: RegIo> PlRx<R, D, B> {
 impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for PlRx<R, D, B> {
     fn start(&mut self, s: &RxSetup) -> Result<(), String> {
         let d = &self.regs;
+        let version = d.read32(reg::CORE.version_offset);
+        s.check_version(version).map_err(|e| e.0)?;
         d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
         Self::sleep_us(10);
         d.wr(reg::MODCOD, s.modcod_reg);
@@ -77,9 +79,11 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for PlRx<R, D, B> {
         d.wr(reg::GOLD_XB, s.gold_xb);
         d.wr(reg::DDC_FINC, s.ddc_finc);
         d.wr(reg::DDC_CFG, s.ddc_cfg);
-        // no CIC stage (core 1.1; an unused address on 1.0): plutosat-dsp's
-        // RxSetup has no CIC configuration yet
-        d.wr(reg::DDC_CIC, 0);
+        // DDC_CFG: FIR decimation D | taps << 8 | shift << 24; the CIC
+        // (total decimation R x D) exists from core 1.1 on
+        if RxSetup::has_cic_register(version) {
+            d.wr(reg::DDC_CIC, s.ddc_cic);
+        }
         d.wr(reg::DDC_COEF_ADDR, 0);
         for w in &s.ddc_words {
             d.wr(reg::DDC_COEF_DATA, reg::ddc_coef_data::DATA.val(*w));

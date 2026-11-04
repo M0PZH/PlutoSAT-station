@@ -258,12 +258,18 @@ impl ClientQueue {
     }
 
     pub fn push_audio(&mut self, m: Media) {
+        let (b, ms) = (self.lim.audio_max_bytes, self.lim.audio_max_ms);
+        self.push_audio_capped(m, b, ms);
+    }
+
+    /// Audio with its own limits (narrowband audio: ~200 ms, real time).
+    pub fn push_audio_capped(&mut self, m: Media, max_bytes: usize, max_ms: f64) {
         let it = self.item(Message::Binary(m.msg), true, m.pts, m.stream, Kind::Audio);
         self.media.push_back(it);
         let mut dropped = 0;
         loop {
             let (n, b, span) = self.class(m.stream, Kind::Audio);
-            if n <= 1 || (b <= self.lim.audio_max_bytes && span <= self.lim.audio_max_ms) {
+            if n <= 1 || (b <= max_bytes && span <= max_ms) {
                 break;
             }
             self.remove_first(m.stream, Kind::Audio);
@@ -314,12 +320,12 @@ mod tests {
     fn vf(n: u64, gop: u64, size: usize) -> Media {
         let key = n.is_multiple_of(gop);
         let pts = n * 3600;
-        Media { msg: Bytes::from(video(0, 1, n as u32, 256, key, Some(pts), None, None, 0, &vec![0u8; size])), key, pts: Some(pts), stream: 0 }
+        Media { msg: Bytes::from(video(0, 1, n as u32, 256, key, Some(pts), None, None, 0, 1, &vec![0u8; size])), key, pts: Some(pts), stream: 0 }
     }
 
     fn af(n: u64, size: usize) -> Media {
         let pts = n * 1920;
-        Media { msg: Bytes::from(audio(0, 16, n as u32, 257, Some(pts), None, 0, 48000, 2, 1024, &vec![0u8; size])), key: true, pts: Some(pts), stream: 0 }
+        Media { msg: Bytes::from(audio(0, 16, n as u32, 257, Some(pts), None, 0, 48000, 2, 1024, 1, &vec![0u8; size])), key: true, pts: Some(pts), stream: 0 }
     }
 
     fn drain(q: &mut ClientQueue) -> Vec<Header> {
@@ -415,14 +421,35 @@ mod tests {
     fn audio_capped() {
         let mut q = ClientQueue::new(lim());
         for n in 0..30u64 {
-            q.push_audio(af(n, 52));
+            q.push_audio(af(n, 44));
         }
-        // 100 bytes per message, 2000 bytes max -> 20 frames
+        // 100 bytes per message (56 + 44), 2000 bytes max -> 20 frames
         assert_eq!(q.class(0, Kind::Audio).0, 20);
         assert_eq!(q.stats.audio_dropped, 10);
         let h = drain(&mut q);
         assert!(h[0].flags & FLAG_DISCONT != 0);
         assert_eq!(h[0].seq, 10);
+    }
+
+    #[test]
+    fn nb_audio_drops_oldest_beyond_200_ms() {
+        use crate::proto::{nb_audio, KIND_NB_AUDIO};
+        let mut q = ClientQueue::new(lim());
+        // 30 ms blocks (360 samples at 12 kHz), PTS = counter x 7.5 (90 kHz)
+        for n in 0..20u64 {
+            let c = n * 360;
+            let m = Media { msg: Bytes::from(nb_audio(1, n as u32, c, 3, 12000, 0, n == 0, &[0; 360])), key: true, pts: Some(c * 15 / 2), stream: 0x101 };
+            q.push_audio_capped(m, 1 << 20, 200.0);
+        }
+        let h = drain(&mut q);
+        assert!(h.iter().all(|h| h.kind == KIND_NB_AUDIO));
+        // span of the queued blocks <= 200 ms: 7 blocks (180 ms)
+        assert_eq!(h.len(), 7);
+        assert_eq!(q.stats.audio_dropped, 13);
+        assert_eq!(h[0].seq, 13, "the newest kept");
+        assert_eq!(h[0].ts, 13 * 360, "sample counter shows the gap");
+        assert!(h[0].flags & FLAG_DISCONT != 0, "gap flag after the drop");
+        assert!(h[1..].iter().all(|h| h.flags & FLAG_DISCONT == 0));
     }
 
     #[test]

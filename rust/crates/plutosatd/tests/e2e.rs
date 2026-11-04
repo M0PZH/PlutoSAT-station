@@ -132,9 +132,12 @@ async fn daemon_end_to_end() {
     let t = Some(tok.as_str());
     let (c, r, _) = http(addr, "PUT", "/api/radio", t, Some(json!({"rx_lo_hz": 745e6, "gain_mode": "manual", "gain_db": 30}))).await;
     assert_eq!((c, r["rx_lo_hz"].as_f64()), (200, Some(745e6)));
-    let (c, e, _) = http(addr, "PUT", "/api/rx/0/config", t, Some(json!({"sym_rate": 33000}))).await;
+    // 12 MS/s / (2 x 1.1 MS/s) = 5.45: no integer decimation near it
+    let (c, e, _) = http(addr, "PUT", "/api/rx/0/config", t, Some(json!({"sym_rate": 1100000}))).await;
     assert_eq!(c, 400);
-    assert!(e["error"].as_str().unwrap().contains("PL decimator"), "{e}");
+    assert!(e["error"].as_str().unwrap().contains("sym_rate"), "{e}");
+    let (c, e, _) = http(addr, "GET", "/api/info", None, None).await;
+    assert!(c == 200 && e["sym_rate"]["min"].as_f64().unwrap() < 33334.0, "the DDC's CIC: low rates: {e}");
     let (c, _, _) = http(addr, "POST", "/api/rx/1/start", t, None).await;
     assert_eq!(c, 409, "slot 1 not available");
     let (c, _, _) = http(addr, "GET", "/api/rx/7", t, None).await;
@@ -397,4 +400,81 @@ async fn fixed_modcod_and_login_required() {
     let a = app.clone();
     tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
     assert!(!fake.enabled());
+}
+
+/// Regression (found with `plutosatd --sim` and a `sim_ts` file): retune
+/// away and back within about a second; the slot locks again and the
+/// service and media information must come back. (They stayed null: the
+/// simulated receiver's file pacing restarted its clock with every core
+/// restart but kept its packet count, so only null packets went out.)
+#[tokio::test]
+async fn quick_retune_recovers_service_and_media() {
+    let (m, pilots) = ("qpsk2/3".parse::<Modcod>().unwrap(), false);
+    let sr = 333_333.0;
+    let rate = ts_bitrate(m, pilots, sr);
+    // a TS "file": 6 s of the generated stream at 80 % of the channel
+    let mut syn = Synth::new(rate * 0.8);
+    let mut file = Vec::new();
+    let mut p = [0u8; 188];
+    for _ in 0..(6.0 * rate * 0.8 / 8.0 / 188.0) as usize {
+        syn.next_packet(&mut p);
+        file.extend_from_slice(&p);
+    }
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: m,
+        pilots,
+        sym_rate: sr,
+        gold: 0,
+        offset_hz: 0.0,
+        esn0_db: 9.0,
+        adc_rate: 12e6,
+        ts: TsSource::file(file, rate * 0.8),
+    });
+    let mut cfg = Config::default();
+    cfg.rx0.rx.sym_rate = 333000.0;
+    cfg.rx0.rx.auto_start = true;
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    app.auto_start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status", "rx0.video", "rx0.audio"]})).await;
+    let (ok, st, media) = service_back(&mut ws, 30.0).await;
+    assert!(ok, "first lock: {st} {media}");
+    // run a while: the old pacing bug then gave as many seconds of null packets
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for (away, wait_ms) in [(1.2e6, 1000u64), (-700e3, 400), (2.5e6, 2000)] {
+        let (c, _, _) = http(addr, "PUT", "/api/rx/0/config", None, Some(json!({"offset_hz": away}))).await;
+        assert_eq!(c, 200);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        let (c, _, _) = http(addr, "PUT", "/api/rx/0/config", None, Some(json!({"offset_hz": 0.0}))).await;
+        assert_eq!(c, 200);
+        let t = Instant::now();
+        // the restart's rx.config, then a fresh rx.media
+        assert!(until(&mut ws, 2.0, |m| json_of(m).is_some_and(|v| v["type"] == "rx.config" && v["config"]["offset_hz"] == 0.0)).await);
+        let (ok, st, media) = service_back(&mut ws, 3.0).await;
+        assert!(ok, "after retune to {away} for {wait_ms} ms: no service / media within 3 s: {st} {media}");
+        eprintln!("retune {away:+} Hz for {wait_ms} ms: service back after {:.2} s", t.elapsed().as_secs_f64());
+    }
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+}
+
+async fn service_back(ws: &mut Ws, secs: f64) -> (bool, Value, Value) {
+    let mut st = Value::Null;
+    let mut media = Value::Null;
+    let ok = until(ws, secs, |msg| {
+        if let Some(v) = json_of(msg) {
+            if v["type"] == "rx.status" {
+                st = v;
+            } else if v["type"] == "rx.media" {
+                media = v;
+            }
+        }
+        st["locked"] == true && st["service"]["name"] == "SIM" && media["service"]["name"] == "SIM" && !media["video"].is_null()
+    })
+    .await;
+    (ok, st, media)
 }

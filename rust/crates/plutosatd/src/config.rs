@@ -16,6 +16,7 @@ pub struct Config {
     pub rx0: SlotCfg,
     pub rx1: SlotCfg,
     pub spectrum: SpectrumCfg,
+    pub nb: NbCfg,
     pub ws: WsCfg,
     pub hardware: HwCfg,
 }
@@ -39,6 +40,7 @@ impl Config {
             s.udp.validate().map_err(|e| format!("rx{i}.udp: {e}"))?;
         }
         c.spectrum.validate()?;
+        c.nb.validate().map_err(|e| format!("nb: {e}"))?;
         Ok(c)
     }
 
@@ -57,11 +59,26 @@ pub struct HttpCfg {
     pub listen: String,
     /// Directory with the front-end build ("" = do not serve files).
     pub web_root: String,
+    /// "off" (plain HTTP), "on" (tls_cert / tls_key), "auto" (those, or a
+    /// self-signed certificate made once and kept next to the config file).
+    pub tls: String,
+    /// PEM certificate chain and private key.
+    pub tls_cert: String,
+    pub tls_key: String,
+    /// With TLS: plain HTTP on this address redirects to HTTPS ("" = off).
+    pub redirect_listen: String,
 }
 
 impl Default for HttpCfg {
     fn default() -> Self {
-        HttpCfg { listen: "0.0.0.0:8080".into(), web_root: String::new() }
+        HttpCfg {
+            listen: "0.0.0.0:8080".into(),
+            web_root: String::new(),
+            tls: "off".into(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            redirect_listen: String::new(),
+        }
     }
 }
 
@@ -100,17 +117,21 @@ pub struct RadioCfg {
     pub gain_db: f64,
     /// false: never touch the AD9363.
     pub manage: bool,
+    /// LNB local oscillator: RF (downlink) = IF + lnb_lo_hz. Only for
+    /// display; one frequency plan for all users.
+    pub lnb_lo_hz: f64,
 }
 
 impl Default for RadioCfg {
     fn default() -> Self {
         RadioCfg {
-            rx_lo_hz: 739.75e6,
+            rx_lo_hz: 744.5e6,
             adc_rate_hz: 12e6,
-            rf_bandwidth_hz: 10e6,
+            rf_bandwidth_hz: 12e6, // the NB transponder sits at -5.0..-4.5 MHz from the default LO
             gain_mode: "slow_attack".into(),
             gain_db: 40.0,
             manage: true,
+            lnb_lo_hz: 9750e6,
         }
     }
 }
@@ -131,6 +152,9 @@ impl RadioCfg {
         }
         if !(-10.0..=77.0).contains(&self.gain_db) {
             return Err(format!("gain_db {} outside -10 .. 77", self.gain_db));
+        }
+        if !(0.0..=100e9).contains(&self.lnb_lo_hz) {
+            return Err(format!("lnb_lo_hz {} outside 0 .. 100 GHz", self.lnb_lo_hz));
         }
         Ok(())
     }
@@ -195,36 +219,73 @@ impl Default for RxConfig {
     }
 }
 
-/// Largest relative difference between the symbol rate and the rate the
-/// integer DDC decimation gives (the timing loop takes up the rest).
-pub const SYM_RATE_TOL: f64 = 0.005;
 /// Fastest symbol rate of the PL timing loop (42 clocks / symbol at 100 MHz).
 pub const SYM_RATE_MAX: f64 = 2.4e6;
+/// The system ADC rate (plutosat-dsp's `AdcRate::System`).
+pub const FS_SYSTEM: f64 = 12e6;
+
+/// The ADC rate rule for plutosat-dsp's RX set-up.
+pub fn adc_rule(adc_rate: f64) -> plutosat_dsp::dvbs2::rx::AdcRate {
+    use plutosat_dsp::dvbs2::rx::AdcRate;
+    if (adc_rate - FS_SYSTEM).abs() < 0.5 {
+        AdcRate::System
+    } else {
+        AdcRate::Hz(adc_rate)
+    }
+}
+
+/// Largest relative difference between a requested symbol rate and the
+/// rate of the nearest integer decimation that is accepted (the timing loop
+/// takes up the difference, as in M3: 333000 S/s runs as 333333).
+pub const SYM_RATE_TOL: f64 = 0.005;
+
+/// The exact rate fs / (2 d) of the nearest integer decimation d when the
+/// requested rate is within [`SYM_RATE_TOL`] of it, else the rate itself
+/// (plutosat-dsp then refuses it).
+pub fn snap_sym_rate(sym_rate: f64, adc_rate: f64) -> f64 {
+    let d = (adc_rate / (2.0 * sym_rate)).round().max(1.0);
+    let exact = adc_rate / (2.0 * d);
+    if ((exact - sym_rate) / sym_rate).abs() <= SYM_RATE_TOL {
+        exact
+    } else {
+        sym_rate
+    }
+}
+
+/// Lowest symbol rate the DDC supports at `adc_rate` (largest decimation
+/// that `ddc_split` takes).
+pub fn sym_rate_min(adc_rate: f64) -> f64 {
+    let d = (1..=1024u32).rev().find(|&d| plutosat_dsp::dvbs2::rx::ddc_split(d).is_some()).unwrap_or(1);
+    adc_rate / (2.0 * d as f64)
+}
 
 impl RxConfig {
-    /// DDC decimation (ADC samples per 2 symbols) for this symbol rate.
-    pub fn decimation(&self, adc_rate: f64) -> Result<u32, String> {
+    /// The receiver parameters for a hypothesis (plutosat-dsp picks the
+    /// decimation R x D).
+    pub fn rx_params(&self, adc_rate: f64, modcod: Modcod, pilots: bool) -> plutosat_dsp::dvbs2::rx::RxParams {
+        plutosat_dsp::dvbs2::rx::RxParams {
+            sym_rate: snap_sym_rate(self.sym_rate, adc_rate),
+            adc_rate: adc_rule(adc_rate),
+            decim: None,
+            modcod,
+            pilots,
+            rolloff: self.rolloff,
+            gold: self.gold,
+            offset_hz: self.offset_hz,
+            ddc_gain: self.ddc_gain,
+            iterations: self.iterations,
+        }
+    }
+
+    /// DDC set-up for this symbol rate: (R, D, exact symbol rate); what
+    /// `RxParams::setup` accepts (an integer decimation within 100 ppm that
+    /// the DDC supports, up to 1024).
+    pub fn decimation(&self, adc_rate: f64) -> Result<(u32, u32, f64), String> {
         if !(self.sym_rate > 0.0 && self.sym_rate <= SYM_RATE_MAX) {
             return Err(format!("sym_rate {} outside 0 .. {SYM_RATE_MAX}", self.sym_rate));
         }
-        let exact = adc_rate / (2.0 * self.sym_rate);
-        let d = exact.round();
-        if d > 32.0 {
-            return Err(format!(
-                "sym_rate {:.0} needs decimation {exact:.1}: rates below {:.0} S/s need a further PL decimator (not in this bitstream)",
-                self.sym_rate,
-                adc_rate / 64.0
-            ));
-        }
-        let d = d.max(1.0);
-        let actual = adc_rate / (2.0 * d);
-        if ((actual - self.sym_rate) / self.sym_rate).abs() > SYM_RATE_TOL {
-            return Err(format!(
-                "sym_rate {:.0}: adc_rate / (2 x sym_rate) = {exact:.3} is not within 0.5 % of an integer (nearest rate {actual:.0})",
-                self.sym_rate
-            ));
-        }
-        Ok(d as u32)
+        let s = self.rx_params(adc_rate, Modcod::DEFAULT, false).setup().map_err(|e| format!("sym_rate {:.0}: {}", self.sym_rate, e.0))?;
+        Ok((s.cic_r.max(1), s.fir_d, s.sym_rate))
     }
 
     pub fn validate(&self, adc_rate: f64) -> Result<(), String> {
@@ -303,7 +364,7 @@ pub struct SpectrumCfg {
 
 impl Default for SpectrumCfg {
     fn default() -> Self {
-        SpectrumCfg { source: "rx0".into(), fps: 15.0 }
+        SpectrumCfg { source: "rx0".into(), fps: 30.0 }
     }
 }
 
@@ -312,8 +373,107 @@ impl SpectrumCfg {
         if self.source != "rx0" {
             return Err(format!("spectrum source '{}' (only rx0 for now)", self.source));
         }
-        if !(1.0..=25.0).contains(&self.fps) {
-            return Err(format!("fps {} outside 1..25", self.fps));
+        if !(1.0..=60.0).contains(&self.fps) {
+            return Err(format!("fps {} outside 1..60", self.fps));
+        }
+        Ok(())
+    }
+}
+
+/// Narrowband receive (nbiq channels, the overview, the users' sessions).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NbCfg {
+    /// false: no narrowband receive (the nbiq core is left alone).
+    pub enabled: bool,
+    /// AD9363 channel of the narrowband polarisation: "rx0" or "rx1".
+    pub source: String,
+    /// Centre of the 600 kHz overview (IF Hz).
+    pub centre_hz: f64,
+    /// Target frame rate of the overview waterfall.
+    pub fps: f64,
+    /// Frame rate of a user's zoom (4096 points of the 48 kHz channel,
+    /// computed on the ARM; above 11.7 the frames overlap).
+    pub zoom_fps: f64,
+    /// User channels (1..4; the rest is left for background decoders).
+    pub user_channels: usize,
+    /// Audio per message, ms (20..40 recommended).
+    pub audio_block_ms: f64,
+    /// Queued audio per client beyond which the oldest is dropped.
+    pub audio_max_ms: f64,
+    /// Signal meter messages per second.
+    pub meter_hz: f64,
+    /// Fine tuning range around the nbiq channel centre before the channel
+    /// is re-centred, Hz.
+    pub recentre_hz: f64,
+    /// Keep the core this long after the last user left.
+    pub linger_s: f64,
+}
+
+impl Default for NbCfg {
+    fn default() -> Self {
+        NbCfg {
+            enabled: true,
+            source: "rx1".into(),
+            centre_hz: 739.75e6,
+            fps: 30.0,
+            zoom_fps: 11.7,
+            user_channels: 4,
+            audio_block_ms: 30.0,
+            audio_max_ms: 200.0,
+            meter_hz: 10.0,
+            recentre_hz: 12e3,
+            linger_s: 3.0,
+        }
+    }
+}
+
+impl NbCfg {
+    pub fn src(&self) -> u32 {
+        (self.source == "rx1") as u32
+    }
+
+    /// Whether the overview fits the receiver's band at this LO.
+    pub fn check_centre(&self, radio: &RadioCfg) -> Result<(), String> {
+        let lim = radio.adc_rate_hz / 2.0 - 300e3;
+        if (self.centre_hz - radio.rx_lo_hz).abs() > lim {
+            return Err(format!(
+                "the overview centre {:.0} is {:+.0} Hz from the RX LO {:.0}: it must lie within +-{lim:.0}",
+                self.centre_hz,
+                self.centre_hz - radio.rx_lo_hz,
+                radio.rx_lo_hz
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !["rx0", "rx1"].contains(&self.source.as_str()) {
+            return Err(format!("source '{}' (rx0 or rx1)", self.source));
+        }
+        if !(1e6..=6e9).contains(&self.centre_hz) {
+            return Err(format!("centre_hz {} outside 1 MHz .. 6 GHz", self.centre_hz));
+        }
+        if !(1.0..=60.0).contains(&self.fps) {
+            return Err(format!("fps {} outside 1..60", self.fps));
+        }
+        if !(0.5..=23.5).contains(&self.zoom_fps) {
+            return Err(format!("zoom_fps {} outside 0.5..23.5", self.zoom_fps));
+        }
+        if !(1..=4).contains(&self.user_channels) {
+            return Err(format!("user_channels {} outside 1..4", self.user_channels));
+        }
+        if !(10.0..=100.0).contains(&self.audio_block_ms) {
+            return Err(format!("audio_block_ms {} outside 10..100", self.audio_block_ms));
+        }
+        if !(50.0..=5000.0).contains(&self.audio_max_ms) {
+            return Err(format!("audio_max_ms {} outside 50..5000", self.audio_max_ms));
+        }
+        if !(1.0..=25.0).contains(&self.meter_hz) {
+            return Err(format!("meter_hz {} outside 1..25", self.meter_hz));
+        }
+        if !(2e3..=15e3).contains(&self.recentre_hz) {
+            return Err(format!("recentre_hz {} outside 2000..15000", self.recentre_hz));
         }
         Ok(())
     }
@@ -416,21 +576,29 @@ mod tests {
         assert_eq!(c.rx0.rx.modcod, ModcodSel::Fixed("qpsk3/4".parse().unwrap()));
         assert!(c.rx0.udp.enabled);
         assert_eq!(c.auth.admin_password, "x");
-        assert!(Config::parse("[rx0]\nsym_rate = 33000\n").unwrap_err().contains("PL decimator"));
+        assert!(Config::parse("[rx0]\nsym_rate = 1100000\n").is_err(), "not an integer decimation");
+        assert!(Config::parse("[rx0]\nsym_rate = 33333\n").is_ok());
         assert!(Config::parse("[rx0]\nmodcod = \"8psk\"\n").is_err());
     }
 
     #[test]
     fn decimation() {
         let mut r = RxConfig::default();
-        for (rate, d) in [(333e3, 18), (333333.0, 18), (1e6, 6), (2e6, 3), (250e3, 24), (187.5e3, 32)] {
+        for (rate, d) in [(333e3, 18), (333333.0, 18), (1e6, 6), (2e6, 3), (250e3, 24), (187.5e3, 32), (125e3, 48), (33333.0, 180)] {
             r.sym_rate = rate;
-            assert_eq!(r.decimation(12e6).unwrap(), d, "{rate}");
+            let (cr, fd, sr) = r.decimation(12e6).unwrap_or_else(|e| panic!("{rate}: {e}"));
+            assert_eq!(cr * fd, d, "{rate}");
+            assert!((sr - 6e6 / d as f64).abs() < 1e-6, "exact rate {sr}");
         }
-        r.sym_rate = 125e3;
+        r.sym_rate = 33000.0; // 181.8: within 0.5 % of 182 (32967 S/s)
+        let (cr, fd, sr) = r.decimation(12e6).unwrap();
+        assert_eq!(cr * fd, 182);
+        assert!((sr - 6e6 / 182.0).abs() < 1e-6);
+        r.sym_rate = 1.1e6; // 5.45
         assert!(r.decimation(12e6).is_err());
         r.sym_rate = 700e3; // 8.57
         assert!(r.decimation(12e6).is_err());
+        assert!(sym_rate_min(12e6) < 33333.0);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use axum::extract::ws::Message;
 use plutosat_dsp::mpegts::{AccessUnit, Codec, Demux, Packet};
 use plutosat_dsp::TS_LEN;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// TS to UDP: up to 7 packets per datagram, flushed per BBFRAME.
@@ -121,6 +122,19 @@ pub struct TsPath {
     /// Receive time ([`proto::mono_us`]) of the DMA packet being processed.
     pub rx_us: i64,
     media_store: Arc<std::sync::Mutex<String>>,
+    /// Timeline epoch of the slot (kept across restarts of the slot): +1 on
+    /// every new timeline (acquisition, MODCOD / service change, PCR or PTS
+    /// discontinuity); in every video / audio header.
+    epoch: Arc<AtomicU32>,
+    pending_epoch: bool,
+    /// Counters for `GET /api/stats`.
+    pub video_aus: u64,
+    pub video_bytes: u64,
+    pub video_skipped: u64,
+    pub audio_frames: u64,
+    pub audio_bytes: u64,
+    pub pts_jumps: u64,
+    pub cc_stream_errors: u64,
 }
 
 impl TsPath {
@@ -150,7 +164,52 @@ impl TsPath {
             media_json: String::new(),
             discontinuities: 0,
             rx_us: 0,
+            epoch: Arc::new(AtomicU32::new(0)),
+            pending_epoch: true,
+            video_aus: 0,
+            video_bytes: 0,
+            video_skipped: 0,
+            audio_frames: 0,
+            audio_bytes: 0,
+            pts_jumps: 0,
+            cc_stream_errors: 0,
         }
+    }
+
+    /// Use the slot's epoch counter (it continues across restarts).
+    pub fn with_epoch(mut self, e: Arc<AtomicU32>) -> TsPath {
+        self.epoch = e;
+        self
+    }
+
+    /// The current timeline epoch.
+    pub fn epoch(&self) -> u32 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// A new timeline starts: the next media message carries the next epoch.
+    fn new_epoch(&mut self) {
+        self.pending_epoch = true;
+    }
+
+    /// The epoch for a message going out now.
+    fn take_epoch(&mut self) -> u32 {
+        if std::mem::take(&mut self.pending_epoch) {
+            self.epoch.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.epoch.load(Ordering::Relaxed)
+        }
+    }
+
+    pub fn stats_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "slot": self.slot, "epoch": self.epoch(), "ts_packets": self.ts_packets,
+            "video_aus": self.video_aus, "video_bytes": self.video_bytes, "video_skipped": self.video_skipped,
+            "audio_frames": self.audio_frames, "audio_bytes": self.audio_bytes,
+            "discontinuities": self.discontinuities, "pts_jumps": self.pts_jumps,
+            "cc_errors": self.cc_errors(), "cc_stream_errors": self.cc_stream_errors,
+            "service": self.service().map(|(n, p)| serde_json::json!({"name": n, "provider": p})),
+        })
     }
 
     /// The timeline breaks here: flag the next audio frame and the next
@@ -165,6 +224,7 @@ impl TsPath {
         self.last_vdts = None;
         self.last_apts = None;
         self.last_pcr = None;
+        self.new_epoch();
     }
 
     pub fn cc_errors(&self) -> u64 {
@@ -206,6 +266,7 @@ impl TsPath {
                 if let Some(prev) = self.cc[k] {
                     if pk.cc != (prev + 1) & 15 && pk.cc != prev && !disc_ind {
                         self.discontinuities += 1;
+                        self.cc_stream_errors += 1;
                         if is_v {
                             self.v_need_key = true;
                             self.v_discont = true;
@@ -329,20 +390,26 @@ impl TsPath {
                 self.v_need_key = true;
                 self.v_discont = true;
                 self.discontinuities += 1;
+                self.pts_jumps += 1;
+                self.new_epoch();
             }
         }
         self.last_vdts = au.dts.or(au.pts);
         if self.v_need_key {
             if !au.keyframe {
+                self.video_skipped += 1;
                 return;
             }
             self.v_need_key = false;
         }
         let disc = std::mem::take(&mut self.v_discont);
+        let epoch = self.take_epoch();
+        self.video_aus += 1;
+        self.video_bytes += au.data.len() as u64;
         if !self.hub.subscribed(Stream::Video(self.slot)) {
             return;
         }
-        let mut msg = proto::video(self.slot, codec_id(codec), self.vseq, au.pid, au.keyframe, au.pts, au.dts, self.pcr90(), self.rx_us, &au.data);
+        let mut msg = proto::video(self.slot, codec_id(codec), self.vseq, au.pid, au.keyframe, au.pts, au.dts, self.pcr90(), self.rx_us, epoch, &au.data);
         if disc {
             msg[3] |= FLAG_DISCONT;
         }
@@ -373,10 +440,15 @@ impl TsPath {
                 if !(0..=PTS_JUMP).contains(&step) {
                     self.a_discont = true;
                     self.discontinuities += 1;
+                    self.pts_jumps += 1;
+                    self.new_epoch();
                 }
             }
             self.last_apts = pts;
             let disc = std::mem::take(&mut self.a_discont);
+            let epoch = self.take_epoch();
+            self.audio_frames += 1;
+            self.audio_bytes += (f.end - f.start) as u64;
             if !sub {
                 continue;
             }
@@ -391,6 +463,7 @@ impl TsPath {
                 sr,
                 self.ainfo.channels,
                 f.samples.min(u16::MAX as u32) as u16,
+                epoch,
                 &au.data[f.start..f.end],
             );
             if disc {

@@ -3,11 +3,11 @@
 
 use crate::app::App;
 use crate::auth::{token_from, Role, COOKIE};
-use crate::config::{patched, RadioCfg, RxConfig, SpectrumCfg, UdpCfg, SYM_RATE_MAX};
+use crate::config::{patched, sym_rate_min, RadioCfg, RxConfig, SpectrumCfg, UdpCfg, SYM_RATE_MAX};
 use crate::hub::{Stream, SLOTS};
 use crate::proto::mono_us;
 use crate::spectrum::info_json;
-use crate::util::unix_us;
+use crate::util::{round, unix_us};
 use axum::extract::ws::Message;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
@@ -80,6 +80,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/rx/{n}/udp", get(udp_get).put(udp_put))
         .route("/api/spectrum", get(spectrum_get).put(spectrum_put))
         .route("/api/stats", get(stats))
+        .route("/api/nb", get(nb_get).put(nb_put))
+        .route("/api/nb/sessions", get(nb_sessions).post(nb_open))
+        .route("/api/nb/sessions/{id}", get(nb_session_get).put(nb_session_put).delete(nb_session_delete))
         .route("/ws", get(crate::ws::handler));
     let r = if web_root.is_empty() {
         r.fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
@@ -101,9 +104,9 @@ async fn info(State(app): State<Arc<App>>) -> ApiResult {
         "rx_slots": app.slots.iter().map(|s| json!({"slot": s.shared.slot, "available": s.shared.available})).collect::<Vec<_>>(),
         "modcods": Modcod::all().map(|m| m.name()).collect::<Vec<_>>(),
         "rolloffs": [0.35, 0.25, 0.20],
-        "sym_rate": {"min": fs / 64.0, "max": SYM_RATE_MAX,
-                     "rule": "adc_rate / (2 x sym_rate) within 0.5 % of an integer 1..32"},
-        "spectrum": {"source": spec.kind, "bins": spec.bins, "fps_max": 25},
+        "sym_rate": {"min": round(sym_rate_min(fs), 3), "max": SYM_RATE_MAX,
+                     "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports"},
+        "spectrum": {"source": spec.kind, "bins": spec.bins, "fps_max": 60},
         "clock": {"mono_us": mono_us(), "wall_us": unix_us()},
     }))
 }
@@ -158,7 +161,7 @@ async fn radio_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): 
     let old = app.radio_cfg();
     let mut patch = body.clone();
     if let Some(o) = patch.as_object_mut() {
-        for ro in ["adc_rate_hz", "rssi_db", "managed"] {
+        for ro in ["adc_rate_hz", "rssi_db", "rssi1_db", "managed"] {
             o.remove(ro);
         }
     }
@@ -177,7 +180,11 @@ async fn radio_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): 
     };
     if new.rx_lo_hz != old.rx_lo_hz {
         app.spectrum.configure(fps, new.adc_rate_hz, new.rx_lo_hz);
+        if let Some(f) = &app.fake_nbiq {
+            f.set_lo(new.rx_lo_hz);
+        }
     }
+    app.nb.radio_changed(&new);
     let mut v = radio_json(&app);
     let msg = {
         let mut m = v.clone();
@@ -305,11 +312,138 @@ async fn spectrum_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body
 
 async fn stats(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
     require(&app, &headers, Role::User)?;
+    let slots: Vec<Value> = app.slots.iter().map(|s| s.shared.media_stats.lock().unwrap().clone()).collect();
     ok(json!({
         "clients": app.hub.clients(),
         "media_latency": app.latency.lock().unwrap().json(),
+        "nb_audio_latency": app.nb_latency.lock().unwrap().json(),
         "hardware": app.hardware,
+        "per_client": app.hub.client_stats(),
+        "slots": slots,
+        "nb": app.nb.shared.stats.lock().unwrap().clone(),
+        "spectrum": {"fft_load": app.spectrum.info.lock().unwrap().fft_load, "sources": app.spectrum.info.lock().unwrap().sources.clone()},
     }))
+}
+
+// ------------------------------------------------------------------ narrowband
+
+fn nb_err(e: crate::nb::NbError) -> Response {
+    let st = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (st, Json(json!({"error": e.message, "code": e.code}))).into_response()
+}
+
+fn nb_result(r: Result<Value, crate::nb::NbError>) -> ApiResult {
+    Ok(match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => nb_err(e),
+    })
+}
+
+/// May this request act for WebSocket client `client`? (its own login, or admin)
+fn may_act_for(app: &App, headers: &HeaderMap, role: Role, client: u64) -> Result<(), ApiError> {
+    let c = app.hub.get(client).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no WebSocket client {client}")))?;
+    if role >= Role::Admin || c.token.is_none() || c.token == token_from(headers, None) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "not your WebSocket connection".into()))
+    }
+}
+
+fn nb_json(app: &App) -> Value {
+    let sh = &app.nb.shared;
+    let mut v = sh.config_json();
+    v["channel_table"] = sh.channels_json();
+    v["sessions"] = Value::Array(sh.sessions.lock().unwrap().clone());
+    v["stats"] = sh.stats.lock().unwrap().clone();
+    v
+}
+
+async fn nb_get(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(nb_json(&app))
+}
+
+async fn nb_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let cur = app.cfg.lock().unwrap().nb.clone();
+    let mut patch = body.clone();
+    if let Some(o) = patch.as_object_mut() {
+        o.retain(|k, _| ["source", "centre_hz", "fps", "zoom_fps"].contains(&k.as_str()));
+    }
+    let new: crate::config::NbCfg = patched(&cur, &patch).map_err(bad)?;
+    new.validate().map_err(bad)?;
+    new.check_centre(&app.radio_cfg()).map_err(bad)?;
+    app.cfg.lock().unwrap().nb = new.clone();
+    *app.nb.shared.cfg.lock().unwrap() = new;
+    app.nb.overview_changed();
+    let mut m = app.nb.shared.config_json();
+    m["type"] = "nb.config".into();
+    app.hub.broadcast(Message::Text(m.to_string().into()));
+    ok(nb_json(&app))
+}
+
+async fn nb_sessions(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(Value::Array(app.nb.shared.sessions.lock().unwrap().clone()))
+}
+
+fn session_owner(app: &App, id: u32) -> Result<u64, ApiError> {
+    app.nb
+        .shared
+        .session(id)
+        .and_then(|s| s["client"].as_u64())
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no session {id}")))
+}
+
+async fn nb_open(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    let role = require(&app, &headers, Role::User)?;
+    let client = body["client"].as_u64().ok_or_else(|| bad("client: the WebSocket client id (from hello) is needed"))?;
+    may_act_for(&app, &headers, role, client)?;
+    let mut patch = body.clone();
+    patch.as_object_mut().map(|o| o.remove("client"));
+    let r = app.nb.open(client, &patch).await;
+    if let Ok(v) = &r {
+        notify_session(&app, client, v);
+        let mut resp = Json(v.clone()).into_response();
+        *resp.status_mut() = StatusCode::CREATED;
+        return Ok(resp);
+    }
+    nb_result(r)
+}
+
+/// The owner's WebSocket learns about a change made over REST.
+fn notify_session(app: &App, client: u64, v: &Value) {
+    if let Some(c) = app.hub.get(client) {
+        let mut m = v.clone();
+        m["type"] = "nb.session".into();
+        c.send_control(Message::Text(m.to_string().into()));
+    }
+}
+
+async fn nb_session_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u32>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    app.nb.shared.session(id).map(|v| Json(v).into_response()).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no session {id}")))
+}
+
+async fn nb_session_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u32>, Json(body): Json<Value>) -> ApiResult {
+    let role = require(&app, &headers, Role::User)?;
+    let client = session_owner(&app, id)?;
+    may_act_for(&app, &headers, role, client)?;
+    let r = app.nb.update(id, &body).await;
+    if let Ok(v) = &r {
+        notify_session(&app, client, v);
+    }
+    nb_result(r)
+}
+
+async fn nb_session_delete(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u32>) -> ApiResult {
+    let role = require(&app, &headers, Role::User)?;
+    let client = session_owner(&app, id)?;
+    may_act_for(&app, &headers, role, client)?;
+    match app.nb.close(id).await {
+        Ok(()) => ok(json!({})),
+        Err(e) => Ok(nb_err(e)),
+    }
 }
 
 /// A file of the front-end build (`http.web_root`); `/` and unknown

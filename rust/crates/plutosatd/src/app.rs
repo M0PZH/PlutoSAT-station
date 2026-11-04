@@ -4,12 +4,16 @@
 use crate::auth::Sessions;
 use crate::config::{Config, RadioCfg};
 use crate::hub::{Hub, SLOTS};
+use crate::nb::band::Band;
+use crate::nb::fake::FakeNbiq;
+use crate::nb::hw::{BoardNbiq, NbFactory, NbiqHw};
+use crate::nb::Nb;
 use crate::queue::Limits;
 use crate::radio::{BoardRadio, Radio, SimRadio};
 use crate::rx::driver::{BoardRx, RxHw};
 use crate::rx::fake::{FakeRxDevice, FakeSignal, Synth, TsSource};
 use crate::rx::slot::{HwFactory, Slot};
-use crate::spectrum::{BoardFft, SimSpectrum, Spectrum, SpectrumSource};
+use crate::spectrum::{BoardFft, SimFft, Spectrum, SpectrumSource};
 use plutosat_dsp::modcod::Modcod;
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +25,10 @@ pub struct Hardware {
     pub radio: Arc<dyn Radio>,
     /// The simulated receiver (sim mode, tests).
     pub fake: Option<FakeRxDevice>,
+    /// The nbiq core (None: not in the bitstream).
+    pub nbiq: Option<NbFactory>,
+    /// The simulated nbiq core (sim mode, tests).
+    pub fake_nbiq: Option<FakeNbiq>,
 }
 
 impl Hardware {
@@ -38,10 +46,16 @@ impl Hardware {
             Ok(f) => Box::new(f),
             Err(e) => {
                 tracing::warn!("PL FFT not available ({e}): simulated spectrum");
-                Box::new(SimSpectrum::default())
+                Box::new(SimFft::new(None))
             }
         };
-        Hardware { kind: "board", rx: vec![rx0, None], spectrum, radio: Arc::new(BoardRadio), fake: None }
+        let nbiq: Option<NbFactory> = if plutosat_hw::Uio::find(&root, "nbiq").is_some() {
+            Some(Arc::new(|| BoardNbiq::open().map(|r| Box::new(r) as Box<dyn NbiqHw>)))
+        } else {
+            tracing::warn!("no nbiq UIO device: narrowband receive not available");
+            None
+        };
+        Hardware { kind: "board", rx: vec![rx0, None], spectrum, radio: Arc::new(BoardRadio), fake: None, nbiq, fake_nbiq: None }
     }
 
     /// Simulated hardware: the fake DVB-S2 receiver with the signal of
@@ -72,19 +86,31 @@ impl Hardware {
             }
             t
         };
-        Ok(Self::with_fake(FakeRxDevice::new(sig)))
+        let nb = FakeNbiq::new(Band::qo100(cfg.radio.lnb_lo_hz), cfg.radio.rx_lo_hz, cfg.radio.adc_rate_hz);
+        Ok(Self::with_fakes(FakeRxDevice::new(sig), nb))
     }
 
-    /// Simulated hardware around a given fake receiver.
+    /// Simulated hardware around a given fake receiver (and the simulated
+    /// QO-100 narrowband band at the default LO).
     pub fn with_fake(fake: FakeRxDevice) -> Hardware {
+        let r = RadioCfg::default();
+        Self::with_fakes(fake, FakeNbiq::new(Band::qo100(r.lnb_lo_hz), r.rx_lo_hz, r.adc_rate_hz))
+    }
+
+    /// Simulated hardware around a given fake receiver and nbiq core.
+    pub fn with_fakes(fake: FakeRxDevice, nb: FakeNbiq) -> Hardware {
         let f = fake.clone();
         let rx0: HwFactory = Arc::new(move || f.open().map(|r| Box::new(r) as Box<dyn RxHw>));
+        let n = nb.clone();
+        let nbiq: NbFactory = Arc::new(move || n.open().map(|r| Box::new(r) as Box<dyn NbiqHw>));
         Hardware {
             kind: "sim",
             rx: vec![Some(rx0), None],
-            spectrum: Box::new(SimSpectrum::default()),
+            spectrum: Box::new(SimFft::new(Some(nb.clone()))),
             radio: Arc::new(SimRadio::default()),
             fake: Some(fake),
+            nbiq: Some(nbiq),
+            fake_nbiq: Some(nb),
         }
     }
 }
@@ -147,7 +173,11 @@ pub struct App {
     pub spectrum: Spectrum,
     pub hardware: &'static str,
     pub fake: Option<FakeRxDevice>,
+    pub fake_nbiq: Option<FakeNbiq>,
+    pub nb: Nb,
     pub latency: Mutex<Latency>,
+    /// The same for narrowband audio: ring read -> end of the WebSocket write.
+    pub nb_latency: Mutex<Latency>,
 }
 
 impl App {
@@ -163,7 +193,15 @@ impl App {
                 Slot::new(n, s.rx.clone(), s.udp.clone(), cfg.radio.adc_rate_hz, hub.clone(), rx.next().flatten())
             })
             .collect();
-        let spectrum = Spectrum::spawn(hw.spectrum, hub.clone(), cfg.spectrum.fps, cfg.radio.adc_rate_hz, cfg.radio.rx_lo_hz);
+        let nb = Nb::new(cfg.nb.clone(), cfg.radio.clone(), hub.clone(), hw.nbiq);
+        let spectrum = Spectrum::spawn(
+            hw.spectrum,
+            hub.clone(),
+            cfg.spectrum.fps,
+            cfg.radio.adc_rate_hz,
+            cfg.radio.rx_lo_hz,
+            Some(nb.shared.clone()),
+        );
         Arc::new(App {
             sessions: Sessions::new(cfg.auth.clone()),
             cfg: Mutex::new(cfg),
@@ -173,7 +211,10 @@ impl App {
             spectrum,
             hardware: hw.kind,
             fake: hw.fake,
+            fake_nbiq: hw.fake_nbiq,
+            nb,
             latency: Mutex::new(Latency::default()),
+            nb_latency: Mutex::new(Latency::default()),
         })
     }
 
@@ -199,6 +240,7 @@ impl App {
         for s in &self.slots {
             s.shutdown();
         }
+        self.nb.shutdown();
         self.spectrum.shutdown();
     }
 }

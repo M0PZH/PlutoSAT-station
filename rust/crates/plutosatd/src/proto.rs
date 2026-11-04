@@ -2,21 +2,33 @@
 //! little-endian header, kind-specific extensions, then the payload.
 
 pub const VERSION: u8 = 1;
+/// Protocol minor version (api.md changelog): 1 = narrowband (kinds 5, 6),
+/// media timeline epoch (video / audio header 56 bytes).
+pub const PROTOCOL_MINOR: u32 = 1;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;
 pub const KIND_CONSTELLATION: u8 = 3;
 pub const KIND_SPECTRUM: u8 = 4;
+pub const KIND_NB_AUDIO: u8 = 5;
+pub const KIND_NB_METER: u8 = 6;
 
 pub const FLAG_KEY: u8 = 1 << 0;
 pub const FLAG_DISCONT: u8 = 1 << 1;
 pub const FLAG_RAW_CONST: u8 = 1 << 2;
 
 pub const COMMON_LEN: usize = 24;
-pub const VIDEO_HDR: usize = 48;
-pub const AUDIO_HDR: usize = 48;
+/// Video / audio header (1.1: timeline epoch at 48; 1.0 clients read H and
+/// skip it).
+pub const VIDEO_HDR: usize = 56;
+pub const AUDIO_HDR: usize = 56;
 pub const CONST_HDR: usize = 24;
 pub const SPECTRUM_HDR: usize = 56;
+pub const NB_AUDIO_HDR: usize = 48;
+pub const NB_METER_HDR: usize = 48;
+
+/// NB audio sample format: int16 little-endian, mono.
+pub const FMT_S16_MONO: u16 = 1;
 
 pub const FMT_I16_PAIRS: u16 = 1;
 pub const FMT_F32_DB: u16 = 1;
@@ -97,7 +109,7 @@ pub fn mono_us() -> i64 {
 /// Video access unit message; `pcr`: the last PCR before it, 90 kHz;
 /// `recv_us`: [`mono_us`] when the DMA packet completing it was read.
 #[allow(clippy::too_many_arguments)]
-pub fn video(slot: u8, codec: u16, seq: u32, pid: u16, key: bool, pts: Option<u64>, dts: Option<u64>, pcr: Option<u64>, recv_us: i64, data: &[u8]) -> Vec<u8> {
+pub fn video(slot: u8, codec: u16, seq: u32, pid: u16, key: bool, pts: Option<u64>, dts: Option<u64>, pcr: Option<u64>, recv_us: i64, epoch: u32, data: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(VIDEO_HDR + data.len());
     Header {
         kind: KIND_VIDEO,
@@ -113,6 +125,8 @@ pub fn video(slot: u8, codec: u16, seq: u32, pid: u16, key: bool, pts: Option<u6
     v.extend_from_slice(&opt(dts).to_le_bytes());
     v.extend_from_slice(&opt(pcr).to_le_bytes());
     v.extend_from_slice(&recv_us.to_le_bytes());
+    v.extend_from_slice(&epoch.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
     v.extend_from_slice(data);
     v
 }
@@ -130,6 +144,7 @@ pub fn audio(
     sample_rate: u32,
     channels: u16,
     samples: u16,
+    epoch: u32,
     data: &[u8],
 ) -> Vec<u8> {
     let mut v = Vec::with_capacity(AUDIO_HDR + data.len());
@@ -149,18 +164,75 @@ pub fn audio(
     v.extend_from_slice(&samples.to_le_bytes());
     v.extend_from_slice(&opt(pcr).to_le_bytes());
     v.extend_from_slice(&recv_us.to_le_bytes());
+    v.extend_from_slice(&epoch.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
     v.extend_from_slice(data);
     v
 }
 
+/// Timeline epoch of a video / audio message (None for 1.0 layouts).
+pub fn epoch(msg: &[u8]) -> Option<u32> {
+    let h = Header::parse(msg)?;
+    ((h.kind == KIND_VIDEO || h.kind == KIND_AUDIO) && h.hdr_len >= 56 && msg.len() >= 52).then(|| u32::from_le_bytes(msg[48..52].try_into().unwrap()))
+}
+
 /// The receive time stamp of a video / audio message.
 pub fn recv_us(msg: &[u8]) -> Option<i64> {
+    recv_stamp(msg).filter(|s| s.0 != KIND_NB_AUDIO).map(|s| s.1)
+}
+
+/// Kind and receive time stamp of a message that has one (video, audio,
+/// NB audio).
+pub fn recv_stamp(msg: &[u8]) -> Option<(u8, i64)> {
     let h = Header::parse(msg)?;
-    if (h.kind == KIND_VIDEO || h.kind == KIND_AUDIO) && h.hdr_len >= 48 && msg.len() >= 48 {
-        Some(i64::from_le_bytes(msg[40..48].try_into().unwrap()))
-    } else {
-        None
+    let at = match h.kind {
+        KIND_VIDEO | KIND_AUDIO if h.hdr_len >= 48 => 40,
+        KIND_NB_AUDIO if h.hdr_len >= 40 => 32,
+        _ => return None,
+    };
+    (msg.len() >= at + 8).then(|| (h.kind, i64::from_le_bytes(msg[at..at + 8].try_into().unwrap())))
+}
+
+/// Narrowband audio message: `samples` (12 kHz mono int16) starting at
+/// audio sample `counter` of the session; `gap`: audio before it is
+/// missing (discontinuity flag).
+#[allow(clippy::too_many_arguments)]
+pub fn nb_audio(ch: u8, seq: u32, counter: u64, session: u32, rate: u32, recv_us: i64, gap: bool, samples: &[i16]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(NB_AUDIO_HDR + 2 * samples.len());
+    Header {
+        kind: KIND_NB_AUDIO,
+        source: ch,
+        flags: FLAG_KEY | if gap { FLAG_DISCONT } else { 0 },
+        hdr_len: NB_AUDIO_HDR as u16,
+        codec: FMT_S16_MONO,
+        seq,
+        extra: samples.len() as u32,
+        ts: counter as i64,
     }
+    .write(&mut v);
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&recv_us.to_le_bytes());
+    v.extend_from_slice(&session.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    for s in samples {
+        v.extend_from_slice(&s.to_le_bytes());
+    }
+    v
+}
+
+/// Narrowband signal meter message.
+#[allow(clippy::too_many_arguments)]
+pub fn nb_meter(ch: u8, seq: u32, session: u32, counter: u64, level: f32, peak: f32, channel: f32, agc_gain: f32, time_us: i64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(NB_METER_HDR);
+    Header { kind: KIND_NB_METER, source: ch, flags: 0, hdr_len: NB_METER_HDR as u16, codec: 0, seq, extra: session, ts: counter as i64 }
+        .write(&mut v);
+    for x in [level, peak, channel, agc_gain] {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v.extend_from_slice(&time_us.to_le_bytes());
+    v
 }
 
 /// Constellation message from (I, Q) points.
@@ -252,16 +324,18 @@ mod tests {
 
     #[test]
     fn layouts() {
-        let v = video(1, 2, 7, 0x100, true, Some(900), None, Some(450), 77, b"abc");
-        assert_eq!(v.len(), 51);
+        let v = video(1, 2, 7, 0x100, true, Some(900), None, Some(450), 77, 5, b"abc");
+        assert_eq!(v.len(), 59);
+        assert_eq!(epoch(&v), Some(5));
         assert_eq!(recv_us(&v), Some(77));
         let h = Header::parse(&v).unwrap();
-        assert_eq!((h.kind, h.source, h.flags, h.hdr_len, h.codec, h.seq, h.extra, h.ts), (1, 1, 1, 48, 2, 7, 0x100, 900));
+        assert_eq!((h.kind, h.source, h.flags, h.hdr_len, h.codec, h.seq, h.extra, h.ts), (1, 1, 1, 56, 2, 7, 0x100, 900));
         assert_eq!(i64::from_le_bytes(v[24..32].try_into().unwrap()), -1);
         assert_eq!(i64::from_le_bytes(v[32..40].try_into().unwrap()), 450);
-        assert_eq!(&v[48..], b"abc");
-        let a = audio(0, 16, 1, 0x101, Some(5), None, 9, 48000, 2, 1024, b"xy");
-        assert_eq!(a.len(), 50);
+        assert_eq!(&v[56..], b"abc");
+        let a = audio(0, 16, 1, 0x101, Some(5), None, 9, 48000, 2, 1024, 6, b"xy");
+        assert_eq!(a.len(), 58);
+        assert_eq!(epoch(&a), Some(6));
         assert_eq!(recv_us(&a), Some(9));
         assert_eq!(u32::from_le_bytes(a[24..28].try_into().unwrap()), 48000);
         assert_eq!(u16::from_le_bytes(a[30..32].try_into().unwrap()), 1024);
@@ -276,5 +350,19 @@ mod tests {
         let s = spectrum(0, 1, 2, 1e9, 10.0, 4, 0, &db, 4096, SpecFormat::F32);
         assert_eq!(Header::parse(&s).unwrap().extra, 16);
         assert_eq!(with_flags(&v, FLAG_DISCONT)[3], FLAG_KEY | FLAG_DISCONT);
+        let a = nb_audio(2, 5, 7200, 9, 12000, 123, true, &[1, -2, 3]);
+        assert_eq!(a.len(), 48 + 6);
+        let h = Header::parse(&a).unwrap();
+        assert_eq!((h.kind, h.source, h.flags, h.hdr_len, h.codec, h.seq, h.extra, h.ts), (5, 2, 3, 48, 1, 5, 3, 7200));
+        assert_eq!(u32::from_le_bytes(a[24..28].try_into().unwrap()), 12000);
+        assert_eq!(u32::from_le_bytes(a[40..44].try_into().unwrap()), 9);
+        assert_eq!(i16::from_le_bytes([a[50], a[51]]), -2);
+        assert_eq!(recv_stamp(&a), Some((KIND_NB_AUDIO, 123)));
+        assert_eq!(recv_us(&a), None);
+        let m = nb_meter(1, 2, 9, 1200, -80.5, -78.0, -60.0, 42.0, 77);
+        assert_eq!(m.len(), 48);
+        assert_eq!(f32::from_le_bytes(m[24..28].try_into().unwrap()), -80.5);
+        assert_eq!(f32::from_le_bytes(m[36..40].try_into().unwrap()), 42.0);
+        assert_eq!(i64::from_le_bytes(m[40..48].try_into().unwrap()), 77);
     }
 }

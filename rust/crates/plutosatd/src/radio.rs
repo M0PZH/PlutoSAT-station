@@ -49,9 +49,12 @@ impl Radio for BoardRadio {
         }
         if old.is_none_or(|o| o.gain_mode != new.gain_mode) {
             ad.set_gain_mode(0, gain_mode(&new.gain_mode)).map_err(e("in_voltage0_gain_control_mode"))?;
+            // rx1 (the narrowband polarisation) the same; absent in 1R1T mode
+            let _ = ad.set_gain_mode(1, gain_mode(&new.gain_mode));
         }
         if new.gain_mode == "manual" && old.is_none_or(|o| o.gain_db != new.gain_db || o.gain_mode != new.gain_mode) {
             ad.set_rx_gain(0, new.gain_db).map_err(e("in_voltage0_hardwaregain"))?;
+            let _ = ad.set_rx_gain(1, new.gain_db);
         }
         Ok(())
     }
@@ -66,7 +69,9 @@ impl Radio for BoardRadio {
             "gain_mode": ad.as_ref().and_then(|a| a.gain_mode(0).ok()).unwrap_or_else(|| cfg.gain_mode.clone()),
             "gain_db": rd(&|a| a.rx_gain(0)).unwrap_or(cfg.gain_db),
             "rssi_db": rd(&|a| a.rssi(0)),
+            "rssi1_db": rd(&|a| a.rssi(1)),
             "managed": cfg.manage,
+            "lnb_lo_hz": cfg.lnb_lo_hz,
         })
     }
 
@@ -90,7 +95,8 @@ impl Radio for SimRadio {
     fn state(&self, cfg: &RadioCfg) -> Value {
         json!({
             "rx_lo_hz": cfg.rx_lo_hz, "adc_rate_hz": cfg.adc_rate_hz, "rf_bandwidth_hz": cfg.rf_bandwidth_hz,
-            "gain_mode": cfg.gain_mode, "gain_db": cfg.gain_db, "rssi_db": null, "managed": cfg.manage,
+            "gain_mode": cfg.gain_mode, "gain_db": cfg.gain_db, "rssi_db": null, "rssi1_db": null, "managed": cfg.manage,
+            "lnb_lo_hz": cfg.lnb_lo_hz,
         })
     }
 

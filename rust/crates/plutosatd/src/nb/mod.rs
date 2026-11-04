@@ -1,0 +1,881 @@
+//! Narrowband receive (M4): the nbiq core, its user channels and the
+//! overview, the users' sessions and their audio.
+//!
+//! One std thread ("nbiq") owns the core while it is needed (a session
+//! exists or someone watches the overview; released [`NbCfg::linger_s`]
+//! after the last use, so `plutosat nbiq` can take it again). Every 10 ms
+//! period (the core's interrupt) it reads each session's ring once (the
+//! data of a channel goes to exactly one consumer: its session now, a
+//! background decoder later) and runs the session's [`dsp::ChannelDsp`];
+//! the overview channel's ring is never read (its samples reach the PL FFT
+//! through the core's tap). Audio blocks and meter readings go straight to
+//! the session's WebSocket client.
+//!
+//! | channel | rate | use |
+//! |---|---|---|
+//! | 0..3 | 48 kS/s (R 125) | user sessions ([`alloc`]), one each |
+//! | 4 | 600 kS/s (R 10) | overview, PL FFT source `nbiq` / NB_CH 4 |
+//!
+//! VFO: the session's dial frequency is reached by the fine-tune NCO in
+//! the ARM while the passband stays within [`NbCfg::recentre_hz`] of the
+//! nbiq channel centre; beyond that the channel's NCO is moved (one FINC
+//! write, phase-continuous in the core; no other channel is touched).
+
+pub mod alloc;
+pub mod band;
+pub mod dsp;
+pub mod fake;
+pub mod hw;
+pub mod session;
+
+use crate::config::{NbCfg, RadioCfg};
+use crate::hub::{Hub, Stream, NB_AUDIO_STREAM, NB_METER_KEY};
+use crate::proto;
+use crate::queue::Media;
+use crate::util::{round, unix_time};
+use alloc::{Allocator, Owner};
+use axum::body::Bytes;
+use axum::extract::ws::Message;
+use dsp::{ChannelDsp, Out};
+use hw::{NbFactory, NbiqHw, Plan, OVERVIEW_CH, OVERVIEW_RATE, USER_RATE};
+use plutosat_dsp::nbiq::finc_for;
+use serde_json::{json, Value};
+use session::SessionCfg;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Group delay of the 48 k channel filter in output samples (254 taps at
+/// 96 kS/s): where a FINC change shows up after the write pointer.
+const FIR_DELAY: u64 = 63;
+/// Audio sample rate.
+pub const AUDIO_RATE: u32 = 12000;
+/// Zoom transform length (11.7 Hz bins at 48 kS/s).
+pub const ZOOM_N: usize = 4096;
+
+/// An error of a narrowband request, with its HTTP status and a code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NbError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl NbError {
+    fn new(status: u16, code: &'static str, m: impl Into<String>) -> NbError {
+        NbError { status, code, message: m.into() }
+    }
+    pub fn bad(m: impl Into<String>) -> NbError {
+        NbError::new(400, "invalid", m)
+    }
+    fn gone() -> NbError {
+        NbError::new(503, "unavailable", "narrowband thread gone")
+    }
+}
+
+/// An nbiq channel the PL FFT can take.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FftSrc {
+    pub ch: u8,
+    pub fs: f64,
+    pub centre_hz: f64,
+    /// The client a zoom goes to (user channels).
+    pub client: Option<u64>,
+}
+
+/// What the API and the spectrum thread read.
+pub struct NbShared {
+    pub available: bool,
+    pub fs: f64,
+    pub cfg: Mutex<NbCfg>,
+    pub radio: Mutex<RadioCfg>,
+    pub plan: Option<Plan>,
+    pub alloc: Mutex<Allocator>,
+    /// Session objects (JSON), kept by the thread.
+    pub sessions: Mutex<Vec<Value>>,
+    /// The core is open.
+    pub running: AtomicBool,
+    pub overview_on: AtomicBool,
+    pub error: Mutex<Option<String>>,
+    pub stats: Mutex<Value>,
+    pub fft: Mutex<Vec<FftSrc>>,
+    next_id: AtomicU32,
+}
+
+impl NbShared {
+    /// nbiq channels the FFT may take now.
+    pub fn fft_sources(&self) -> Vec<FftSrc> {
+        self.fft.lock().unwrap().clone()
+    }
+
+    /// The overview / NB configuration object (`GET /api/nb`, `nb.config`).
+    pub fn config_json(&self) -> Value {
+        let c = self.cfg.lock().unwrap().clone();
+        let r = self.radio.lock().unwrap().clone();
+        let a = self.alloc.lock().unwrap().clone();
+        json!({
+            "available": self.available,
+            "enabled": c.enabled,
+            "running": self.running.load(Ordering::SeqCst),
+            "error": self.error.lock().unwrap().clone(),
+            "source": c.source,
+            "centre_hz": c.centre_hz,
+            "offset_hz": c.centre_hz - r.rx_lo_hz,
+            "rx_lo_hz": r.rx_lo_hz,
+            "lnb_lo_hz": r.lnb_lo_hz,
+            "downlink_centre_hz": c.centre_hz + r.lnb_lo_hz,
+            "rate_hz": OVERVIEW_RATE,
+            "span_hz": OVERVIEW_RATE,
+            "bins": 4096,
+            "bin_hz": OVERVIEW_RATE / 4096.0,
+            "fps": c.fps,
+            "vfo_min_hz": c.centre_hz - session::VFO_SPAN_HALF,
+            "vfo_max_hz": c.centre_hz + session::VFO_SPAN_HALF,
+            "channels": a.channels(),
+            "channels_free": a.free(),
+            "channel_rate_hz": USER_RATE,
+            "zoom": {"rate_hz": USER_RATE, "bins": ZOOM_N, "bin_hz": USER_RATE / ZOOM_N as f64, "fps": c.zoom_fps, "computed": "arm"},
+            "audio": {"rate": AUDIO_RATE, "format": "s16le", "channels": 1,
+                      "block_samples": block_samples(&c), "max_queue_ms": c.audio_max_ms},
+            "meter_hz": c.meter_hz,
+            "recentre_hz": c.recentre_hz,
+            "modes": session::MODES,
+            "filters": {"usb": session::SSB_FILTERS, "lsb": session::SSB_FILTERS, "cw": session::CW_FILTERS},
+            "agc": session::AGC_PRESETS,
+            "defaults": SessionCfg { freq_hz: c.centre_hz, ..Default::default() },
+        })
+    }
+
+    /// Channel table for `GET /api/nb`.
+    pub fn channels_json(&self) -> Value {
+        let a = self.alloc.lock().unwrap();
+        let mut v: Vec<Value> = (0..a.channels())
+            .map(|c| match a.owner(c) {
+                None => json!({"channel": c, "state": "free", "owner": null}),
+                Some(Owner::Session { id }) => json!({"channel": c, "state": "session", "owner": a.owner(c), "session": id}),
+                Some(o) => json!({"channel": c, "state": "reserved", "owner": o}),
+            })
+            .collect();
+        v.push(json!({"channel": OVERVIEW_CH, "state": if self.overview_on.load(Ordering::SeqCst) { "overview" } else { "off" }}));
+        Value::Array(v)
+    }
+
+    pub fn session(&self, id: u32) -> Option<Value> {
+        self.sessions.lock().unwrap().iter().find(|s| s["id"] == id).cloned()
+    }
+}
+
+/// One zoom spectrum (Blackman-Harris, dBFS as the PL FFT's).
+fn zoom_db(fft: &crate::spectrum::Fft, win: &[f32], x: &[[f32; 2]]) -> Vec<f32> {
+    let n = x.len();
+    let mut y: Vec<[f32; 2]> = x.iter().zip(win).map(|(v, w)| [v[0] * w, v[1] * w]).collect();
+    fft.run(&mut y);
+    let wsum: f32 = win.iter().sum();
+    let r = band::FS_AMP as f32 * wsum;
+    let k = 1.0 / (r * r);
+    (0..n)
+        .map(|j| {
+            let v = y[(j + n / 2) % n];
+            let p = (v[0] * v[0] + v[1] * v[1]) * k;
+            if p > 1e-30 {
+                10.0 * p.log10()
+            } else {
+                -300.0
+            }
+        })
+        .collect()
+}
+
+fn block_samples(c: &NbCfg) -> usize {
+    (c.audio_block_ms * 1e-3 * AUDIO_RATE as f64).round() as usize
+}
+
+type Reply<T> = tokio::sync::oneshot::Sender<Result<T, NbError>>;
+
+enum Cmd {
+    Open { client: u64, cfg: SessionCfg, reply: Reply<Value> },
+    Update { id: u32, cfg: SessionCfg, reply: Reply<Value> },
+    Close { id: u32, reason: &'static str, reply: Reply<()> },
+    ClientGone(u64),
+    Overview,
+    Radio,
+    Shutdown,
+}
+
+/// The narrowband manager (API side).
+pub struct Nb {
+    pub shared: Arc<NbShared>,
+    tx: Mutex<Option<mpsc::Sender<Cmd>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Nb {
+    /// The manager; without a factory (no core) narrowband is unavailable.
+    pub fn new(cfg: NbCfg, radio: RadioCfg, hub: Arc<Hub>, factory: Option<NbFactory>) -> Nb {
+        let fs = radio.adc_rate_hz;
+        let plan = match Plan::new(fs) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!("nbiq: {e}");
+                None
+            }
+        };
+        let available = factory.is_some() && plan.is_some() && cfg.enabled;
+        let shared = Arc::new(NbShared {
+            available,
+            fs,
+            alloc: Mutex::new(Allocator::new(cfg.user_channels)),
+            cfg: Mutex::new(cfg),
+            radio: Mutex::new(radio),
+            plan,
+            sessions: Mutex::new(Vec::new()),
+            running: AtomicBool::new(false),
+            overview_on: AtomicBool::new(false),
+            error: Mutex::new(None),
+            stats: Mutex::new(json!({})),
+            fft: Mutex::new(Vec::new()),
+            next_id: AtomicU32::new(1),
+        });
+        let (tx, thread) = match factory.filter(|_| available) {
+            Some(f) => {
+                let (tx, rx) = mpsc::channel();
+                let sh = shared.clone();
+                let t = std::thread::Builder::new().name("nbiq".into()).spawn(move || Engine::new(sh, hub, f).run(rx)).expect("spawn nbiq thread");
+                (Some(tx), Some(t))
+            }
+            None => (None, None),
+        };
+        Nb { shared, tx: Mutex::new(tx), thread: Mutex::new(thread) }
+    }
+
+    fn send(&self, c: Cmd) -> Result<(), NbError> {
+        match self.tx.lock().unwrap().as_ref() {
+            Some(tx) => tx.send(c).map_err(|_| NbError::gone()),
+            None => Err(NbError::new(503, "unavailable", "narrowband receive is not available (no nbiq core, or disabled)")),
+        }
+    }
+
+    fn check(&self, cfg: &SessionCfg) -> Result<(), NbError> {
+        let c = self.shared.cfg.lock().unwrap().centre_hz;
+        let r = self.shared.radio.lock().unwrap().clone();
+        cfg.validate(c, r.rx_lo_hz, r.adc_rate_hz).map_err(NbError::bad)
+    }
+
+    /// Open a session for WebSocket client `client` (its settings applied
+    /// if it has one already).
+    pub async fn open(&self, client: u64, patch: &Value) -> Result<Value, NbError> {
+        if let Some(cur) = self.session_of(client) {
+            let id = cur["id"].as_u64().unwrap_or(0) as u32;
+            return self.update(id, patch).await;
+        }
+        let centre = self.shared.cfg.lock().unwrap().centre_hz;
+        let mut cfg = SessionCfg { freq_hz: centre, ..Default::default() }.patched(patch).map_err(NbError::bad)?;
+        if cfg.freq_hz == 0.0 {
+            cfg.freq_hz = centre;
+        }
+        self.check(&cfg)?;
+        let (t, r) = tokio::sync::oneshot::channel();
+        self.send(Cmd::Open { client, cfg, reply: t })?;
+        r.await.map_err(|_| NbError::gone())?
+    }
+
+    /// Change a session's settings (partial).
+    pub async fn update(&self, id: u32, patch: &Value) -> Result<Value, NbError> {
+        let cur = self.shared.session(id).ok_or_else(|| NbError::new(404, "no_session", format!("no session {id}")))?;
+        let cur: SessionCfg = serde_json::from_value(cur["config"].clone()).map_err(|e| NbError::bad(e.to_string()))?;
+        let cfg = cur.patched(patch).map_err(NbError::bad)?;
+        self.check(&cfg)?;
+        let (t, r) = tokio::sync::oneshot::channel();
+        self.send(Cmd::Update { id, cfg, reply: t })?;
+        r.await.map_err(|_| NbError::gone())?
+    }
+
+    pub async fn close(&self, id: u32) -> Result<(), NbError> {
+        let (t, r) = tokio::sync::oneshot::channel();
+        self.send(Cmd::Close { id, reason: "closed", reply: t })?;
+        r.await.map_err(|_| NbError::gone())?
+    }
+
+    /// The session of a WebSocket client.
+    pub fn session_of(&self, client: u64) -> Option<Value> {
+        self.shared.sessions.lock().unwrap().iter().find(|s| s["client"] == client).cloned()
+    }
+
+    /// A WebSocket client disconnected: its session ends.
+    pub fn client_gone(&self, client: u64) {
+        let _ = self.send(Cmd::ClientGone(client));
+    }
+
+    /// The overview configuration changed (already stored in `shared.cfg`).
+    pub fn overview_changed(&self) {
+        let _ = self.send(Cmd::Overview);
+    }
+
+    /// The radio settings changed (LO).
+    pub fn radio_changed(&self, r: &RadioCfg) {
+        *self.shared.radio.lock().unwrap() = r.clone();
+        let _ = self.send(Cmd::Radio);
+    }
+
+    pub fn shutdown(&self) {
+        if let Some(tx) = self.tx.lock().unwrap().take() {
+            let _ = tx.send(Cmd::Shutdown);
+        }
+        if let Some(t) = self.thread.lock().unwrap().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Nb {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ------------------------------------------------------------------ thread
+
+fn thread_cpu_ns() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime with a valid timespec
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+struct Sess {
+    id: u32,
+    client: u64,
+    ch: usize,
+    cfg: SessionCfg,
+    dsp: ChannelDsp,
+    /// Actual channel centre (LO + NCO).
+    centre: f64,
+    finc: u32,
+    rp: u32,
+    created: f64,
+    recentres: u32,
+    lost: u64,
+    seq_a: u32,
+    seq_m: u32,
+    cpu_ns: u64,
+    cpu_last: u64,
+    blocks: u64,
+    /// Zoom: samples waiting for the next 4096-point frame, frames sent.
+    zoom: Vec<[f32; 2]>,
+    zoom_seq: u32,
+}
+
+struct Engine {
+    sh: Arc<NbShared>,
+    hub: Arc<Hub>,
+    factory: NbFactory,
+    hw: Option<Box<dyn NbiqHw>>,
+    sess: Vec<Sess>,
+    idle_since: Option<Instant>,
+    retry_at: Instant,
+    reported: Option<String>,
+    buf: Vec<u8>,
+    iq: Vec<i16>,
+    stats_at: Instant,
+    cpu_last: u64,
+    periods: u64,
+    fft: crate::spectrum::Fft,
+    win: Vec<f32>,
+}
+
+impl Engine {
+    fn new(sh: Arc<NbShared>, hub: Arc<Hub>, factory: NbFactory) -> Engine {
+        let now = Instant::now();
+        Engine {
+            sh,
+            hub,
+            factory,
+            hw: None,
+            sess: Vec::new(),
+            idle_since: None,
+            retry_at: now,
+            reported: None,
+            buf: vec![0; 16384],
+            iq: Vec::with_capacity(8192),
+            stats_at: now,
+            cpu_last: thread_cpu_ns(),
+            periods: 0,
+            fft: crate::spectrum::Fft::new(ZOOM_N),
+            win: crate::spectrum::blackman_harris(ZOOM_N),
+        }
+    }
+
+    fn lo(&self) -> f64 {
+        self.sh.radio.lock().unwrap().rx_lo_hz
+    }
+
+    fn fs(&self) -> f64 {
+        self.sh.fs
+    }
+
+    fn cfg(&self) -> NbCfg {
+        self.sh.cfg.lock().unwrap().clone()
+    }
+
+    fn set_error(&mut self, e: Option<String>) {
+        if e != self.reported {
+            if let Some(m) = &e {
+                self.hub.event("error", "nb", m);
+            }
+            self.reported = e.clone();
+        }
+        *self.sh.error.lock().unwrap() = e;
+    }
+
+    /// The channel NCO step and the centre it gives for a wanted centre.
+    fn place(&self, want: f64) -> (u32, f64) {
+        let (lo, fs) = (self.lo(), self.fs());
+        let lim = fs / 2.0 - 24e3;
+        let off = (want - lo).clamp(-lim, lim);
+        let finc = finc_for(off, fs);
+        (finc, lo + finc as i32 as f64 / 4294967296.0 * fs)
+    }
+
+    fn open_hw(&mut self) -> Result<(), NbError> {
+        if self.hw.is_some() {
+            return Ok(());
+        }
+        match (self.factory)() {
+            Ok(h) => {
+                self.hw = Some(h);
+                self.sh.running.store(true, Ordering::SeqCst);
+                self.set_error(None);
+                tracing::info!("nbiq: core opened");
+                self.program_overview();
+                Ok(())
+            }
+            Err(e) => {
+                self.retry_at = Instant::now() + Duration::from_secs(3);
+                self.set_error(Some(e.clone()));
+                Err(NbError::new(409, "busy", e))
+            }
+        }
+    }
+
+    fn close_hw(&mut self) {
+        if self.hw.take().is_some() {
+            tracing::info!("nbiq: core released");
+        }
+        self.sh.running.store(false, Ordering::SeqCst);
+        self.sh.overview_on.store(false, Ordering::SeqCst);
+        self.publish_views();
+    }
+
+    fn program_overview(&mut self) {
+        let cfg = self.cfg();
+        let radio = self.sh.radio.lock().unwrap().clone();
+        let ok = cfg.check_centre(&radio);
+        let (finc, _) = self.place(cfg.centre_hz);
+        let Some(plan) = self.sh.plan.clone() else { return };
+        let Some(hw) = self.hw.as_mut() else { return };
+        match ok {
+            Ok(()) => {
+                hw.program(OVERVIEW_CH, plan.design(OVERVIEW_CH), cfg.src(), finc);
+                self.sh.overview_on.store(true, Ordering::SeqCst);
+                if self.reported.as_deref().is_some_and(|r| r.contains("overview")) {
+                    self.set_error(None);
+                }
+            }
+            Err(e) => {
+                hw.disable(OVERVIEW_CH);
+                self.sh.overview_on.store(false, Ordering::SeqCst);
+                self.set_error(Some(e));
+            }
+        }
+        self.publish_views();
+    }
+
+    fn session_json(&self, s: &Sess) -> Value {
+        let (lo, hi) = s.cfg.rf_band();
+        let (alo, ahi) = s.cfg.audio_band();
+        let r = self.sh.radio.lock().unwrap().lnb_lo_hz;
+        json!({
+            "id": s.id,
+            "client": s.client,
+            "channel": s.ch,
+            "config": s.cfg,
+            "freq_hz": s.cfg.freq_hz,
+            "downlink_hz": s.cfg.freq_hz + r,
+            "mode": s.cfg.mode,
+            "filter_hz": s.cfg.filter_hz,
+            "agc": s.cfg.agc,
+            "passband_hz": [lo, hi],
+            "audio_passband_hz": [alo, ahi],
+            "channel_centre_hz": s.centre,
+            "tune_hz": round(s.dsp.tune_hz(), 3),
+            "recentres": s.recentres,
+            "lost_samples": s.lost,
+            "audio_delay_ms": round(s.dsp.delay_ms(), 2),
+            "created": round(s.created, 3),
+        })
+    }
+
+    fn publish_views(&self) {
+        let v: Vec<Value> = self.sess.iter().map(|s| self.session_json(s)).collect();
+        *self.sh.sessions.lock().unwrap() = v;
+        let mut f = Vec::new();
+        if self.sh.overview_on.load(Ordering::SeqCst) {
+            let c = self.cfg().centre_hz;
+            f.push(FftSrc { ch: OVERVIEW_CH as u8, fs: OVERVIEW_RATE, centre_hz: self.place(c).1, client: None });
+        }
+        for s in &self.sess {
+            f.push(FftSrc { ch: s.ch as u8, fs: USER_RATE, centre_hz: s.centre, client: Some(s.client) });
+        }
+        *self.sh.fft.lock().unwrap() = f;
+    }
+
+    fn notify(&self, client: u64, v: Value) {
+        if let Some(c) = self.hub.get(client) {
+            c.send_control(Message::Text(v.to_string().into()));
+        }
+    }
+
+    fn notify_session(&self, s: &Sess) {
+        let mut v = self.session_json(s);
+        v["type"] = "nb.session".into();
+        self.notify(s.client, v);
+    }
+
+    fn open(&mut self, client: u64, cfg: SessionCfg) -> Result<Value, NbError> {
+        let id = self.sh.next_id.fetch_add(1, Ordering::Relaxed);
+        let ch = self.sh.alloc.lock().unwrap().allocate(Owner::Session { id }).map_err(|e| NbError::new(409, "no_free_channel", e.to_string()))?;
+        if let Err(e) = self.open_hw() {
+            self.sh.alloc.lock().unwrap().release(&Owner::Session { id });
+            return Err(e);
+        }
+        let nc = self.cfg();
+        let (finc, centre) = self.place(cfg.rf_centre());
+        let block = block_samples(&nc);
+        let meter_every = (AUDIO_RATE as f64 / nc.meter_hz).round() as usize;
+        let dsp = match ChannelDsp::new(cfg.demod_config(), cfg.freq_hz - centre, block, meter_every) {
+            Ok(d) => d,
+            Err(e) => {
+                self.sh.alloc.lock().unwrap().release(&Owner::Session { id });
+                return Err(NbError::bad(e));
+            }
+        };
+        let plan = self.sh.plan.clone().unwrap();
+        self.hw.as_mut().unwrap().program(ch, plan.design(ch), nc.src(), finc);
+        let s = Sess {
+            id,
+            client,
+            ch,
+            cfg,
+            dsp,
+            centre,
+            finc,
+            rp: 0,
+            created: unix_time(),
+            recentres: 0,
+            lost: 0,
+            seq_a: 0,
+            seq_m: 0,
+            cpu_ns: 0,
+            cpu_last: 0,
+            blocks: 0,
+            zoom: Vec::new(),
+            zoom_seq: 0,
+        };
+        let v = self.session_json(&s);
+        tracing::info!("nb: session {id} (client {client}) on channel {ch}, {:.0} Hz {}", s.cfg.freq_hz, s.cfg.mode);
+        self.sess.push(s);
+        self.publish_views();
+        Ok(v)
+    }
+
+    fn update(&mut self, id: u32, cfg: SessionCfg) -> Result<Value, NbError> {
+        let rc = self.cfg().recentre_hz;
+        let k = self.sess.iter().position(|s| s.id == id).ok_or_else(|| NbError::new(404, "no_session", format!("no session {id}")))?;
+        let old = self.sess[k].cfg.clone();
+        if cfg.demod_config() != old.demod_config() {
+            self.sess[k].dsp.set_config(cfg.demod_config()).map_err(NbError::bad)?;
+        }
+        let want = cfg.rf_centre();
+        if (want - self.sess[k].centre).abs() > rc {
+            // move the channel: one FINC write, applied in the DSP where it lands
+            let (finc, centre) = self.place(want);
+            let ch = self.sess[k].ch;
+            let wp = self.hw.as_mut().map(|h| h.set_finc(ch, finc)).unwrap_or(0);
+            let s = &mut self.sess[k];
+            let at = s.dsp.pos() + (wp.wrapping_sub(s.rp) / 4) as u64 + FIR_DELAY;
+            s.finc = finc;
+            s.centre = centre;
+            s.recentres += 1;
+            s.dsp.set_tune_at(at, cfg.freq_hz - centre);
+        } else {
+            let s = &mut self.sess[k];
+            s.dsp.set_tune(cfg.freq_hz - s.centre);
+        }
+        self.sess[k].cfg = cfg;
+        let v = self.session_json(&self.sess[k]);
+        self.publish_views();
+        Ok(v)
+    }
+
+    fn close(&mut self, id: u32, reason: &str) -> Result<(), NbError> {
+        let k = self.sess.iter().position(|s| s.id == id).ok_or_else(|| NbError::new(404, "no_session", format!("no session {id}")))?;
+        let s = self.sess.remove(k);
+        self.sh.alloc.lock().unwrap().release(&Owner::Session { id });
+        if let Some(h) = self.hw.as_mut() {
+            h.disable(s.ch);
+        }
+        tracing::info!("nb: session {id} closed ({reason})");
+        if reason != "client" {
+            self.notify(s.client, json!({"type": "nb.closed", "id": id, "reason": reason}));
+        }
+        self.publish_views();
+        Ok(())
+    }
+
+    fn close_all(&mut self, reason: &str) {
+        let ids: Vec<u32> = self.sess.iter().map(|s| s.id).collect();
+        for id in ids {
+            let _ = self.close(id, reason);
+        }
+    }
+
+    /// The source or centre of the overview changed: reprogram it, and the
+    /// user channels when the AD9363 channel changed.
+    fn overview(&mut self) {
+        if self.hw.is_none() {
+            return;
+        }
+        let cfg = self.cfg();
+        self.program_overview();
+        let plan = self.sh.plan.clone().unwrap();
+        for k in 0..self.sess.len() {
+            let (ch, finc) = (self.sess[k].ch, self.sess[k].finc);
+            if let Some(h) = self.hw.as_mut() {
+                h.program(ch, plan.design(ch), cfg.src(), finc);
+            }
+            let s = &mut self.sess[k];
+            s.rp = 0;
+            s.dsp.skip(0, &mut |_| {});
+        }
+    }
+
+    /// The LO moved: keep every channel at its absolute frequency.
+    fn radio(&mut self) {
+        if self.hw.is_none() {
+            return;
+        }
+        self.program_overview();
+        let (lo, fs) = (self.lo(), self.fs());
+        let mut gone = Vec::new();
+        for k in 0..self.sess.len() {
+            let want = self.sess[k].cfg.rf_centre();
+            if (want - lo).abs() > fs / 2.0 - 30e3 {
+                gone.push(self.sess[k].id);
+                continue;
+            }
+            let (finc, centre) = self.place(want);
+            let ch = self.sess[k].ch;
+            let wp = self.hw.as_mut().map(|h| h.set_finc(ch, finc)).unwrap_or(0);
+            let s = &mut self.sess[k];
+            let at = s.dsp.pos() + (wp.wrapping_sub(s.rp) / 4) as u64 + FIR_DELAY;
+            s.finc = finc;
+            s.centre = centre;
+            s.dsp.set_tune_at(at, s.cfg.freq_hz - centre);
+        }
+        for id in gone {
+            let _ = self.close(id, "radio");
+        }
+        for s in &self.sess {
+            self.notify_session(s);
+        }
+        self.publish_views();
+    }
+
+    fn handle(&mut self, c: Cmd) -> bool {
+        match c {
+            Cmd::Open { client, cfg, reply } => {
+                let _ = reply.send(self.open(client, cfg));
+            }
+            Cmd::Update { id, cfg, reply } => {
+                let _ = reply.send(self.update(id, cfg));
+            }
+            Cmd::Close { id, reason, reply } => {
+                let _ = reply.send(self.close(id, reason));
+            }
+            Cmd::ClientGone(client) => {
+                let ids: Vec<u32> = self.sess.iter().filter(|s| s.client == client).map(|s| s.id).collect();
+                for id in ids {
+                    let _ = self.close(id, "client");
+                }
+            }
+            Cmd::Overview => self.overview(),
+            Cmd::Radio => self.radio(),
+            Cmd::Shutdown => return false,
+        }
+        true
+    }
+
+    /// Read every session's new ring data and run its DSP.
+    fn read_rings(&mut self) {
+        let t_read = proto::mono_us();
+        let cfg = self.cfg();
+        let max_ms = cfg.audio_max_ms;
+        let hop = ((USER_RATE / cfg.zoom_fps).round() as usize).clamp(ZOOM_N / 2, ZOOM_N);
+        let Some(hw) = self.hw.as_mut() else { return };
+        for s in self.sess.iter_mut() {
+            let c0 = thread_cpu_ns();
+            let wp = hw.wptr(s.ch);
+            let size = hw.ring_size(s.ch);
+            let mut n = wp.wrapping_sub(s.rp);
+            let client = self.hub.get(s.client);
+            let zoom = client.as_ref().is_some_and(|c| c.is_subscribed(Stream::NbZoom));
+            if !zoom {
+                s.zoom.clear();
+            }
+            let (ch, id) = (s.ch as u8, s.id);
+            let mut sink = |o: Out| match o {
+                Out::Audio { counter, samples, gap } => {
+                    let msg = proto::nb_audio(ch, s.seq_a, counter, id, AUDIO_RATE, t_read, gap, samples);
+                    s.seq_a = s.seq_a.wrapping_add(1);
+                    s.blocks += 1;
+                    if let Some(c) = &client {
+                        let m = Media { msg: Bytes::from(msg), key: true, pts: Some(counter * 15 / 2), stream: NB_AUDIO_STREAM + ch as u32 };
+                        c.push_nb_audio(m, 1 << 20, max_ms);
+                    }
+                }
+                Out::Meter(m) => {
+                    let msg = proto::nb_meter(ch, s.seq_m, id, m.counter, m.level_dbfs, m.peak_dbfs, m.channel_dbfs, m.agc_gain_db, t_read);
+                    s.seq_m = s.seq_m.wrapping_add(1);
+                    if let Some(c) = &client {
+                        c.send_latest_key(NB_METER_KEY, Message::Binary(Bytes::from(msg)));
+                    }
+                }
+            };
+            if n > size - 4096 {
+                // overrun: skip to half a ring behind
+                let keep = size / 2;
+                let lost = ((n - keep) / 4) as u64;
+                s.lost += lost;
+                s.rp = wp.wrapping_sub(keep);
+                n = keep;
+                s.dsp.skip(lost, &mut sink);
+            }
+            while n > 0 {
+                let o = s.rp & (size - 1);
+                let k = n.min(size - o).min(self.buf.len() as u32);
+                hw.read(s.ch, o, &mut self.buf[..k as usize]);
+                self.iq.clear();
+                self.iq.extend(self.buf[..k as usize].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+                s.dsp.process(&self.iq, &mut sink);
+                if zoom {
+                    s.zoom.extend(self.iq.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]));
+                }
+                s.rp = s.rp.wrapping_add(k);
+                n -= k;
+            }
+            // zoom frames: 4096 points every `hop` samples, to the session's client
+            while zoom && s.zoom.len() >= ZOOM_N {
+                let db = zoom_db(&self.fft, &self.win, &s.zoom[..ZOOM_N]);
+                s.zoom.drain(..hop);
+                let (seq, centre, t) = (s.zoom_seq, s.centre, crate::util::unix_us());
+                s.zoom_seq = s.zoom_seq.wrapping_add(1);
+                self.hub.publish_spectrum_to(s.client, Stream::NbZoom, |o| {
+                    proto::spectrum(0x10 + ch, seq, t, centre, USER_RATE / ZOOM_N as f64, 1, 0, &db, o.bins, o.fmt)
+                });
+            }
+            s.cpu_ns += thread_cpu_ns() - c0;
+        }
+    }
+
+    fn stats(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.stats_at).as_secs_f64();
+        if dt < 1.0 {
+            return;
+        }
+        self.stats_at = now;
+        let cpu = thread_cpu_ns();
+        let total = (cpu - self.cpu_last) as f64 / 1e9 / dt * 100.0;
+        self.cpu_last = cpu;
+        let mut drops = Vec::new();
+        if let Some(h) = self.hw.as_mut() {
+            for c in 0..=OVERVIEW_CH {
+                drops.push(h.drops(c));
+            }
+        }
+        let sess: Vec<Value> = self
+            .sess
+            .iter_mut()
+            .map(|s| {
+                let pct = (s.cpu_ns - s.cpu_last) as f64 / 1e9 / dt * 100.0;
+                s.cpu_last = s.cpu_ns;
+                json!({"id": s.id, "channel": s.ch, "cpu_pct": round(pct, 2), "lost_samples": s.lost, "audio_blocks": s.blocks, "recentres": s.recentres})
+            })
+            .collect();
+        let plan_load = self.sh.plan.as_ref().map(|p| p.load).unwrap_or(0.0);
+        *self.sh.stats.lock().unwrap() = json!({
+            "cpu_pct": round(total, 2),
+            "periods_per_s": round(self.periods as f64 / dt, 1),
+            "sessions": sess,
+            "core_drops": drops,
+            "fir_load": round(plan_load, 3),
+        });
+        self.periods = 0;
+        // the session views carry tune / lost counters
+        self.publish_views();
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Cmd>) {
+        loop {
+            // commands: wait for them while the core is closed
+            if self.hw.is_none() {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(c) => {
+                        if !self.handle(c) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let mut quit = false;
+            while let Ok(c) = rx.try_recv() {
+                if !self.handle(c) {
+                    quit = true;
+                    break;
+                }
+            }
+            if quit {
+                break;
+            }
+            // own the core while it is needed
+            let need = !self.sess.is_empty() || self.hub.count(Stream::NbSpectrum) > 0;
+            if need {
+                self.idle_since = None;
+                if self.hw.is_none() && Instant::now() >= self.retry_at {
+                    let _ = self.open_hw();
+                }
+            } else if self.hw.is_some() {
+                let since = *self.idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed().as_secs_f64() >= self.cfg().linger_s {
+                    self.close_hw();
+                }
+            }
+            let Some(hw) = self.hw.as_mut() else { continue };
+            if let Err(e) = hw.wait(Duration::from_millis(500)) {
+                self.set_error(Some(format!("nbiq: {e}")));
+                self.close_all("error");
+                self.close_hw();
+                self.retry_at = Instant::now() + Duration::from_secs(3);
+                continue;
+            }
+            self.periods += 1;
+            self.read_rings();
+            self.stats();
+        }
+        self.close_all("shutdown");
+        self.close_hw();
+    }
+}
