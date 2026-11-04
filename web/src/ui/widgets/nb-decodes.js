@@ -14,22 +14,6 @@ import { ft8Status, ft8OffText, listSubtitle, showsDaemon, daemonDecoder } from 
 export { ft8Status };
 
 /**
- * HamUI's DecodeList.select() (a click on a row, the arrow keys) brings the
- * row into view with scrollIntoView(), which scrolls every scrolling
- * ancestor: the page jumped with it. Keep the list's own scrolling and put
- * the page back. (A workaround until HamUI scrolls only the list body.)
- */
-function keepPageScroll(list) {
-  const select = list.select.bind(list);
-  list.select = (d, opts) => {
-    const se = document.scrollingElement, x = se?.scrollLeft ?? 0, y = se?.scrollTop ?? 0;
-    const r = select(d, opts);
-    if (se && (se.scrollLeft !== x || se.scrollTop !== y)) { se.scrollLeft = x; se.scrollTop = y; }
-    return r;
-  };
-}
-
-/**
  * A DecodeList fed from the store (ft8.decodes, the history kept by NbFt8);
  * `host` gets the list. Returns {list, destroy}.
  */
@@ -38,7 +22,6 @@ export function mountDecodeList(host, store, { compact = false } = {}) {
   const st = store.state;
   const list = new DecodeList(host, { mode: st.ft8Mode === 'FT4' ? 'FT4' : 'FT8', myCall: st.myCall || '', max: 500, filters: !compact });
   host.classList.add('ps-ft8-list');
-  keepPageScroll(list);
   if (ft8.history.length) list.push(ft8.history);
   const sub = () => {
     const s = store.state, w = s.nbWant;

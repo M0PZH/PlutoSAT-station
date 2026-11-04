@@ -10,7 +10,7 @@ import { dialForClick, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { formatMHz } from '../../freq.js';
 import { el } from '../util.js';
 import { receiverMarkers } from './nb-common.js';
-import { levelControl, planWhenInSpan, overlayFixes } from '../scope.js';
+import { levelControl, planWhenInSpan } from '../scope.js';
 
 // AMSAT-DL's narrowband plan (2020-02-14) as HamUI ships it; region and
 // fixed-channel `data.mode` is the mode a click there suggests
@@ -51,7 +51,6 @@ export default {
     const levels = levelControl(pan, { view: 'nb-overview', defaults: { ref: -65, range: 60 } });
     const strip = planWhenInSpan(pan, PLAN);
     strip.check(o.plan);
-    overlayFixes(pan);
 
     // 4096 bins = 146 Hz each; fewer on small screens (the server keeps the
     // max of adjacent bins), at most the overview's transform length

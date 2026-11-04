@@ -31,17 +31,18 @@ layout is kept per browser, separately for wide and narrow screens).
 
 ### What comes from HamUI
 
-Pinned in `package.json`: HamUI `a89e2c3`, HamUI-Dashboard `4ac253a`.
+Pinned in `package.json`: HamUI `63bb659`, HamUI-Dashboard `4ac253a`.
 The video panel and the media core started in this front end and moved to
 HamUI at `6f8f1c9`; `cfe9232` added what this front end still lacked
 (arrival times for `AudioStreamPlayer`, `setAudioAvailable`,
 `statsPosition`, `analyserLevel`, the split stylesheet); `80910fe` and
 `a89e2c3` the narrowband requests (the QO-100 NB band plan, `SyncCore`
 epochs, gap filling and `startReserve` in `AudioStreamPlayer`, wheel
-tuning, shared-receiver markers, the endless knob, narrow fixed channels).
-Nothing is copied here; `src/ui/scope.js` and `nb-decodes.js` patch three
-HamUI behaviours on their instances until HamUI has them (see "Spectrum
-views").
+tuning, shared-receiver markers, the endless knob, narrow fixed channels);
+`63bb659` the fixes this front end had patched on its instances (marker
+labels over the dial, the waterfall overlay only over the rows with data,
+DecodeList selection scrolling only the list, no "-0.0" DT).
+Nothing is copied here.
 
 * `VideoPanel` (`hamui`): the video card's canvas, title, message and stats
   overlays, the "Turn sound on" chip, and the control bar with mute, volume,
@@ -314,7 +315,7 @@ src/ui/
                          nb-overview, nb-receiver, nb-zoom, nb-decodes, nb-users (narrowband);
                          tx-control, tx-preview, tx-source, tx-settings, tx-status, tx-plan (transmit)
   levels.js              the spectrum views' dB range: Auto, reference level and range, per view (pure)
-  scope.js               level control, channel strip only in span, overlay workarounds for the panadapters
+  scope.js               the panadapters' level control, channel strip only in span
 src/css/app.css          page layout and card internals
 test/unit/               node:test unit tests
 test/e2e/e2e.mjs         headless browser test against plutosatd --sim (DATV)
@@ -408,13 +409,6 @@ The wideband spectrum, the narrowband overview and the receiver zoom share
   plan has something in the received span (with another RX LO or LNB LO
   the strip was an empty band between the trace and the frequency axis).
   With the strip, the trace keeps at least 56 px.
-* **HamUI workarounds** (instance patches; proposed upstream):
-  the waterfall's overlay (dial, passbands, the selected channel) is drawn
-  only over the rows that have data (it ran on below the picture while the
-  history filled); the marker labels are drawn after the dial and the
-  pointer line (the dial crossed the label of a receiver next to it).
-  In the decode list, selecting a row (click, arrow keys) no longer
-  scrolls the page with `scrollIntoView` (`nb-decodes.js`).
 
 ## Narrowband receive
 

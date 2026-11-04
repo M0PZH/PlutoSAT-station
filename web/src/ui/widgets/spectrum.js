@@ -6,7 +6,7 @@ import { Panadapter, bandplans } from 'hamui';
 import { spectrumRange, requestBins } from '../../api/frames.js';
 import { offsetFor, downlinkOfSlot, checkSymRate, formatSymRate, formatMHz } from '../../freq.js';
 import { el, showError, slotKeys } from '../util.js';
-import { levelControl, planWhenInSpan, overlayFixes } from '../scope.js';
+import { levelControl, planWhenInSpan } from '../scope.js';
 
 const PLAN = { ...bandplans.qo100Wideband, select: 'rx' };   // receive only in M3
 
@@ -47,7 +47,6 @@ export default {
     const levels = levelControl(pan, { view: 'datv-spectrum', defaults: { ref: -40, range: 70 } });
     const strip = planWhenInSpan(pan, PLAN);
     strip.check(o.channels);
-    overlayFixes(pan);
 
     // spectrum frames: fewer bins on small screens (the server takes the max
     // of adjacent bins), at most the transform length (512..4096); every

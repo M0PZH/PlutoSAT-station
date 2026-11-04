@@ -9,7 +9,7 @@ import { spectrumRange } from '../../api/frames.js';
 import { dialForClick, rfPassband, fineStep, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { el } from '../util.js';
 import { receiverMarkers } from './nb-common.js';
-import { levelControl, overlayFixes } from '../scope.js';
+import { levelControl } from '../scope.js';
 
 export default {
   type: 'nb-zoom',
@@ -46,7 +46,6 @@ export default {
     });
     host.psPan = pan;      // for the e2e test (view geometry)
     const levels = levelControl(pan, { view: 'nb-zoom', defaults: { ref: -75, range: 60 }, minRange: 40 });
-    overlayFixes(pan);
     let zoomed = false;
     const setSpan = () => {
       const span = +o.span;

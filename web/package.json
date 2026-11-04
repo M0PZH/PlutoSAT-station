@@ -21,7 +21,7 @@
     "wasm": "node tools/build-ft8-wasm.mjs"
   },
   "dependencies": {
-    "hamui": "github:M0PZH/HamUI#a89e2c300da88106eb88c19c50075a1a3613773b",
+    "hamui": "github:M0PZH/HamUI#63bb659c0b45d7cadb238ca5b21eff52b4b4a028",
     "hamui-dashboard": "github:M0PZH/HamUI-Dashboard#4ac253ae4ba6c3a90aee1707f3296d0761a91edc"
   },
   "devDependencies": {

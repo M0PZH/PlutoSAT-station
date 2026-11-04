@@ -1,8 +1,7 @@
 // What the three panadapter cards (wideband spectrum, narrowband overview,
 // receiver zoom) share on top of HamUI's Panadapter: the level control
 // (levels.js), the channel strip only while the plan is in the received
-// span, the waterfall's overlay kept to the rows that have data and the
-// marker labels drawn over the dial.
+// span.
 import { AutoLevels, waterfallLevels, loadLevels, saveLevels, shiftRef, nextRange, snapRange, planOverlaps } from './levels.js';
 import { el } from './util.js';
 
@@ -114,42 +113,4 @@ export function planWhenInSpan(pan, plan) {
     },
   };
   return p;
-}
-
-/**
- * HamUI's scopes draw the marker labels ("You · USB", "user #7 · USB", a
- * selected FT8 decode) before the dial and the pointer line, which then ran
- * across the labels of receivers next to the dial. Draw the labels last.
- * (A workaround for ScopeBase.drawOverlay's order.)
- */
-function labelsLast(scope) {
-  if (!scope.drawsLabels) return;
-  scope.drawsLabels = false;
-  const draw = scope.drawOverlay;
-  scope.drawOverlay = function (ctx, W, H, dpr, opts) {
-    const r = draw.call(this, ctx, W, H, dpr, opts);
-    if (this.markers.length) this._drawMarkerLabels(ctx, W, dpr);
-    return r;
-  };
-}
-
-/**
- * The waterfall draws its overlay (dial, passbands, markers, the selected
- * channel) only over the rows that have data: until its history has filled,
- * the lower part is empty and the highlights ran on below the picture.
- * (A workaround for HamUI's Waterfall.draw(), which passes the full height.)
- */
-function clipWaterfallOverlay(wf) {
-  const draw = wf.drawOverlay;
-  wf.drawOverlay = function (ctx, W, H, dpr, opts) {
-    const rows = this.options.rows, n = Math.min(rows, this.count || 0);
-    return draw.call(this, ctx, W, n >= rows ? H : Math.round((H * n) / rows), dpr, opts);
-  };
-}
-
-/** The two overlay workarounds above on a Panadapter's spectrum and waterfall. */
-export function overlayFixes(pan) {
-  labelsLast(pan.spectrum);
-  labelsLast(pan.waterfall);
-  clipWaterfallOverlay(pan.waterfall);
 }
