@@ -169,7 +169,9 @@ export class RateController {
     if (!(this.target > 0)) return null;
     let f = this.factor;
     const mux = status?.mux, up = status?.uplink;
-    const dropped = up ? (up.video_dropped ?? 0) + (up.video_skipped ?? 0) : null;
+    // drops only: the P frames skipped after a drop up to the next key frame
+    // (tens of them) are its consequence, not more overshoot
+    const dropped = up ? (up.video_dropped ?? 0) : null;
     const newDrops = this.lastDropped != null && dropped != null && dropped > this.lastDropped;
     if (dropped != null) this.lastDropped = dropped;
     // the muxer takes a PLFRAME's worth at a time, so the queue swings by a frame (1 s at 33 kS/s): only what is above counts

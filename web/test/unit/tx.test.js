@@ -117,6 +117,9 @@ test('rate control: follows the target, backs off on station drops / a full queu
   const r = rc.update(st(3), 2.5);                  // drops: at once, despite the interval
   assert.equal(r, Math.round(300000 * 0.85));
   assert.match(rc.reason, /dropped/);
+  const skipping = { ...st(3), uplink: { video_dropped: 3, video_skipped: 40 } };
+  rc.update(skipping, 2.6);
+  assert.ok(rc.factor >= 0.85, 'the P frames skipped after the drop do not count as more drops');
   assert.equal(rc.update(st(3, 400), 3), null, 'queue over half full: lower, but not before the interval');
   assert.ok(rc.update(st(3, 400), 5) < r);
   // one frame of swing does not count (the muxer takes a frame at a time)
