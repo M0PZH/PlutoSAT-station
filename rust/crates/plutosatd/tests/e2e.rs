@@ -1,0 +1,400 @@
+//! End to end on the host: the daemon (router, slots, spectrum) against
+//! the simulated DVB-S2 receiver (MockRegs register / DMA models carrying
+//! a real H.265 + AAC transport stream made by ffmpeg, or the generated
+//! test stream without ffmpeg), driven over HTTP and the WebSocket like
+//! the front end: login and roles, MODCOD auto scan, status, constellation,
+//! spectrum, video / audio access units, TS over UDP, loss of signal and
+//! re-acquisition, a core held by another process, shutdown.
+
+use futures_util::{SinkExt, StreamExt};
+use plutosat_dsp::modcod::{ts_bitrate, Modcod};
+use plutosatd::app::{App, Hardware};
+use plutosatd::config::Config;
+use plutosatd::proto::{Header, FLAG_DISCONT, FLAG_KEY, KIND_AUDIO, KIND_CONSTELLATION, KIND_SPECTRUM, KIND_VIDEO};
+use plutosatd::rx::fake::{FakeRxDevice, FakeSignal, Synth, TsSource};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+const SYM_RATE: f64 = 2e6;
+
+fn truth() -> (Modcod, bool) {
+    ("qpsk3/4".parse().unwrap(), true)
+}
+
+/// H.265 + AAC, 640x360, 300 kbit/s video (None without ffmpeg / x265).
+fn h265_ts() -> Option<Vec<u8>> {
+    let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("plutosatd-e2e");
+    std::fs::create_dir_all(&d).ok()?;
+    let f = d.join("h265.ts");
+    let st = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25", "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=48000"])
+        .args(["-t", "8", "-pix_fmt", "yuv420p", "-c:v", "libx265", "-x265-params", "log-level=error:keyint=25", "-b:v", "300k"])
+        .args(["-c:a", "aac", "-b:a", "64k", "-f", "mpegts", "-muxrate", "500k"])
+        .arg(&f)
+        .status()
+        .ok()?;
+    st.success().then(|| std::fs::read(&f).ok()).flatten()
+}
+
+async fn http(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (u16, Value, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let b = body.map(|v| v.to_string()).unwrap_or_default();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n", b.len());
+    if !b.is_empty() {
+        req += "Content-Type: application/json\r\n";
+    }
+    if let Some(t) = token {
+        req += &format!("Authorization: Bearer {t}\r\n");
+    }
+    req += "\r\n";
+    req += &b;
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, serde_json::from_str(body).unwrap_or(Value::Null), head.to_string())
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn send(ws: &mut Ws, v: Value) {
+    ws.send(WsMsg::Text(v.to_string().into())).await.unwrap();
+}
+
+/// Read messages until `f` says done (or the timeout).
+async fn until(ws: &mut Ws, secs: f64, mut f: impl FnMut(&WsMsg) -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    while Instant::now() < end {
+        let left = end - Instant::now();
+        match tokio::time::timeout(left, ws.next()).await {
+            Ok(Some(Ok(m))) => {
+                if f(&m) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn json_of(m: &WsMsg) -> Option<Value> {
+    match m {
+        WsMsg::Text(t) => serde_json::from_str(t.as_str()).ok(),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn daemon_end_to_end() {
+    let (m, pilots) = truth();
+    let rate = ts_bitrate(m, pilots, SYM_RATE);
+    let real = h265_ts();
+    let ts = match real.clone() {
+        Some(d) => TsSource::file(d, 500e3),
+        None => {
+            eprintln!("no ffmpeg/x265: generated test stream");
+            TsSource::Synth(Box::new(Synth::new(rate)))
+        }
+    };
+    let fake = FakeRxDevice::new(FakeSignal { modcod: m, pilots, sym_rate: SYM_RATE, gold: 0, offset_hz: 15e3, esn0_db: 9.0, adc_rate: 12e6, ts });
+    let mut cfg = Config::default();
+    cfg.auth.admin_password = "secret".into();
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+
+    // ---- REST: info, roles
+    let (c, info, _) = http(addr, "GET", "/api/info", None, None).await;
+    assert_eq!(c, 200);
+    assert_eq!(info["hardware"], "sim");
+    assert_eq!(info["rx_slots"][1]["available"], false);
+    assert!(info["clock"]["mono_us"].as_i64().unwrap() > 0);
+    let (c, s, _) = http(addr, "GET", "/api/session", None, None).await;
+    assert_eq!((c, s["role"].as_str()), (200, Some("user")));
+    let (c, _, _) = http(addr, "PUT", "/api/radio", None, Some(json!({"rx_lo_hz": 1e9}))).await;
+    assert_eq!(c, 403, "radio needs admin");
+    let (c, _, _) = http(addr, "POST", "/api/login", None, Some(json!({"password": "nope"}))).await;
+    assert_eq!(c, 401);
+    let (c, l, head) = http(addr, "POST", "/api/login", None, Some(json!({"password": "secret"}))).await;
+    assert_eq!((c, l["role"].as_str()), (200, Some("admin")));
+    assert!(head.contains("plutosat_session="));
+    let tok = l["token"].as_str().unwrap().to_string();
+    let t = Some(tok.as_str());
+    let (c, r, _) = http(addr, "PUT", "/api/radio", t, Some(json!({"rx_lo_hz": 745e6, "gain_mode": "manual", "gain_db": 30}))).await;
+    assert_eq!((c, r["rx_lo_hz"].as_f64()), (200, Some(745e6)));
+    let (c, e, _) = http(addr, "PUT", "/api/rx/0/config", t, Some(json!({"sym_rate": 33000}))).await;
+    assert_eq!(c, 400);
+    assert!(e["error"].as_str().unwrap().contains("PL decimator"), "{e}");
+    let (c, _, _) = http(addr, "POST", "/api/rx/1/start", t, None).await;
+    assert_eq!(c, 409, "slot 1 not available");
+    let (c, _, _) = http(addr, "GET", "/api/rx/7", t, None).await;
+    assert_eq!(c, 404);
+
+    // ---- configure: MODCOD auto, offset; UDP output
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let uaddr = udp.local_addr().unwrap();
+    let (c, _, _) = http(addr, "PUT", "/api/rx/0/udp", t, Some(json!({"enabled": true, "dest": uaddr.to_string()}))).await;
+    assert_eq!(c, 200);
+    let (c, cfgv, _) = http(
+        addr,
+        "PUT",
+        "/api/rx/0/config",
+        t,
+        Some(json!({"sym_rate": SYM_RATE, "offset_hz": 15e3, "modcod": "auto", "scan": {"min_dwell_s": 0.3}})),
+    )
+    .await;
+    assert_eq!(c, 200, "{cfgv}");
+
+    // ---- WebSocket
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={tok}")).await.unwrap();
+    let mut hello = Value::Null;
+    until(&mut ws, 2.0, |m| {
+        hello = json_of(m).unwrap_or_default();
+        true
+    })
+    .await;
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["role"], "admin");
+    send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status", "rx0.constellation", "rx0.video", "rx0.audio", "spectrum", "nope"],
+                         "spectrum": {"bins": 1024, "format": "u8"}}))
+    .await;
+    let t0 = Instant::now();
+    let (c, _, _) = http(addr, "POST", "/api/rx/0/start", t, None).await;
+    assert_eq!(c, 200);
+
+    // scan until locked
+    let mut saw_scan = false;
+    let mut status = Value::Null;
+    let mut got_error = false;
+    let mut first_video: Option<Header> = None;
+    let locked = until(&mut ws, 30.0, |m| {
+        if let WsMsg::Binary(b) = m {
+            let h = Header::parse(b).unwrap();
+            if h.kind == KIND_VIDEO && first_video.is_none() {
+                first_video = Some(h);
+            }
+        }
+        if let Some(v) = json_of(m) {
+            if v["type"] == "error" {
+                got_error = true;
+            }
+            if v["type"] == "rx.status" {
+                if v["state"] == "searching_modcod" && v["scan"].is_object() {
+                    saw_scan = true;
+                }
+                if v["locked"] == true {
+                    status = v;
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await;
+    assert!(locked, "no lock");
+    let lock_s = t0.elapsed().as_secs_f64();
+    assert!(saw_scan && got_error);
+    assert_eq!(status["modcod"], m.name());
+    assert_eq!(status["pilots"], pilots);
+    assert_eq!(status["modcod_auto"], true);
+    eprintln!("MODCOD auto: locked {} pilots {} after {lock_s:.2} s", status["modcod"], status["pilots"]);
+
+    // ---- streams: video (key first, discontinuity), audio, constellation, spectrum, media info, status
+    let (mut nv, mut na, mut nc, mut ns) = (0, 0, 0, 0);
+    let mut media = Value::Null;
+    let mut last = Value::Null;
+    let mut vbytes = 0usize;
+    until(&mut ws, 4.0, |m| {
+        match m {
+            WsMsg::Binary(b) => {
+                let h = Header::parse(b).unwrap();
+                match h.kind {
+                    KIND_VIDEO => {
+                        if first_video.is_none() {
+                            first_video = Some(h);
+                        } else {
+                            assert!(h.flags & FLAG_DISCONT == 0, "no discontinuity while locked (seq {})", h.seq);
+                        }
+                        nv += 1;
+                        vbytes += b.len() - h.hdr_len as usize;
+                    }
+                    KIND_AUDIO => na += 1,
+                    KIND_CONSTELLATION => {
+                        assert_eq!(h.extra, 1024);
+                        assert_eq!(b.len(), 24 + 4096);
+                        nc += 1;
+                    }
+                    KIND_SPECTRUM => {
+                        assert_eq!(h.extra, 1024);
+                        assert_eq!(b.len(), 56 + 1024);
+                        assert_eq!(b[51] & 1, 1, "simulated");
+                        ns += 1;
+                    }
+                    _ => {}
+                }
+            }
+            m => {
+                if let Some(v) = json_of(m) {
+                    if v["type"] == "rx.media" {
+                        media = v;
+                    } else if v["type"] == "rx.status" {
+                        last = v;
+                    }
+                }
+            }
+        }
+        false
+    })
+    .await;
+    eprintln!("4 s: {nv} video AUs ({vbytes} bytes), {na} audio frames, {nc} constellations, {ns} spectra");
+    let fv = first_video.expect("no video");
+    assert!(fv.flags & FLAG_KEY != 0 && fv.flags & FLAG_DISCONT != 0, "video starts on a key frame with the flag");
+    assert!(nv >= 60 && na >= 100, "{nv} {na}");
+    assert!((15..=25).contains(&nc), "constellation ~5 Hz: {nc}");
+    assert!(ns >= 30, "spectrum ~15 Hz: {ns}");
+    if real.is_some() {
+        assert_eq!(media["video"]["codec"], "h265");
+        assert!(media["video"]["codec_string"].as_str().unwrap().starts_with("hev1.1.6.L"), "{media}");
+        assert_eq!(media["audio"]["codec_string"], "mp4a.40.2");
+    } else {
+        assert_eq!(media["video"]["codec"], "h264");
+        assert_eq!(media["service"]["name"], "SIM");
+    }
+    assert_eq!(last["state"], "locked");
+    assert!((last["freq_hz"].as_f64().unwrap()).abs() < 1.0, "offset compensated: {}", last["freq_hz"]);
+    assert!((last["esn0_db"].as_f64().unwrap() - 9.0).abs() < 0.5);
+    assert!(last["mer_db"].as_f64().unwrap() > 7.0);
+    assert!(last["ber_pre"].as_f64().unwrap() > 0.0);
+    assert!(last["ts_rate_pps"].as_f64().unwrap() > 1000.0, "{}", last["ts_rate_pps"]);
+    assert_eq!(last["counters"]["crc_errors"], 0);
+    assert_eq!(last["counters"]["lost"], 0);
+
+    // ---- UDP output
+    let mut buf = [0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(n % 188, 0);
+    assert!(buf[..n].chunks(188).all(|p| p[0] == 0x47));
+
+    // ---- loss of signal and re-acquisition (MODCOD kept: no rescan)
+    fake.set_present(false);
+    assert!(until(&mut ws, 5.0, |m| json_of(m).is_some_and(|v| v["type"] == "rx.status" && v["locked"] == false)).await);
+    fake.set_present(true);
+    let mut relocked = false;
+    let mut disc_after = false;
+    until(&mut ws, 10.0, |m| {
+        if let Some(v) = json_of(m) {
+            if v["type"] == "rx.status" && v["locked"] == true {
+                assert_eq!(v["modcod"], m_name());
+                relocked = true;
+            }
+        }
+        if let WsMsg::Binary(b) = m {
+            let h = Header::parse(b).unwrap();
+            if relocked && h.kind == KIND_VIDEO {
+                disc_after = h.flags & FLAG_DISCONT != 0 && h.flags & FLAG_KEY != 0;
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(relocked && disc_after, "relock {relocked}, discontinuity {disc_after}");
+
+    // ---- latency stats
+    let (_, st, _) = http(addr, "GET", "/api/stats", t, None).await;
+    eprintln!("latency (host): {}", st["media_latency"]);
+    assert!(st["media_latency"]["count"].as_u64().unwrap() > 50);
+
+    // ---- stop; the core is in use by another process
+    let (c, _, _) = http(addr, "POST", "/api/rx/0/stop", t, None).await;
+    assert_eq!(c, 200);
+    assert!(!fake.enabled());
+    fake.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (c, e, _) = http(addr, "POST", "/api/rx/0/start", t, None).await;
+    assert_eq!(c, 409, "{e}");
+    fake.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (c, _, _) = http(addr, "POST", "/api/rx/0/start", t, None).await;
+    assert_eq!(c, 200);
+    assert!(fake.enabled());
+
+    // ---- shutdown leaves the core idle
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+    assert!(!fake.enabled());
+    let _ = Arc::strong_count(&app);
+}
+
+fn m_name() -> &'static str {
+    truth().0.name()
+}
+
+#[tokio::test]
+async fn fixed_modcod_and_login_required() {
+    let (m, pilots) = ("qpsk1/2".parse::<Modcod>().unwrap(), false);
+    let rate = ts_bitrate(m, pilots, SYM_RATE);
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: m,
+        pilots,
+        sym_rate: SYM_RATE,
+        gold: 7,
+        offset_hz: 0.0,
+        esn0_db: 6.0,
+        adc_rate: 12e6,
+        ts: TsSource::Synth(Box::new(Synth::new(rate))),
+    });
+    let mut cfg = Config::default();
+    cfg.auth.user_password = "u".into();
+    cfg.auth.admin_password = "a".into();
+    cfg.rx0.rx.sym_rate = SYM_RATE;
+    cfg.rx0.rx.modcod = plutosatd::config::ModcodSel::Fixed(m);
+    cfg.rx0.rx.gold = 7;
+    cfg.rx0.rx.auto_start = true;
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    app.auto_start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (c, _, _) = http(addr, "GET", "/api/rx/0", None, None).await;
+    assert_eq!(c, 401);
+    assert!(tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.is_err(), "ws needs a login");
+    let (_, l, _) = http(addr, "POST", "/api/login", None, Some(json!({"password": "u"}))).await;
+    assert_eq!(l["role"], "user");
+    let tok = l["token"].as_str().unwrap().to_string();
+    let t = Some(tok.as_str());
+    let (c, _, _) = http(addr, "PUT", "/api/rx/0/udp", t, Some(json!({"enabled": false}))).await;
+    assert_eq!(c, 403, "UDP output needs admin");
+    // fixed MODCOD: locked within a few frames, no scan
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut st = Value::Null;
+    while Instant::now() < end {
+        st = http(addr, "GET", "/api/rx/0/status", t, None).await.1;
+        if st["locked"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(st["locked"], true, "{st}");
+    assert_eq!(st["modcod_auto"], false);
+    assert!(st["scan"].is_null());
+    assert_eq!(st["service"]["name"], "SIM");
+    // a wrong Gold code: no lock
+    let (c, _, _) = http(addr, "PUT", "/api/rx/0/config", t, Some(json!({"gold": 8}))).await;
+    assert_eq!(c, 200);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let st = http(addr, "GET", "/api/rx/0/status", t, None).await.1;
+    assert_eq!(st["state"], "searching", "{st}");
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+    assert!(!fake.enabled());
+}

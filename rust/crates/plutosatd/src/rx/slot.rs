@@ -1,0 +1,667 @@
+//! A DATV receive slot: one std thread that owns the RX core while the slot
+//! runs (opened on start, closed on stop so the CLI can use it again), polls
+//! the DMA packets at a rate that follows the frame duration, decodes the
+//! status at 5 Hz, reads constellation snapshots, runs the MODCOD scan and
+//! feeds the TS path.
+
+use super::driver::{qpsk_mer_db, RxHw, PKT_BYTES};
+use super::scan::{frame_s, Hyp, Obs, Phase, Scanner};
+use super::tspath::{TsPath, UdpOut};
+use crate::config::{ModcodSel, RxConfig, UdpCfg};
+use crate::hub::{Hub, Stream};
+use crate::proto;
+use crate::util::{num, round, unix_time, unix_us};
+use axum::body::Bytes;
+use axum::extract::ws::Message;
+use plutosat_dsp::dvbs2::rx::{BerMeter, FrameTracker, PacketHeader, PacketResult, RxParams, RxStatus, StatusRegs};
+use plutosat_dsp::modcod::Modcod;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Opens the receiver core (board: UIO; tests / sim: the fake core).
+pub type HwFactory = Arc<dyn Fn() -> Result<Box<dyn RxHw>, String> + Send + Sync>;
+
+pub const STATUS_PERIOD: Duration = Duration::from_millis(200);
+const IDLE_PERIOD: Duration = Duration::from_secs(1);
+
+/// What the API reads of a slot.
+pub struct SlotShared {
+    pub slot: u8,
+    pub available: bool,
+    pub cfg: Mutex<RxConfig>,
+    pub udp: Mutex<UdpCfg>,
+    pub running: AtomicBool,
+    pub status: Mutex<Value>,
+    /// The latest `rx.media` message (JSON text, empty before the first).
+    pub media: Arc<Mutex<String>>,
+    pub adc_rate: f64,
+}
+
+enum Cmd {
+    Start(tokio::sync::oneshot::Sender<Result<(), String>>),
+    Stop(tokio::sync::oneshot::Sender<Result<(), String>>),
+    Udp,
+    Shutdown,
+}
+
+pub struct Slot {
+    pub shared: Arc<SlotShared>,
+    tx: Mutex<Option<mpsc::Sender<Cmd>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn idle_status(slot: u8, available: bool, error: Option<&str>) -> Value {
+    json!({
+        "type": "rx.status", "slot": slot, "time": round(unix_time(), 3), "running": false,
+        "available": available, "state": if error.is_some() { "error" } else { "idle" },
+        "fs_state": null, "locked": false, "error": error,
+    })
+}
+
+impl Slot {
+    /// A slot; with `factory == None` it is not available (no core).
+    pub fn new(slot: u8, cfg: RxConfig, udp: UdpCfg, adc_rate: f64, hub: Arc<Hub>, factory: Option<HwFactory>) -> Slot {
+        let available = factory.is_some();
+        let shared = Arc::new(SlotShared {
+            slot,
+            available,
+            cfg: Mutex::new(cfg),
+            udp: Mutex::new(udp),
+            running: AtomicBool::new(false),
+            status: Mutex::new(idle_status(slot, available, None)),
+            media: Arc::new(Mutex::new(String::new())),
+            adc_rate,
+        });
+        let (tx, thread) = match factory {
+            Some(f) => {
+                let (tx, rx) = mpsc::channel();
+                let sh = shared.clone();
+                let t = std::thread::Builder::new()
+                    .name(format!("rx{slot}"))
+                    .spawn(move || thread_main(sh, hub, f, rx))
+                    .expect("spawn rx thread");
+                (Some(tx), Some(t))
+            }
+            None => (None, None),
+        };
+        Slot { shared, tx: Mutex::new(tx), thread: Mutex::new(thread) }
+    }
+
+    fn send(&self, c: Cmd) -> Result<(), String> {
+        match self.tx.lock().unwrap().as_ref() {
+            Some(tx) => tx.send(c).map_err(|_| "receiver thread gone".to_string()),
+            None => Err(format!("rx{} is not available in this bitstream", self.shared.slot)),
+        }
+    }
+
+    pub async fn start(&self) -> Result<(), String> {
+        let (t, r) = tokio::sync::oneshot::channel();
+        self.send(Cmd::Start(t))?;
+        r.await.map_err(|_| "receiver thread gone".to_string())?
+    }
+
+    pub async fn stop(&self) -> Result<(), String> {
+        let (t, r) = tokio::sync::oneshot::channel();
+        self.send(Cmd::Stop(t))?;
+        r.await.map_err(|_| "receiver thread gone".to_string())?
+    }
+
+    /// Apply a new configuration (restarts a running slot).
+    pub async fn configure(&self, cfg: RxConfig) -> Result<(), String> {
+        cfg.validate(self.shared.adc_rate)?;
+        *self.shared.cfg.lock().unwrap() = cfg;
+        if self.shared.running.load(Ordering::SeqCst) {
+            self.start().await?;
+        }
+        Ok(())
+    }
+
+    pub fn set_udp(&self, u: UdpCfg) -> Result<(), String> {
+        u.validate()?;
+        *self.shared.udp.lock().unwrap() = u;
+        if self.shared.available {
+            self.send(Cmd::Udp)?;
+        }
+        Ok(())
+    }
+
+    /// Stop the thread (the core is left idle).
+    pub fn shutdown(&self) {
+        if let Some(tx) = self.tx.lock().unwrap().take() {
+            let _ = tx.send(Cmd::Shutdown);
+        }
+        if let Some(t) = self.thread.lock().unwrap().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn thread_main(sh: Arc<SlotShared>, hub: Arc<Hub>, factory: HwFactory, rx: mpsc::Receiver<Cmd>) {
+    let mut run: Option<Run> = None;
+    let mut next_idle = Instant::now();
+    loop {
+        let timeout = match &run {
+            Some(r) => r.poll_interval(),
+            None => next_idle.saturating_duration_since(Instant::now()),
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(Cmd::Start(reply)) => {
+                // (re)start with the current configuration
+                if let Some(mut r) = run.take() {
+                    r.finish();
+                }
+                let cfg = sh.cfg.lock().unwrap().clone();
+                let udp = sh.udp.lock().unwrap().clone();
+                let res = factory().and_then(|hw| Run::new(sh.clone(), hub.clone(), hw, cfg, &udp));
+                match res {
+                    Ok(r) => {
+                        sh.running.store(true, Ordering::SeqCst);
+                        hub.event("info", &format!("rx{}", sh.slot), &format!("started: {}", r.describe()));
+                        run = Some(r);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        sh.running.store(false, Ordering::SeqCst);
+                        *sh.status.lock().unwrap() = idle_status(sh.slot, true, Some(&e));
+                        hub.event("error", &format!("rx{}", sh.slot), &format!("start failed: {e}"));
+                        let _ = reply.send(Err(e));
+                    }
+                }
+                publish_config(&sh, &hub);
+            }
+            Ok(Cmd::Stop(reply)) => {
+                if let Some(mut r) = run.take() {
+                    r.finish();
+                    hub.event("info", &format!("rx{}", sh.slot), "stopped");
+                }
+                sh.running.store(false, Ordering::SeqCst);
+                *sh.status.lock().unwrap() = idle_status(sh.slot, true, None);
+                publish_config(&sh, &hub);
+                let _ = reply.send(Ok(()));
+            }
+            Ok(Cmd::Udp) => {
+                if let Some(r) = run.as_mut() {
+                    r.set_udp(&sh.udp.lock().unwrap().clone());
+                }
+            }
+            Ok(Cmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(mut r) = run.take() {
+                    r.finish();
+                }
+                sh.running.store(false, Ordering::SeqCst);
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        match run.as_mut() {
+            Some(r) => {
+                if let Err(e) = r.step() {
+                    let mut r = run.take().unwrap();
+                    r.finish();
+                    sh.running.store(false, Ordering::SeqCst);
+                    *sh.status.lock().unwrap() = idle_status(sh.slot, true, Some(&e));
+                    hub.event("error", &format!("rx{}", sh.slot), &format!("receiver error: {e}"));
+                    publish_config(&sh, &hub);
+                }
+            }
+            None => {
+                if Instant::now() >= next_idle {
+                    next_idle = Instant::now() + IDLE_PERIOD;
+                    let mut st = sh.status.lock().unwrap();
+                    st["time"] = json!(round(unix_time(), 3));
+                    hub.publish_latest(Stream::Status(sh.slot), Message::Text(st.to_string().into()));
+                }
+            }
+        }
+    }
+}
+
+pub fn publish_config(sh: &SlotShared, hub: &Hub) {
+    let v = json!({
+        "type": "rx.config", "slot": sh.slot, "running": sh.running.load(Ordering::SeqCst),
+        "config": *sh.cfg.lock().unwrap(),
+    });
+    hub.broadcast(Message::Text(v.to_string().into()));
+}
+
+/// Hardware counters accumulated over core restarts (each soft reset
+/// clears them).
+#[derive(Default, Clone, Copy)]
+struct Acc {
+    frames: u64,
+    ldpc_frames: u64,
+    ldpc_failed: u64,
+    bch_corrected: u64,
+    bch_failed: u64,
+    pkt_dropped: u64,
+    fs_found: u64,
+    fs_flywheel: u64,
+    fs_lost: u64,
+    carrier_acq: u64,
+    false_lock: u64,
+    retype: u64,
+    overflows: u64,
+}
+
+impl Acc {
+    fn of(s: &RxStatus, r: &StatusRegs) -> Acc {
+        Acc {
+            frames: r.frames as u64,
+            ldpc_frames: s.ldpc_frames as u64,
+            ldpc_failed: s.ldpc_failed as u64,
+            bch_corrected: s.bch_corrected as u64,
+            bch_failed: s.bch_failed as u64,
+            pkt_dropped: s.pkt_dropped as u64,
+            fs_found: s.fs_found as u64,
+            fs_flywheel: s.fs_flywheel as u64,
+            fs_lost: s.fs_lost as u64,
+            carrier_acq: s.carrier_acq as u64,
+            false_lock: s.false_lock as u64,
+            retype: s.carrier_retype as u64,
+            overflows: s.overflows as u64,
+        }
+    }
+
+    fn add(&self, o: &Acc) -> Acc {
+        Acc {
+            frames: self.frames + o.frames,
+            ldpc_frames: self.ldpc_frames + o.ldpc_frames,
+            ldpc_failed: self.ldpc_failed + o.ldpc_failed,
+            bch_corrected: self.bch_corrected + o.bch_corrected,
+            bch_failed: self.bch_failed + o.bch_failed,
+            pkt_dropped: self.pkt_dropped + o.pkt_dropped,
+            fs_found: self.fs_found + o.fs_found,
+            fs_flywheel: self.fs_flywheel + o.fs_flywheel,
+            fs_lost: self.fs_lost + o.fs_lost,
+            carrier_acq: self.carrier_acq + o.carrier_acq,
+            false_lock: self.false_lock + o.false_lock,
+            retype: self.retype + o.retype,
+            overflows: self.overflows + o.overflows,
+        }
+    }
+}
+
+/// A running slot.
+struct Run {
+    sh: Arc<SlotShared>,
+    hub: Arc<Hub>,
+    hw: Box<dyn RxHw>,
+    cfg: RxConfig,
+    decim: u32,
+    hyp: Hyp,
+    scanner: Option<Scanner>,
+    tracker: FrameTracker,
+    ts: TsPath,
+    pkt: Vec<u8>,
+    t0: Instant,
+    // accumulated over restarts
+    acc: Acc,
+    cur: Acc,
+    trk_bad: u64,
+    trk_lost: u64,
+    trk_crc: u64,
+    // per status period
+    ok_frames: u32,
+    failed_frames: u32,
+    last_ok: Option<Instant>,
+    was_locked: bool,
+    next_status: Instant,
+    ber: BerMeter,
+    ber_t: Instant,
+    ber_val: (f64, f64),
+    // rates (1 s window)
+    rate_t: Instant,
+    rate_ts: u64,
+    rate_frames: u64,
+    frames_total: u64,
+    ts_pps: f64,
+    frame_rate: f64,
+    // constellation
+    snap: Vec<(i16, i16)>,
+    next_snap: Instant,
+    const_seq: u32,
+    mer: Option<f64>,
+    locked_at: Option<Instant>,
+    scan_started: Instant,
+}
+
+impl Run {
+    fn new(sh: Arc<SlotShared>, hub: Arc<Hub>, hw: Box<dyn RxHw>, cfg: RxConfig, udp: &UdpCfg) -> Result<Run, String> {
+        let decim = cfg.decimation(sh.adc_rate)?;
+        let now = Instant::now();
+        let t = 0.0;
+        let (hyp, scanner) = match cfg.modcod {
+            ModcodSel::Fixed(m) => (Hyp { modcod: m, pilots: cfg.pilots }, None),
+            ModcodSel::Auto => {
+                let s = Scanner::new(cfg.scan.clone(), cfg.sym_rate, t);
+                (s.current, Some(s))
+            }
+        };
+        let udp_out = if udp.enabled { Some(UdpOut::new(udp)?) } else { None };
+        let ts = TsPath::new(sh.slot, hub.clone(), udp_out, sh.media.clone());
+        let mut r = Run {
+            sh,
+            hub,
+            hw,
+            decim,
+            hyp,
+            scanner,
+            tracker: FrameTracker::new(hyp.modcod),
+            ts,
+            pkt: vec![0u8; PKT_BYTES],
+            t0: now,
+            acc: Acc::default(),
+            cur: Acc::default(),
+            trk_bad: 0,
+            trk_lost: 0,
+            trk_crc: 0,
+            ok_frames: 0,
+            failed_frames: 0,
+            last_ok: None,
+            was_locked: false,
+            next_status: now,
+            ber: BerMeter::default(),
+            ber_t: now,
+            ber_val: (f64::NAN, f64::NAN),
+            rate_t: now,
+            rate_ts: 0,
+            rate_frames: 0,
+            frames_total: 0,
+            ts_pps: 0.0,
+            frame_rate: 0.0,
+            snap: Vec::with_capacity(1024),
+            next_snap: now,
+            const_seq: 0,
+            mer: None,
+            locked_at: None,
+            scan_started: now,
+            cfg,
+        };
+        r.load(hyp)?;
+        Ok(r)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{} S/s (decimation {}), offset {:.0} Hz, MODCOD {}{}",
+            self.cfg.sym_rate,
+            self.decim,
+            self.cfg.offset_hz,
+            match self.cfg.modcod {
+                ModcodSel::Auto => "auto".to_string(),
+                ModcodSel::Fixed(m) => m.name().to_string(),
+            },
+            if self.cfg.modcod != ModcodSel::Auto && self.cfg.pilots { " pilots" } else { "" }
+        )
+    }
+
+    fn now_s(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+
+    /// Load a MODCOD / pilots hypothesis: register values, core restart.
+    fn load(&mut self, h: Hyp) -> Result<(), String> {
+        let p = RxParams {
+            sym_rate: self.cfg.sym_rate,
+            decim: Some(self.decim),
+            modcod: h.modcod,
+            pilots: h.pilots,
+            rolloff: self.cfg.rolloff,
+            gold: self.cfg.gold,
+            offset_hz: self.cfg.offset_hz,
+            ddc_gain: self.cfg.ddc_gain,
+            iterations: self.cfg.iterations,
+        };
+        let mut s = p.setup().map_err(|e| e.0)?;
+        // the ADC runs at adc_rate (not 2 x sym_rate x decim when the rate is
+        // not an exact divisor): the NCO step follows the real ADC rate
+        s.ddc_finc = ((-self.cfg.offset_hz / self.sh.adc_rate * 4294967296.0).round() as i64) as u32;
+        // keep the counters of the previous run of the core
+        self.acc = self.acc.add(&self.cur);
+        self.cur = Acc::default();
+        self.trk_bad += self.tracker.bad;
+        self.trk_lost += self.tracker.lost;
+        self.trk_crc += self.tracker.deframer.stats.crc_errors;
+        self.hw.stop();
+        self.hw.start(&s)?;
+        self.hyp = h;
+        self.tracker = FrameTracker::new(h.modcod);
+        self.ber = BerMeter::default();
+        self.ber_t = Instant::now();
+        self.ts.discontinuity();
+        Ok(())
+    }
+
+    fn poll_interval(&self) -> Duration {
+        // half a frame, 2..5 ms: the DMA queue (4 transfers) never runs dry
+        // and a frame waits at most 5 ms in memory (latency)
+        Duration::from_secs_f64((frame_s(self.hyp.pilots, self.cfg.sym_rate) / 2.0).clamp(0.002, 0.005))
+    }
+
+    fn set_udp(&mut self, u: &UdpCfg) {
+        self.ts.udp = if u.enabled {
+            match UdpOut::new(u) {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    self.hub.event("error", &format!("rx{}", self.sh.slot), &format!("UDP output: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    }
+
+    fn locked(&self) -> bool {
+        let loss = (4.0 * frame_s(self.hyp.pilots, self.cfg.sym_rate)).max(1.0);
+        self.last_ok.is_some_and(|t| t.elapsed().as_secs_f64() < loss)
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        // DMA packets (bounded per step)
+        for _ in 0..64 {
+            let Some(n) = self.hw.poll_packet(&mut self.pkt)? else { break };
+            self.ts.rx_us = proto::mono_us();
+            // the first frame that decodes after a gap (acquisition, loss of
+            // lock) starts a new timeline: flag it before its TS goes out
+            if PacketHeader::parse(&self.pkt[..n]).bch_ok && !self.locked() {
+                self.ts.discontinuity();
+            }
+            let ts = &mut self.ts;
+            let r = self.tracker.packet(&self.pkt[..n], |p| ts.packet(p));
+            ts.flush();
+            match r {
+                PacketResult::Packets(_) => {
+                    self.ok_frames += 1;
+                    self.last_ok = Some(Instant::now());
+                    self.frames_total += 1;
+                }
+                PacketResult::Failed => self.failed_frames += 1,
+                PacketResult::BadHeader => self.frames_total += 1,
+                PacketResult::BadPacket => {}
+            }
+        }
+        // while scanning, judge a hypothesis as soon as frames come in
+        let scanning = self.scanner.as_ref().is_some_and(|s| matches!(s.phase, Phase::Scanning { .. }));
+        if scanning && self.ok_frames + self.failed_frames > 0 {
+            let fs = self.hw.status().fs_state & 3 == 2;
+            self.scan_update(fs)?;
+        }
+        let now = Instant::now();
+        if now >= self.next_snap {
+            let want = self.hub.subscribed(Stream::Constellation(self.sh.slot));
+            self.next_snap = now + if want { STATUS_PERIOD } else { Duration::from_secs(1) };
+            if self.hw.snapshot(false, &mut self.snap) {
+                self.mer = if self.locked() { qpsk_mer_db(&self.snap) } else { None };
+                if want {
+                    let m = proto::constellation(self.sh.slot, self.const_seq, unix_us(), false, &self.snap);
+                    self.const_seq = self.const_seq.wrapping_add(1);
+                    self.hub.publish_latest(Stream::Constellation(self.sh.slot), Message::Binary(Bytes::from(m)));
+                }
+            }
+        }
+        if now >= self.next_status {
+            self.next_status = now + STATUS_PERIOD;
+            self.status_tick()?;
+        }
+        Ok(())
+    }
+
+    /// Feed the scan with what happened since the last call.
+    fn scan_update(&mut self, fs_locked: bool) -> Result<(), String> {
+        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames };
+        self.ok_frames = 0;
+        self.failed_frames = 0;
+        let t = self.now_s();
+        let slot = format!("rx{}", self.sh.slot);
+        if let Some((was, load)) = self.scanner.as_mut().map(|sc| (sc.phase, sc.update(t, obs))) {
+            if let Some(h) = load {
+                self.load(h)?;
+            }
+            let sc = self.scanner.as_ref().unwrap();
+            match (was, sc.phase) {
+                (Phase::Scanning { .. }, Phase::Locked) => {
+                    let msg = format!(
+                        "found {}{} after {:.1} s",
+                        sc.current.modcod.name(),
+                        if sc.current.pilots { " pilots" } else { "" },
+                        self.scan_started.elapsed().as_secs_f64()
+                    );
+                    self.hub.event("info", &slot, &msg);
+                }
+                (Phase::Lost { .. }, Phase::Scanning { .. }) => {
+                    self.scan_started = Instant::now();
+                    self.hub.event("warn", &slot, "lock lost: scanning MODCOD again");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn status_tick(&mut self) -> Result<(), String> {
+        let regs = self.hw.status();
+        let st = RxStatus::decode(&regs, self.cfg.sym_rate);
+        self.cur = Acc::of(&st, &regs);
+        if self.ber_t.elapsed() >= Duration::from_secs(1) {
+            self.ber_t = Instant::now();
+            self.ber_val = self.ber.update(&regs);
+        }
+        let el = self.rate_t.elapsed().as_secs_f64();
+        if el >= 1.0 {
+            self.ts_pps = (self.ts.ts_packets - self.rate_ts) as f64 / el;
+            self.frame_rate = (self.frames_total - self.rate_frames) as f64 / el;
+            self.rate_t = Instant::now();
+            self.rate_ts = self.ts.ts_packets;
+            self.rate_frames = self.frames_total;
+        }
+        let fs_locked = regs.fs_state & 3 == 2;
+        self.scan_update(fs_locked)?;
+        let slot = format!("rx{}", self.sh.slot);
+        let locked = self.locked();
+        if locked != self.was_locked {
+            self.was_locked = locked;
+            // (the discontinuity of a re-acquisition was flagged with its first frame)
+            if locked {
+                self.locked_at = Some(Instant::now());
+                if self.scanner.is_none() {
+                    self.hub.event("info", &slot, &format!("locked {}", self.hyp.modcod.name()));
+                }
+            } else {
+                self.hub.event("warn", &slot, "lock lost");
+            }
+        }
+        self.ts.tick();
+        let v = self.status_json(&st, fs_locked, locked);
+        let s = v.to_string();
+        *self.sh.status.lock().unwrap() = v;
+        self.hub.publish_latest(Stream::Status(self.sh.slot), Message::Text(s.into()));
+        Ok(())
+    }
+
+    fn state(&self, fs_locked: bool, locked: bool) -> &'static str {
+        if locked {
+            return "locked";
+        }
+        match self.scanner.as_ref().map(|s| s.phase) {
+            Some(Phase::Scanning { .. }) => "searching_modcod",
+            Some(Phase::Lost { .. }) => "lost",
+            _ if fs_locked => "acquiring",
+            _ if self.locked_at.is_some() => "lost",
+            _ => "searching",
+        }
+    }
+
+    fn status_json(&self, st: &RxStatus, fs_locked: bool, locked: bool) -> Value {
+        let t = self.now_s();
+        let c = self.acc.add(&self.cur);
+        let udp = self.ts.udp.as_ref();
+        let opt = |x: f64| if fs_locked { num(round(x, 2)) } else { Value::Null };
+        json!({
+            "type": "rx.status",
+            "slot": self.sh.slot,
+            "time": round(unix_time(), 3),
+            "running": true,
+            "available": true,
+            "state": self.state(fs_locked, locked),
+            "fs_state": st.fs_state,
+            "locked": locked,
+            "modcod": self.hyp.modcod.name(),
+            "pilots": self.hyp.pilots,
+            "modcod_auto": self.scanner.is_some(),
+            "scan": self.scanner.as_ref().and_then(|s| s.status(t)).map(|s| json!({
+                "index": s.index, "count": s.count, "pass": s.pass, "modcod": s.modcod,
+                "pilots": s.pilots, "dwell_s": round(s.dwell_s, 3), "elapsed_s": round(s.elapsed_s, 3),
+            })),
+            "sym_rate": self.cfg.sym_rate,
+            "offset_hz": self.cfg.offset_hz,
+            "freq_hz": opt(st.freq_hz),
+            "esn0_db": if fs_locked && st.esn0_db < 98.0 { num(round(st.esn0_db, 2)) } else { Value::Null },
+            "mer_db": self.mer.filter(|_| locked).map(|m| round(m, 2)),
+            "ber_pre": num(self.ber_val.0),
+            "ber_post": num(self.ber_val.1),
+            "agc_gain": num(round(st.agc_gain, 3)),
+            "frame_rate": round(self.frame_rate, 2),
+            "ts_rate_pps": round(self.ts_pps, 1),
+            "ts_bitrate": (self.ts_pps * 188.0 * 8.0).round(),
+            "counters": {
+                "frames": c.frames, "ldpc_frames": c.ldpc_frames, "ldpc_failed": c.ldpc_failed,
+                "bch_corrected": c.bch_corrected, "bch_failed": c.bch_failed, "pkt_dropped": c.pkt_dropped,
+                "fs_found": c.fs_found, "fs_flywheel": c.fs_flywheel, "fs_lost": c.fs_lost,
+                "carrier_acq": c.carrier_acq, "false_lock": c.false_lock, "retype": c.retype,
+                "overflows": c.overflows,
+                "bad": self.trk_bad + self.tracker.bad,
+                "lost": self.trk_lost + self.tracker.lost,
+                "crc_errors": self.trk_crc + self.tracker.deframer.stats.crc_errors,
+                "ts_packets": self.ts.ts_packets,
+                "ts_cc_errors": self.ts.cc_errors(),
+                "discontinuities": self.ts.discontinuities,
+                "udp_datagrams": udp.map(|u| u.datagrams).unwrap_or(0),
+                "udp_errors": udp.map(|u| u.errors).unwrap_or(0),
+            },
+            "service": self.ts.service().map(|(n, p)| json!({"name": n, "provider": p})),
+            "error": null,
+        })
+    }
+
+    /// Leave the core idle.
+    fn finish(&mut self) {
+        self.ts.flush();
+        self.hw.stop();
+    }
+}
+
+/// The MODCOD a slot reports (for tests).
+pub fn status_modcod(v: &Value) -> Option<(Modcod, bool)> {
+    Some((v["modcod"].as_str()?.parse().ok()?, v["pilots"].as_bool()?))
+}

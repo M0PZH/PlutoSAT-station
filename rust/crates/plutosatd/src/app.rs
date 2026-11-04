@@ -1,0 +1,204 @@
+//! The daemon's state: configuration, sessions, the hub, the RX slots, the
+//! radio and the spectrum; and the choice of hardware (board or simulated).
+
+use crate::auth::Sessions;
+use crate::config::{Config, RadioCfg};
+use crate::hub::{Hub, SLOTS};
+use crate::queue::Limits;
+use crate::radio::{BoardRadio, Radio, SimRadio};
+use crate::rx::driver::{BoardRx, RxHw};
+use crate::rx::fake::{FakeRxDevice, FakeSignal, Synth, TsSource};
+use crate::rx::slot::{HwFactory, Slot};
+use crate::spectrum::{BoardFft, SimSpectrum, Spectrum, SpectrumSource};
+use plutosat_dsp::modcod::Modcod;
+use std::sync::{Arc, Mutex};
+
+/// The hardware the daemon drives.
+pub struct Hardware {
+    pub kind: &'static str,
+    pub rx: Vec<Option<HwFactory>>,
+    pub spectrum: Box<dyn SpectrumSource>,
+    pub radio: Arc<dyn Radio>,
+    /// The simulated receiver (sim mode, tests).
+    pub fake: Option<FakeRxDevice>,
+}
+
+impl Hardware {
+    /// The board: the cores the bitstream has (rx1 does not exist yet; the
+    /// spectrum falls back to the simulation without the FFT core).
+    pub fn board() -> Hardware {
+        let root = plutosat_hw::SysRoot::default();
+        let rx0: Option<HwFactory> = if plutosat_hw::Uio::find(&root, "dvbs2-rx").is_some() {
+            Some(Arc::new(|| BoardRx::open().map(|r| Box::new(r) as Box<dyn RxHw>)))
+        } else {
+            tracing::warn!("no dvbs2-rx UIO device: rx0 not available");
+            None
+        };
+        let spectrum: Box<dyn SpectrumSource> = match BoardFft::open() {
+            Ok(f) => Box::new(f),
+            Err(e) => {
+                tracing::warn!("PL FFT not available ({e}): simulated spectrum");
+                Box::new(SimSpectrum::default())
+            }
+        };
+        Hardware { kind: "board", rx: vec![rx0, None], spectrum, radio: Arc::new(BoardRadio), fake: None }
+    }
+
+    /// Simulated hardware: the fake DVB-S2 receiver with the signal of
+    /// `[hardware]` (sim_*), a simulated spectrum and radio.
+    pub fn sim(cfg: &Config) -> Result<Hardware, String> {
+        let h = &cfg.hardware;
+        let modcod: Modcod = h.sim_modcod.parse().map_err(|e| format!("hardware.sim_modcod: {e}"))?;
+        let mut sig = FakeSignal {
+            modcod,
+            pilots: h.sim_pilots,
+            sym_rate: h.sim_sym_rate,
+            gold: 0,
+            offset_hz: h.sim_offset_hz,
+            esn0_db: h.sim_esn0_db,
+            adc_rate: cfg.radio.adc_rate_hz,
+            ts: TsSource::Null,
+        };
+        let rate = sig.useful_rate();
+        sig.ts = if h.sim_ts.is_empty() {
+            TsSource::Synth(Box::new(Synth::new(rate)))
+        } else {
+            let data = std::fs::read(&h.sim_ts).map_err(|e| format!("{}: {e}", h.sim_ts))?;
+            let t = TsSource::file(data, rate * 0.8);
+            if let TsSource::File { rate_bps, .. } = &t {
+                if *rate_bps > rate {
+                    tracing::warn!("{}: {:.0} bit/s does not fit the simulated channel ({rate:.0} bit/s)", h.sim_ts, rate_bps);
+                }
+            }
+            t
+        };
+        Ok(Self::with_fake(FakeRxDevice::new(sig)))
+    }
+
+    /// Simulated hardware around a given fake receiver.
+    pub fn with_fake(fake: FakeRxDevice) -> Hardware {
+        let f = fake.clone();
+        let rx0: HwFactory = Arc::new(move || f.open().map(|r| Box::new(r) as Box<dyn RxHw>));
+        Hardware {
+            kind: "sim",
+            rx: vec![Some(rx0), None],
+            spectrum: Box::new(SimSpectrum::default()),
+            radio: Arc::new(SimRadio::default()),
+            fake: Some(fake),
+        }
+    }
+}
+
+/// End-to-end latency of the media messages: from reading the DMA packet
+/// that completed an access unit to the end of its WebSocket write.
+#[derive(Debug, Default)]
+pub struct Latency {
+    pub count: u64,
+    pub sum_us: u64,
+    pub max_us: u64,
+    /// 0.5 ms buckets up to 100 ms (the last one: more).
+    pub hist: Vec<u64>,
+}
+
+impl Latency {
+    pub fn record(&mut self, us: i64) {
+        let us = us.max(0) as u64;
+        if self.hist.is_empty() {
+            self.hist = vec![0; 201];
+        }
+        self.count += 1;
+        self.sum_us += us;
+        self.max_us = self.max_us.max(us);
+        self.hist[((us / 500) as usize).min(200)] += 1;
+    }
+
+    fn percentile(&self, p: f64) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+        let want = (p * self.count as f64).ceil() as u64;
+        let mut acc = 0;
+        for (i, n) in self.hist.iter().enumerate() {
+            acc += n;
+            if acc >= want {
+                return Some((i as f64 + 1.0) * 0.5);
+            }
+        }
+        None
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "count": self.count,
+            "mean_ms": (self.count > 0).then(|| self.sum_us as f64 / self.count as f64 / 1000.0),
+            "p50_ms": self.percentile(0.5),
+            "p99_ms": self.percentile(0.99),
+            "max_ms": self.max_us as f64 / 1000.0,
+        })
+    }
+}
+
+pub struct App {
+    pub cfg: Mutex<Config>,
+    pub sessions: Sessions,
+    pub hub: Arc<Hub>,
+    pub slots: Vec<Slot>,
+    pub radio: Arc<dyn Radio>,
+    pub spectrum: Spectrum,
+    pub hardware: &'static str,
+    pub fake: Option<FakeRxDevice>,
+    pub latency: Mutex<Latency>,
+}
+
+impl App {
+    pub fn new(cfg: Config, hw: Hardware) -> Arc<App> {
+        let hub = Arc::new(Hub::new(Limits::from(&cfg.ws)));
+        if let Err(e) = hw.radio.apply(&cfg.radio, None) {
+            tracing::error!("AD9363 set-up: {e}");
+        }
+        let mut rx = hw.rx.into_iter();
+        let slots: Vec<Slot> = (0..SLOTS)
+            .map(|n| {
+                let s = cfg.slot(n as usize);
+                Slot::new(n, s.rx.clone(), s.udp.clone(), cfg.radio.adc_rate_hz, hub.clone(), rx.next().flatten())
+            })
+            .collect();
+        let spectrum = Spectrum::spawn(hw.spectrum, hub.clone(), cfg.spectrum.fps, cfg.radio.adc_rate_hz, cfg.radio.rx_lo_hz);
+        Arc::new(App {
+            sessions: Sessions::new(cfg.auth.clone()),
+            cfg: Mutex::new(cfg),
+            hub,
+            slots,
+            radio: hw.radio,
+            spectrum,
+            hardware: hw.kind,
+            fake: hw.fake,
+            latency: Mutex::new(Latency::default()),
+        })
+    }
+
+    /// Start the slots configured with `auto_start`.
+    pub async fn auto_start(&self) {
+        for s in &self.slots {
+            let auto = s.shared.cfg.lock().unwrap().auto_start;
+            if auto && s.shared.available {
+                if let Err(e) = s.start().await {
+                    tracing::error!("rx{}: auto start: {e}", s.shared.slot);
+                }
+            }
+        }
+    }
+
+    pub fn radio_cfg(&self) -> RadioCfg {
+        self.cfg.lock().unwrap().radio.clone()
+    }
+
+    /// Stop everything and leave the hardware idle.
+    pub fn shutdown(&self) {
+        self.hub.close_all();
+        for s in &self.slots {
+            s.shutdown();
+        }
+        self.spectrum.shutdown();
+    }
+}

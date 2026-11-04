@@ -5,6 +5,7 @@ members = [
     "crates/plutosat-regs",
     "crates/plutosat-hw",
     "crates/plutosat-cli",
+    "crates/plutosatd",
 ]
 
 [profile.release]

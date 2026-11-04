@@ -1,0 +1,344 @@
+//! HTTP routes: the REST API of api.md section 2, `/ws`, and the static
+//! front-end files.
+
+use crate::app::App;
+use crate::auth::{token_from, Role, COOKIE};
+use crate::config::{patched, RadioCfg, RxConfig, SpectrumCfg, UdpCfg, SYM_RATE_MAX};
+use crate::hub::{Stream, SLOTS};
+use crate::proto::mono_us;
+use crate::spectrum::info_json;
+use crate::util::unix_us;
+use axum::extract::ws::Message;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use plutosat_dsp::modcod::Modcod;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// An error response `{"error": ...}`.
+#[derive(Debug)]
+pub struct ApiError(pub StatusCode, pub String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+fn bad(e: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, e.into())
+}
+
+pub type ApiResult = Result<Response, ApiError>;
+
+fn ok(v: Value) -> ApiResult {
+    Ok(Json(v).into_response())
+}
+
+/// The role of a request.
+pub fn role_of(app: &App, headers: &HeaderMap, query: Option<&str>) -> Role {
+    app.sessions.role(token_from(headers, query).as_deref())
+}
+
+fn require(app: &App, headers: &HeaderMap, need: Role) -> Result<Role, ApiError> {
+    let r = role_of(app, headers, None);
+    if r >= need {
+        Ok(r)
+    } else if r == Role::None {
+        Err(ApiError(StatusCode::UNAUTHORIZED, "not logged in".into()))
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, format!("needs the {} role", need.as_str())))
+    }
+}
+
+fn slot_index(n: u8) -> Result<usize, ApiError> {
+    if n < SLOTS {
+        Ok(n as usize)
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, format!("no slot {n}")))
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let web_root = app.cfg.lock().unwrap().http.web_root.clone();
+    let r = Router::new()
+        .route("/api/info", get(info))
+        .route("/api/session", get(session))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/radio", get(radio_get).put(radio_put))
+        .route("/api/rx", get(rx_list))
+        .route("/api/rx/{n}", get(rx_get))
+        .route("/api/rx/{n}/config", get(rx_config_get).put(rx_config_put))
+        .route("/api/rx/{n}/start", post(rx_start))
+        .route("/api/rx/{n}/stop", post(rx_stop))
+        .route("/api/rx/{n}/status", get(rx_status))
+        .route("/api/rx/{n}/udp", get(udp_get).put(udp_put))
+        .route("/api/spectrum", get(spectrum_get).put(spectrum_put))
+        .route("/api/stats", get(stats))
+        .route("/ws", get(crate::ws::handler));
+    let r = if web_root.is_empty() {
+        r.fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
+    } else {
+        r.fallback(move |uri: Uri| static_file(web_root.clone(), uri))
+    };
+    r.with_state(app)
+}
+
+async fn info(State(app): State<Arc<App>>) -> ApiResult {
+    let cfg = app.cfg.lock().unwrap().clone();
+    let fs = cfg.radio.adc_rate_hz;
+    let spec = app.spectrum.info.lock().unwrap().clone();
+    ok(json!({
+        "server": concat!("plutosatd ", env!("CARGO_PKG_VERSION")),
+        "protocol": 1,
+        "adc_rate_hz": fs,
+        "hardware": app.hardware,
+        "rx_slots": app.slots.iter().map(|s| json!({"slot": s.shared.slot, "available": s.shared.available})).collect::<Vec<_>>(),
+        "modcods": Modcod::all().map(|m| m.name()).collect::<Vec<_>>(),
+        "rolloffs": [0.35, 0.25, 0.20],
+        "sym_rate": {"min": fs / 64.0, "max": SYM_RATE_MAX,
+                     "rule": "adc_rate / (2 x sym_rate) within 0.5 % of an integer 1..32"},
+        "spectrum": {"source": spec.kind, "bins": spec.bins, "fps_max": 25},
+        "clock": {"mono_us": mono_us(), "wall_us": unix_us()},
+    }))
+}
+
+async fn session(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    let r = role_of(&app, &headers, None);
+    ok(json!({"role": r.as_str(), "login_required": app.sessions.login_required(), "admin_available": app.sessions.admin_available()}))
+}
+
+fn cookie(token: &str, max_age: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}")).unwrap()
+}
+
+async fn login(State(app): State<Arc<App>>, Json(body): Json<Value>) -> ApiResult {
+    let pw = body["password"].as_str().unwrap_or("");
+    match app.sessions.check_password(pw) {
+        Some(role) => {
+            let token = app.sessions.create(role);
+            let ttl = app.sessions.ttl().as_secs();
+            let mut r = Json(json!({"role": role.as_str(), "token": token, "expires_in": ttl})).into_response();
+            r.headers_mut().insert(header::SET_COOKIE, cookie(&token, ttl));
+            Ok(r)
+        }
+        None => {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Err(ApiError(StatusCode::UNAUTHORIZED, "wrong password".into()))
+        }
+    }
+}
+
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    if let Some(t) = token_from(&headers, None) {
+        app.sessions.remove(&t);
+    }
+    let mut r = Json(json!({})).into_response();
+    r.headers_mut().insert(header::SET_COOKIE, cookie("", 0));
+    Ok(r)
+}
+
+fn radio_json(app: &App) -> Value {
+    let cfg = app.radio_cfg();
+    app.radio.state(&cfg)
+}
+
+async fn radio_get(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(radio_json(&app))
+}
+
+async fn radio_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let old = app.radio_cfg();
+    let mut patch = body.clone();
+    if let Some(o) = patch.as_object_mut() {
+        for ro in ["adc_rate_hz", "rssi_db", "managed"] {
+            o.remove(ro);
+        }
+    }
+    let new: RadioCfg = patched(&old, &patch).map_err(bad)?;
+    new.validate().map_err(bad)?;
+    let radio = app.radio.clone();
+    let (n2, o2) = (new.clone(), old.clone());
+    tokio::task::spawn_blocking(move || radio.apply(&n2, Some(&o2)))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let fps = {
+        let mut c = app.cfg.lock().unwrap();
+        c.radio = new.clone();
+        c.spectrum.fps
+    };
+    if new.rx_lo_hz != old.rx_lo_hz {
+        app.spectrum.configure(fps, new.adc_rate_hz, new.rx_lo_hz);
+    }
+    let mut v = radio_json(&app);
+    let msg = {
+        let mut m = v.clone();
+        m["type"] = "radio".into();
+        m.to_string()
+    };
+    app.hub.publish_control(&[Stream::Radio], Message::Text(msg.into()));
+    v["type"] = Value::Null;
+    v.as_object_mut().unwrap().remove("type");
+    ok(v)
+}
+
+fn slot_json(app: &App, n: usize) -> Value {
+    let s = &app.slots[n].shared;
+    json!({
+        "slot": s.slot,
+        "available": s.available,
+        "running": s.running.load(Ordering::SeqCst),
+        "config": *s.cfg.lock().unwrap(),
+        "status": s.status.lock().unwrap().clone(),
+    })
+}
+
+async fn rx_list(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(Value::Array((0..app.slots.len()).map(|n| slot_json(&app, n)).collect()))
+}
+
+async fn rx_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(slot_json(&app, slot_index(n)?))
+}
+
+async fn rx_config_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    let n = slot_index(n)?;
+    ok(json!(*app.slots[n].shared.cfg.lock().unwrap()))
+}
+
+fn conflict(e: String) -> ApiError {
+    if e.contains("not available") || e.contains("in use") {
+        ApiError(StatusCode::CONFLICT, e)
+    } else {
+        ApiError(StatusCode::SERVICE_UNAVAILABLE, e)
+    }
+}
+
+async fn rx_config_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, app.sessions.rx_control_role())?;
+    let n = slot_index(n)?;
+    let slot = &app.slots[n];
+    let cur = slot.shared.cfg.lock().unwrap().clone();
+    let new: RxConfig = patched(&cur, &body).map_err(bad)?;
+    new.validate(slot.shared.adc_rate).map_err(bad)?;
+    slot.configure(new.clone()).await.map_err(conflict)?;
+    if !slot.shared.running.load(Ordering::SeqCst) {
+        crate::rx::slot::publish_config(&slot.shared, &app.hub);
+    }
+    ok(slot_json(&app, n))
+}
+
+async fn rx_start(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, app.sessions.rx_control_role())?;
+    let n = slot_index(n)?;
+    app.slots[n].start().await.map_err(conflict)?;
+    ok(slot_json(&app, n))
+}
+
+async fn rx_stop(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, app.sessions.rx_control_role())?;
+    let n = slot_index(n)?;
+    app.slots[n].stop().await.map_err(conflict)?;
+    ok(slot_json(&app, n))
+}
+
+async fn rx_status(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    let n = slot_index(n)?;
+    ok(app.slots[n].shared.status.lock().unwrap().clone())
+}
+
+async fn udp_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    let n = slot_index(n)?;
+    ok(json!(*app.slots[n].shared.udp.lock().unwrap()))
+}
+
+async fn udp_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let n = slot_index(n)?;
+    let cur = app.slots[n].shared.udp.lock().unwrap().clone();
+    let new: UdpCfg = patched(&cur, &body).map_err(bad)?;
+    app.slots[n].set_udp(new.clone()).map_err(bad)?;
+    ok(json!(new))
+}
+
+async fn spectrum_get(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    let mut v = info_json(&app.spectrum.info.lock().unwrap());
+    v.as_object_mut().unwrap().remove("type");
+    ok(v)
+}
+
+async fn spectrum_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let cur = app.cfg.lock().unwrap().spectrum.clone();
+    let mut patch = body.clone();
+    if let Some(o) = patch.as_object_mut() {
+        o.retain(|k, _| k == "source" || k == "fps");
+    }
+    let new: SpectrumCfg = patched(&cur, &patch).map_err(bad)?;
+    new.validate().map_err(bad)?;
+    let radio = {
+        let mut c = app.cfg.lock().unwrap();
+        c.spectrum = new.clone();
+        c.radio.clone()
+    };
+    app.spectrum.configure(new.fps, radio.adc_rate_hz, radio.rx_lo_hz);
+    // the thread applies it; report what was asked for
+    let mut v = info_json(&app.spectrum.info.lock().unwrap());
+    v["fps"] = json!(new.fps);
+    v.as_object_mut().unwrap().remove("type");
+    ok(v)
+}
+
+async fn stats(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(json!({
+        "clients": app.hub.clients(),
+        "media_latency": app.latency.lock().unwrap().json(),
+        "hardware": app.hardware,
+    }))
+}
+
+/// A file of the front-end build (`http.web_root`); `/` and unknown
+/// paths without an extension give index.html (single-page app).
+async fn static_file(root: String, uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.split('/').any(|c| c == ".." || c.starts_with('.')) {
+        return ApiError(StatusCode::NOT_FOUND, "not found".into()).into_response();
+    }
+    let mut p = std::path::Path::new(&root).join(path);
+    if path.is_empty() || p.is_dir() || (p.extension().is_none() && !p.exists()) {
+        p = std::path::Path::new(&root).join("index.html");
+    }
+    let ct = match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "woff2" => "font/woff2",
+        "webmanifest" => "application/manifest+json",
+        _ => "application/octet-stream",
+    };
+    match tokio::fs::read(&p).await {
+        Ok(b) => ([(header::CONTENT_TYPE, ct)], b).into_response(),
+        Err(_) => ApiError(StatusCode::NOT_FOUND, "not found".into()).into_response(),
+    }
+}
+

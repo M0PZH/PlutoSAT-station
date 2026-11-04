@@ -1,0 +1,31 @@
+[package]
+name = "plutosatd"
+version = "0.1.0"
+edition = "2021"
+description = "plutosatd: PlutoSAT station daemon (DATV receive, spectrum, REST + WebSocket API)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "plutosatd"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+libc = "0.2"
+plutosat-dsp = { path = "../plutosat-dsp" }
+plutosat-hw = { path = "../plutosat-hw" }
+plutosat-regs = { path = "../plutosat-regs" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "signal", "macros", "fs", "io-util"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
