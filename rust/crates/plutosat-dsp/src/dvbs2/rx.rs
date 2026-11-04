@@ -961,6 +961,13 @@ impl PlsDetector {
         self.pilots
     }
 
+    /// Another dwell (f64::INFINITY: never flip the pilots, for a caller
+    /// that steps through the hypotheses itself).
+    pub fn with_dwell_s(mut self, dwell_s: f64) -> PlsDetector {
+        self.dwell_s = dwell_s;
+        self
+    }
+
     /// Configurations so far, the first one included.
     pub fn configurations(&self) -> u32 {
         self.configs

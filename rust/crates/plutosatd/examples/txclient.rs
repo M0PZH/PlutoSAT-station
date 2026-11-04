@@ -12,6 +12,9 @@
 //!     --out FILE        the received rx0 video access units (Annex B / OBUs)
 //!     --hb-stop S       stop the heartbeats after S seconds (watch TX stop)
 //!     --tone            carrier only: no media (config carrier_only = true)
+//!     --arm-only S      arm, print tx.status (state, arm_expires_in_s,
+//!                       loopback) every second for S seconds (with
+//!                       heartbeats), switch off
 
 use futures_util::{SinkExt, StreamExt};
 use plutosatd::proto::{Header, KIND_AUDIO, KIND_VIDEO};
@@ -169,6 +172,33 @@ async fn main() {
     let armed = reply(&mut up, 2, &mut log).await;
     println!("armed: {}", armed);
     assert_eq!(armed["type"], "tx.armed");
+    if let Some(s) = arg(&a, "--arm-only").map(|s| s.parse::<f64>().unwrap()) {
+        let t0 = Instant::now();
+        while t0.elapsed().as_secs_f64() < s {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            up.send(Message::Text(json!({"type": "tx.heartbeat"}).to_string().into())).await.unwrap();
+            let (_, st) = http(&host, "GET", "/api/tx/0/status", t, None).await;
+            let (_, radio) = http(&host, "GET", "/api/radio", t, None).await;
+            println!(
+                "{:.1} s: state {} arm_expires_in_s {} timeout_left_s {} loopback {} radio.loopback {} /api/radio loopback {}",
+                t0.elapsed().as_secs_f64(),
+                st["state"],
+                st["arm_expires_in_s"],
+                st["timeout_left_s"],
+                st["loopback"],
+                st["radio"]["loopback"],
+                radio["loopback"]
+            );
+            if st["state"] != "armed" {
+                break;
+            }
+        }
+        up.send(Message::Text(json!({"type": "tx.off", "id": 9}).to_string().into())).await.unwrap();
+        println!("off: {}", reply(&mut up, 9, &mut log).await);
+        let (_, st) = http(&host, "GET", "/api/tx/0/status", t, None).await;
+        println!("after off: state {} arm_expires_in_s {} loopback {}", st["state"], st["arm_expires_in_s"], st["loopback"]);
+        return;
+    }
     up.send(Message::Text(json!({"type": "tx.on_air", "id": 3, "confirm": armed["nonce"]}).to_string().into())).await.unwrap();
     let on = reply(&mut up, 3, &mut log).await;
     println!("on air: {on}");

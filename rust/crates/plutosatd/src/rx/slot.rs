@@ -6,7 +6,7 @@
 //! on every poll for the scan's detections.
 
 use super::driver::{qpsk_mer_db, RxHw, PKT_BYTES};
-use super::scan::{frame_s, Hyp, Obs, Phase, PlsRun, Scanner};
+use super::scan::{frame_s, Hyp, Obs, Phase, Scanner};
 use super::tspath::{TsPath, UdpOut};
 use crate::config::{ModcodSel, RxConfig, UdpCfg};
 use crate::hub::{Hub, Stream};
@@ -15,7 +15,7 @@ use crate::util::{num, round, unix_time, unix_us};
 use axum::body::Bytes;
 use axum::extract::ws::Message;
 use plutosat_dsp::dvbs2::rx::{
-    BerMeter, FrameTracker, PacketHeader, PacketResult, PlsDecode, PlsStatus, RxSetup, RxStatus, StatusRegs,
+    BerMeter, FrameTracker, PacketHeader, PacketResult, PlsAction, PlsDecode, PlsDetector, PlsStatus, RxSetup, RxStatus, StatusRegs,
     PLS_NAMES,
 };
 use plutosat_dsp::modcod::Modcod;
@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 pub type HwFactory = Arc<dyn Fn() -> Result<Box<dyn RxHw>, String> + Send + Sync>;
 
 pub const STATUS_PERIOD: Duration = Duration::from_millis(200);
+/// The scan's clock while scanning or lost (dwells end on time).
+const SCAN_PERIOD: Duration = Duration::from_millis(20);
 const IDLE_PERIOD: Duration = Duration::from_secs(1);
 
 /// What the API reads of a slot.
@@ -345,10 +347,34 @@ struct Run {
     mer: Option<f64>,
     locked_at: Option<Instant>,
     scan_started: Instant,
-    /// PLS detections for the scan (core >= 1.2, scan.pls).
-    pls_det: Option<PlsRun>,
+    /// PLS detections for the scan (core >= 1.2, scan.pls): the rule of
+    /// dvbs2-rx --detect for the loaded hypothesis.
+    pls_det: Option<PlsDetector>,
     pls_found: Option<PlsDecode>,
+    /// A decode of the loaded hypothesis since the last scan update.
+    pls_confirm: bool,
+    next_scan: Instant,
     pls_unsupported: Option<String>,
+    /// What happened under the loaded hypothesis (the debug log of the scan).
+    hyp_dbg: HypDbg,
+}
+
+/// The debug log's record of one loaded hypothesis.
+#[derive(Default)]
+struct HypDbg {
+    t: Option<Instant>,
+    ok: u32,
+    failed: u32,
+    fs_at: Option<f64>,
+    ok_at: Option<f64>,
+    pls_n: Option<u16>,
+    decodes: Vec<String>,
+}
+
+impl HypDbg {
+    fn el(&self) -> f64 {
+        self.t.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+    }
 }
 
 impl Run {
@@ -405,7 +431,10 @@ impl Run {
             scan_started: now,
             pls_det: None,
             pls_found: None,
+            pls_confirm: false,
+            next_scan: now,
             pls_unsupported: None,
+            hyp_dbg: HypDbg::default(),
             cfg,
         };
         r.load(hyp)?;
@@ -440,12 +469,33 @@ impl Run {
         self.trk_bad += self.tracker.bad;
         self.trk_lost += self.tracker.lost;
         self.trk_crc += self.tracker.deframer.stats.crc_errors;
+        let d = std::mem::take(&mut self.hyp_dbg);
+        if d.t.is_some() && tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                "scan: {}{} for {:.3} s: {} ok, {} failed frames, frame sync locked at {:?} s, first ok at {:?} s, PLS [{}]; now {}{}",
+                self.hyp.modcod.name(),
+                if self.hyp.pilots { " pilots" } else { "" },
+                d.el(),
+                d.ok,
+                d.failed,
+                d.fs_at.map(|x| (x * 1e3).round() / 1e3),
+                d.ok_at.map(|x| (x * 1e3).round() / 1e3),
+                d.decodes.join(", "),
+                h.modcod.name(),
+                if h.pilots { " pilots" } else { "" },
+            );
+        }
         self.hw.stop();
         self.hw.start(&s)?;
+        self.hyp_dbg = HypDbg { t: Some(Instant::now()), pls_n: self.hw.pls_data().map(|v| (v >> 16) as u16), ..Default::default() };
         // detections count decodes of this run of the core only
         self.pls_found = None;
+        self.pls_confirm = false;
+        let t = self.now_s();
         self.pls_det = match (&self.scanner, self.hw.pls_data()) {
-            (Some(sc), Some(v)) if sc.uses_pls() => Some(PlsRun::new(sc.pls_count(), v)),
+            (Some(sc), Some(v)) if sc.uses_pls() => {
+                Some(PlsDetector::new(sc.pls_count(), self.sr, f64::INFINITY, h.modcod, h.pilots, v, t).with_dwell_s(f64::INFINITY))
+            }
             _ => None,
         };
         self.hyp = h;
@@ -496,19 +546,52 @@ impl Run {
             ts.flush();
             match r {
                 PacketResult::Packets(_) => {
+                    if self.hyp_dbg.ok_at.is_none() && self.scanner.is_some() {
+                        self.hyp_dbg.ok_at = Some(self.hyp_dbg.el());
+                        tracing::debug!(
+                            "scan: {}{}: first frame ok after {:.3} s, {} failed before, frame sync locked at {:?} s, PLS [{}]",
+                            self.hyp.modcod.name(),
+                            if self.hyp.pilots { " pilots" } else { "" },
+                            self.hyp_dbg.el(),
+                            self.hyp_dbg.failed,
+                            self.hyp_dbg.fs_at.map(|x| (x * 1e3).round() / 1e3),
+                            self.hyp_dbg.decodes.join(", "),
+                        );
+                    }
+                    self.hyp_dbg.ok += 1;
                     self.ok_frames += 1;
                     self.last_ok = Some(Instant::now());
                     self.frames_total += 1;
                 }
-                PacketResult::Failed => self.failed_frames += 1,
+                PacketResult::Failed => {
+                    self.hyp_dbg.failed += 1;
+                    self.failed_frames += 1
+                }
                 PacketResult::BadHeader => self.frames_total += 1,
                 PacketResult::BadPacket => {}
             }
         }
         // the PLS decoder's detections (one register read)
+        let t = self.now_s();
         if let (Some(det), Some(v)) = (self.pls_det.as_mut(), self.hw.pls_data()) {
-            if let Some(d) = det.update(v) {
-                self.pls_found = Some(d);
+            if self.hyp_dbg.pls_n.is_some_and(|n| n != (v >> 16) as u16)
+                && self.hyp_dbg.decodes.len() < 12
+                && tracing::enabled!(tracing::Level::DEBUG)
+            {
+                self.hyp_dbg.pls_n = Some((v >> 16) as u16);
+                let c = PlsDecode::from_reg(v);
+                let el = self.hyp_dbg.el();
+                self.hyp_dbg.decodes.push(format!("{:.3} {}{}{}", el, c.name(), if c.pilots { " p" } else { "" }, if c.short { " s" } else { "" }));
+            }
+            let st = det.update(v, t);
+            if st.decode.is_some_and(|(d, _)| !d.differs(self.hyp.modcod, self.hyp.pilots)) {
+                self.pls_confirm = true;
+            }
+            match st.action {
+                // a hint: the decode asks for another code
+                Some(PlsAction::Configure { .. }) => self.pls_found = st.decode.map(|(d, _)| d),
+                Some(PlsAction::Detected(d)) => self.pls_found = Some(d),
+                _ => {}
             }
         }
         // (a detection of another code than the loaded one acts at once)
@@ -519,8 +602,14 @@ impl Run {
         // while scanning, judge a hypothesis as soon as frames (or a new
         // PLS detection) come in
         let scanning = self.scanner.as_ref().is_some_and(|s| matches!(s.phase, Phase::Scanning { .. }));
-        if (scanning && self.ok_frames + self.failed_frames > 0) || detection {
+        let lost = self.scanner.as_ref().is_some_and(|s| matches!(s.phase, Phase::Lost { .. }));
+        let due = (scanning || lost) && Instant::now() >= self.next_scan;
+        if (scanning && self.ok_frames + self.failed_frames > 0) || detection || due {
+            self.next_scan = Instant::now() + SCAN_PERIOD;
             let fs = self.hw.status().fs_state & 3 == 2;
+            if fs && self.hyp_dbg.fs_at.is_none() {
+                self.hyp_dbg.fs_at = Some(self.hyp_dbg.el());
+            }
             self.scan_update(fs)?;
         }
         let now = Instant::now();
@@ -546,7 +635,8 @@ impl Run {
     /// Feed the scan with what happened since the last call.
     fn scan_update(&mut self, fs_locked: bool) -> Result<(), String> {
         let pls = self.pls_found.take();
-        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames, pls };
+        let pls_confirm = std::mem::take(&mut self.pls_confirm);
+        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames, pls, pls_confirm };
         self.ok_frames = 0;
         self.failed_frames = 0;
         let t = self.now_s();
@@ -577,9 +667,22 @@ impl Run {
                     );
                     self.hub.event("info", &slot, &msg);
                 }
-                (Phase::Lost { .. }, Phase::Scanning { .. }) => {
+                (Phase::Lost { since }, Phase::Locked) => {
+                    let msg = format!(
+                        "locked again: {}{} ({:.1} s after the loss)",
+                        sc.current.modcod.name(),
+                        if sc.current.pilots { " pilots" } else { "" },
+                        t - since
+                    );
+                    self.hub.event("info", &slot, &msg);
+                }
+                // a hint while locked or lost (the transmitter changed), or the
+                // end of relock_s: a new scan
+                (Phase::Lost { .. } | Phase::Locked, Phase::Scanning { .. }) => {
                     self.scan_started = Instant::now();
-                    self.hub.event("warn", &slot, "lock lost: scanning MODCOD again");
+                    if sc.status(t).is_some_and(|s| !s.detected) {
+                        self.hub.event("warn", &slot, "lock lost: scanning MODCOD again");
+                    }
                 }
                 _ => {}
             }
