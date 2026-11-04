@@ -210,7 +210,7 @@ Slot configuration (`config`), all fields optional on `PUT`:
     "order": ["qpsk2/3", "qpsk3/4", "qpsk1/2", "qpsk4/5", "qpsk5/6", "qpsk3/5",
               "qpsk8/9", "qpsk9/10", "qpsk2/5", "qpsk1/3", "qpsk1/4"],
     "pls": true,             // take hints from the RX core's PLS decoder (core >= 1.2), section 4
-    "pls_count": 3           // equal PLS decodes in a row that count as a detection, 1..100
+    "pls_count": 3           // PLS decodes that count as a detection (dvbs2-rx --detect-count), 1..100
   },
   "auto_start": false        // start this slot when the daemon starts
 }
@@ -797,31 +797,74 @@ order) 0.26 s, qpsk1/2 1.5 s, qpsk1/4 pilots off 7.4 s, qpsk1/4 pilots on
 At 333 kS/s expect up to about 3x that.
 
 **With the PLS decoder** (RX core >= 1.2 and `scan.pls`, the default) the
-core reads MODCOD, frame size and pilots from every PLHEADER it finds. The
-scan takes that as a hint, not as the answer (the decoder still misreads
-some codes on the board):
+core reads MODCOD, frame size and pilots from every PLHEADER the frame sync
+finds. It needs the right pilots for that (they set the frame length);
+with the wrong ones it may tag symbols that are not headers, whose decodes
+can look confident. The scan takes the decodes as hints, not as the answer,
+by the rule of `dvbs2-rx --detect` (`plutosat rx --detect`):
 
-* The scan above keeps running (the frame sync needs the right pilot
-  setting to find the data headers, so the pilots-off / -on steps
-  matter), with the dwell lengthened by `pls_count` frames and the early
-  move after `fail_frames + pls_count` failed frames, so the decoder is
-  heard first.
-* `pls_count` equal confident decodes of data headers in a row (the
-  `--detect` rule of `dvbs2-rx`) of a QPSK normal-frame code other than the
-  loaded one: that code is tried at once (event `PLS hint: trying qpsk3/4
-  pilots`, `scan.detected: true`), in any state, also when the
-  transmitter changes its MODCOD while the slot was locked.
-* A hint counts only when its frames decode (`locked`, as any
-  hypothesis). If it does not lock within its dwell or `fail_frames`
-  failed frames, it is not tried again in this pass and the scan resumes
-  the hypothesis it interrupted.
+* The scan above keeps running (it sets the pilots the frame sync needs to
+  find the data headers, so the pilots-off / -on steps matter), with the
+  dwell lengthened by `pls_count` frames and the early move after
+  `fail_frames + pls_count` failed frames, so the decoder is heard first.
+* A confident decode of a QPSK normal-frame code other than the loaded one
+  (the first since the core was loaded, or the same one twice in a row
+  after a decode of the loaded one) is a hint: that code is tried at once
+  (event `PLS hint: trying qpsk3/4 pilots`, `scan.detected: true`), in any
+  state, also when the transmitter changes its MODCOD while the slot is
+  locked.
+* A decode of the loaded code confirms it. A hint, or a confirmed
+  hypothesis, is not ended early by failed frames (after a restart the
+  first frames often fail while the loops settle): a hint gets
+  `max(10 frames, 0.5 s, dwell)` to be confirmed, a confirmed hypothesis
+  3 dwells, ending earlier when the confirming decodes stop for that long.
+  Either counts only when its frames decode (`locked`, as any hypothesis).
+* A hint that does not lock goes back to the hypothesis it interrupted.
+  Without a confirming decode (with nearly identical frames, e.g. a TS of
+  null packets, RX core 1.3 goes wrong in about half the restarts with the
+  right MODCOD and pilots: the frame sync locks at once, every frame fails
+  and no header decodes, for seconds) it is tried again when
+  the decoder names it again, up to 8 times per pass; confirmed but not
+  decoding (a misread code) it is not tried again in this pass.
+* After a loss of lock the found code is kept for `relock_s` as above; with
+  the PLS decoder its pilots are flipped after every 10 frames (at least
+  0.5 s) without a decode of the loaded code (the transmitter switched its
+  pilots: the frame sync needs the new ones to find its headers). Event
+  `locked again: qpsk3/4 pilots (0.6 s after the loss)`.
 * A code this receiver cannot decode (8PSK, 16APSK, 32APSK, short frames)
-  is not tried: `scan.unsupported` names it (e.g. `"8psk2/3"`) and a
-  `warn` event says so once.
+  is not tried: after `2 x pls_count` equal decodes in a row
+  `scan.unsupported` names it (e.g. `"8psk2/3"`) and a `warn` event says
+  so once.
 
-Measured on pluto2 (TX1 -> RX1 cable, 500 kS/s; the decision-only first
-version, which trusted the decode): qpsk1/4 pilots in 1.5-1.6 s (the full
-scan 11-12 s), qpsk9/10 pilots 1.5-1.7 s (8 s), qpsk2/3 0.2-0.5 s.
+Measured on pluto2 (2026-11-04, RX core 0x0001_0300, AD9363 digital
+loopback, 1 MS/s; `examples/scanclient.rs`: rx0 stopped and started 3-4
+times per case, the time from the start to an `rx.status` locked on the
+transmitted code, 0.2 s steps; the 9 cases qpsk2/3, 1/4, 1/2, 3/4, 9/10
+with and without pilots), with two transmitters: `plutosat tx -i prbs`
+(every frame different) and tx0 with no media (null packets, PSI, PCR:
+consecutive PLFRAMEs nearly identical, which the RX core's frame sync can
+lock on falsely, see below); then tx0's pilots switched while locked, the
+time from tx0 on air again:
+
+| | this scan | the previous rule |
+|---|---|---|
+| PRBS, start: median / mean / max (36 starts) | 0.45 / 0.61 / 1.87 s | 0.55 / 0.68 / 1.87 s |
+| null packets, start: median / mean / max | 1.05 / 1.47 / 7.6 s (36), 1 over 5 s | 2.5 / 6.0 / 29.3 s (27), 11 over 5 s |
+| null packets, pilots switched while locked: median / max (9) | 0.90 / 2.5 s | 6.6 / 14.7 s |
+
+With PRBS (s, this scan): qpsk2/3 0.24, qpsk1/4 0.25-0.44, qpsk1/4 pilots
+0.64-0.84, qpsk1/2 0.44, qpsk1/2 pilots 0.85-1.25, qpsk3/4 0.25-0.45,
+qpsk3/4 pilots 0.65-0.85, qpsk9/10 0.44, qpsk9/10 pilots 0.64-1.87. At
+333 kS/s with null packets: 1.8-4.1 s, twice 14 and 22 s (runs of up to 6
+false acquisitions in a row). The false acquisitions come from the core,
+not the scan: with a fixed MODCOD rx0 locked within 0.25 s in 10 of 10
+starts on qpsk9/10 pilots from `plutosat tx -i prbs`, but from tx0's
+null packets in 1-20 s (once not within 30 s); qpsk2/3 without pilots
+locked within 0.3 s from either. (The previous rule, `pls_count` equal
+decodes in a row and the early move on failed frames for hints too,
+dropped the right hint in those starts and found it only in the next
+pass; earlier measurements on core 1.2 at 500 kS/s: qpsk1/4 pilots
+1.5-1.6 s, qpsk9/10 pilots 1.5-1.7 s, qpsk2/3 0.2-0.5 s.)
 
 `scan.pls: false`, or a core < 1.2, gives the 22-hypothesis scan above.
 
@@ -1768,7 +1811,38 @@ controller:
 
 ### 7.7 Measured on the board
 
-pluto2 (2026-11-04), dvbs2_tx core 0x0001_0001 (TX CIC), dvbs2_rx
+**Protocol 1.4** (pluto2, 2026-11-04; dvbs2_tx core 0x0001_0001, dvbs2_rx
+0x0001_0300; AD9363 digital loopback; QPSK 2/3, `offset_hz` 1.25 MHz on
+tx0 and rx0; `examples/txclient.rs` through an SSH tunnel, round trip 15
+ms; the received TS captured from rx0's UDP output on the board):
+
+| | 1 MS/s | 333 kS/s | 125 kS/s | 33 kS/s (32967) |
+|---|---|---|---|---|
+| stream (H.265 + Opus, looped) | 960x540 25 fps 950 k + 32 k / 20 ms | 640x360 20 fps 300 k + 24 k / 40 ms | 426x240 15 fps 100 k + 16 k / 60 ms | 320x180 8 fps 20 k + 8 k / 60 ms |
+| on air | 40 s | 40 s | 40 s | 75 s |
+| rx0 video AUs, byte-identical to the sent ones | 999 of 999 | 800 of 800 | 600 of 600 | 546 of 546 |
+| `delay_ms` / `queue_max_ms` (= the plan, 7.4) | 363.7 / 465 | 667.0 / 595 | 1388.8 / 920 | 4864.8 / 2371 |
+| `late_aus` / `late_video` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| video dropped / skipped | 0 / 0 | 0 / 0 | 0 / 0 | 1 / 31 (the 20 kbit/s stream is above the 1.4 target, 16.6 kbit/s) |
+| uplink -> rx0 video, median / p90 / max | 168 / 211 / 272 ms | 426 / 515 / 674 ms | 1029 / 1225 / 1387 ms | 4412 / 5140 / 5669 ms |
+| `daemon_to_air_ms` (queue wait + air wait + half a frame) | 117 (36 + 65 + 16) | 344 (101 + 194 + 49) | 856 (211 + 515 + 130) | 3270 (842 + 1936 + 493) |
+| received TS: PAT / PMT gap, max (interval) | 97.8 / 99.0 ms (100) | 204.7 / 204.7 ms (204.7) | 491.4 / 491.4 ms (500) | 483.0 / 483.0 ms (500) |
+| SDT / PCR gap, max | 99.0 / 29.6 ms | 204.7 / 27.3 ms | 982.8 / 27.3 ms | 1863 / 103.5 ms |
+| PAT gap by arrival at the UDP output, max | 132 ms | 295 ms | 525 ms | 990 ms |
+| continuity errors, data / dummy PLFRAMEs, DAC underruns | 0, 1275 / 3 / 3 | 0, 425 / 1 / 2 | 0, 160 / 1 / 3 | 0, 78 / 1 / 3 |
+
+The gaps are in TS time (packets x 188 x 8 / TS capacity, nulls
+included; the TS arrived complete); by arrival they also contain the
+PLFRAME granularity of the receiver (1 s at 33 kS/s). `late_aus` stays 0
+at every rate (1.3 at 1 MS/s, delay 220 ms: 2 late). `loopback` was
+`"digital"` in `tx.status`, `tx.status.radio` and `/api/radio` while armed
+and on air (and in the 1 Hz `tx.status` while off). While armed
+(`--arm-only`, with heartbeats) `arm_expires_in_s` counted down 119.0,
+117.9, ... 113.5 over 6.7 s (`arm_timeout_s` 120) and was null after
+`tx.off`; without heartbeats tx0 went off between 2.3 and 3.4 s after arming
+(`heartbeat_s` 3).
+
+**Protocol 1.3** (the M5 run): pluto2 (2026-11-04), dvbs2_tx core 0x0001_0001 (TX CIC), dvbs2_rx
 0x0001_0200, AD9363 digital loopback (debugfs `loopback` = 1): the
 daemon transmits on tx0 and receives the same signal on rx0 (`offset_hz`
 1.25 MHz on both, QPSK 2/3, callsign M5TEST). The client
@@ -1930,3 +2004,13 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     the configured one), `fft_len_config`; reduced spectra (`bins` < N)
     carry the centre of their bins (2, "Spectrum"); config
     `hardware.sim_fft` (5).
+  * MODCOD "auto" with the PLS decoder (4): hints by the reconfiguring
+    rule of `dvbs2-rx --detect` (one decode instead of `pls_count` equal
+    ones), decodes of the loaded code confirm it (no early move on failed
+    frames, up to 3 dwells), unconfirmed hints tried again (up to 8 times
+    per pass), the pilots flipped while lost; event `locked again: ...`;
+    `scan.pls_count` now counts decodes of the loaded code (codes this
+    receiver cannot decode: 2 x `pls_count` equal ones). Measured on RX
+    core 1.3 at 1 MS/s: start to lock median 0.45 s (was 0.55 s), from
+    a null-packet TS 1.05 s (was 2.5 s, up to 29 s), a switch of the
+    transmitter's pilots 0.9 s (was 6.6 s).

@@ -17,9 +17,10 @@
 //! at least the scan's dwell) to be confirmed, a confirmed hypothesis
 //! [`CONFIRMED_DWELLS`] dwells, less when the confirming decodes stop for
 //! a PLS dwell. A hint that does not lock goes back to the hypothesis it
-//! interrupted; unconfirmed (on RX core 1.3 about half the restarts with
-//! the right code go wrong: frame sync locked, every frame failing, no
-//! header decoded) it may be tried again, up to [`HINT_TRIES`] times per
+//! interrupted; unconfirmed (with nearly identical frames, e.g. a TS of
+//! null packets, about half the restarts of RX core 1.3 with the right code
+//! go wrong: frame sync locked, every frame failing, no header decoded) it
+//! may be tried again, up to [`HINT_TRIES`] times per
 //! pass; confirmed but not decoding (a misread code) not in this pass.
 //! The ordinary scan keeps running underneath (it also sets the pilots the
 //! frame sync needs):
@@ -623,8 +624,8 @@ mod tests {
 
     #[test]
     fn pls_hint_retried_after_bad_acquisitions() {
-        // on the board (RX core 1.3) about half the restarts with the right
-        // MODCOD / pilots go wrong: the frame sync locks at once, every frame
+        // on the board (RX core 1.3, a TS of null packets) about half the
+        // restarts with the right MODCOD / pilots go wrong: the frame sync locks at once, every frame
         // fails and the PLS decoder finds no header, for seconds. Here the
         // first 4 loads of the transmitted code do; the hint comes back from
         // the next hypothesis with the right pilots and is tried again
