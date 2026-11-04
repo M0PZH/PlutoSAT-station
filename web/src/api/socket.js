@@ -26,10 +26,14 @@ export class Backoff {
 /**
  * Reference-counted stream subscriptions. `diff()` gives what to send to
  * reach the wanted set from what the server has; `all()` what to send after
- * a reconnect. Pure, for the tests.
+ * a reconnect. Spectrum options (api.md 3.2: bins, format) are kept per
+ * stream (`{spectrum: {...}, 'nb.spectrum': {...}}`); each stream with
+ * options gets its own `subscribe` (the options apply to the spectrum
+ * streams named in the same request), re-sent when they change. Pure, for
+ * the tests.
  */
 export class Subscriptions {
-  constructor() { this.counts = new Map(); this.options = {}; this.sent = new Set(); this.sentOptions = '{}'; }
+  constructor() { this.counts = new Map(); this.options = {}; this.sent = new Set(); this.sentOptions = new Map(); }
 
   add(streams, options) {
     for (const s of streams) this.counts.set(s, (this.counts.get(s) || 0) + 1);
@@ -54,26 +58,27 @@ export class Subscriptions {
     const want = new Set(this.wanted(available));
     const sub = [...want].filter((s) => !this.sent.has(s));
     const unsub = [...this.sent].filter((s) => !want.has(s));
-    const opts = JSON.stringify(this.options);
     const msgs = [];
-    // re-sending a subscribe with new options changes them (api.md 3.2)
-    const optChanged = opts !== this.sentOptions && want.has('spectrum') && !sub.includes('spectrum');
-    if (optChanged) sub.push('spectrum');
-    if (sub.length) msgs.push({ type: 'subscribe', streams: sub.sort(), ...this._optsFor(sub) });
+    const plain = [];
+    const withOpts = [];
+    for (const s of want) {
+      const o = this.options[s];
+      const json = o ? JSON.stringify(o) : null;
+      // re-sending a subscribe with new options changes them (api.md 3.2)
+      if (json && (sub.includes(s) || this.sentOptions.get(s) !== json)) withOpts.push(s);
+      else if (sub.includes(s)) plain.push(s);
+      if (json) this.sentOptions.set(s, json); else this.sentOptions.delete(s);
+    }
+    if (plain.length) msgs.push({ type: 'subscribe', streams: plain.sort() });
+    for (const s of withOpts.sort()) msgs.push({ type: 'subscribe', streams: [s], spectrum: this.options[s] });
     if (unsub.length) msgs.push({ type: 'unsubscribe', streams: unsub.sort() });
+    for (const s of unsub) this.sentOptions.delete(s);
     this.sent = want;
-    this.sentOptions = opts;
     return msgs;
   }
 
-  _optsFor(streams) {
-    const o = {};
-    for (const [k, v] of Object.entries(this.options)) if (streams.includes(k)) o[k] = v;
-    return o;
-  }
-
   /** After a reconnect the server has nothing. */
-  lost() { this.sent = new Set(); this.sentOptions = '{}'; }
+  lost() { this.sent = new Set(); this.sentOptions = new Map(); }
 }
 
 export class Socket extends EventTarget {
@@ -217,6 +222,7 @@ export class Socket extends EventTarget {
     let f;
     try { f = parseFrame(data); } catch (err) { this.stats.badFrames++; return; }
     if (f.unknown) return;
+    f.at = performance.now() / 1000;      // arrival (the audio jitter buffers measure against it)
     f.gap = this.seq.check(f);
     this.stats.gaps += f.gap;
     this.dispatchEvent(new CustomEvent('frame', { detail: f }));
