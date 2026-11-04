@@ -293,8 +293,9 @@ async fn narrowband_sessions_end_to_end() {
     assert!(ov.len() >= 110, "overview ~30 fps: {}", ov.len());
     assert!(zoom.len() >= 42, "zoom ~11.7 fps (ARM): {}", zoom.len());
     assert!(wide.len() >= 110, "wideband ~30 fps: {}", wide.len());
-    assert!((ov[0].1 - 739.75e6).abs() < 1.0 && (ov[0].2 - 4.0 * 146.484375).abs() < 1e-6, "{:?}", ov[0]);
-    assert!((zoom[0].1 - nb.centre(0)).abs() < 1.0 && (zoom[0].2 - 4.0 * 48e3 / 4096.0).abs() < 1e-6, "{:?}", zoom[0]);
+    // 1024 of 4096 bins: each the max of 4, the centre 1.5 full bins up (bin k at centre + (k - 512) x 4 bins)
+    assert!((ov[0].1 - (739.75e6 + 1.5 * 146.484375)).abs() < 1.0 && (ov[0].2 - 4.0 * 146.484375).abs() < 1e-6, "{:?}", ov[0]);
+    assert!((zoom[0].1 - (nb.centre(0) + 1.5 * 48e3 / 4096.0)).abs() < 1.0 && (zoom[0].2 - 4.0 * 48e3 / 4096.0).abs() < 1e-6, "{:?}", zoom[0]);
     let (_, sp) = http(addr, "GET", "/api/spectrum", None).await;
     let srcs = sp["sources"].as_array().unwrap();
     eprintln!("FFT sources: {}", serde_json::to_string(srcs).unwrap());

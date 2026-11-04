@@ -298,8 +298,10 @@ pub fn spectrum(
         ts: time_us,
     }
     .write(&mut v);
-    // the reduced bins keep the centre: bin j covers k full-resolution bins
-    v.extend_from_slice(&centre_hz.to_le_bytes());
+    // bin j covers the k full-resolution bins jk .. jk + k - 1: centred
+    // (k - 1) / 2 full bins above bin jk, so that bin j stays at
+    // centre + (j - bins / 2) x the reduced bin width
+    v.extend_from_slice(&(centre_hz + (k as f64 - 1.0) / 2.0 * bin_hz).to_le_bytes());
     v.extend_from_slice(&(bin_hz * k as f64).to_le_bytes());
     let (off, step) = match fmt {
         SpecFormat::F32 => (0.0f32, 1.0f32),
@@ -349,6 +351,8 @@ mod tests {
         let s = spectrum(0, 1, 2, 1e9, 10.0, 4, 0, &db, 4, SpecFormat::U8);
         assert_eq!(s.len(), 56 + 4);
         assert_eq!(f64::from_le_bytes(s[32..40].try_into().unwrap()), 40.0);
+        // 4 bins of 4: bin j at centre + (j - 2) x 40 Hz; its full bins 4j..4j+3 at centre + (4j + 1.5 - 8) x 10 Hz
+        assert_eq!(f64::from_le_bytes(s[24..32].try_into().unwrap()), 1e9 + 15.0);
         assert_eq!(s[56], ((-97.0 + 140.0) / 0.5) as u8);
         let s = spectrum(0, 1, 2, 1e9, 10.0, 4, 0, &db, 4096, SpecFormat::F32);
         assert_eq!(Header::parse(&s).unwrap().extra, 16);

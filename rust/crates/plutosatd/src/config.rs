@@ -879,6 +879,9 @@ pub struct HwCfg {
     pub sim_sym_rate: f64,
     pub sim_offset_hz: f64,
     pub sim_esn0_db: f64,
+    /// sim: the FFT core's version, "1.1" (512..4096 points) or "1.0"
+    /// (4096 only).
+    pub sim_fft: String,
 }
 
 impl Default for HwCfg {
@@ -891,6 +894,7 @@ impl Default for HwCfg {
             sim_sym_rate: 333e3,
             sim_offset_hz: 0.0,
             sim_esn0_db: 8.0,
+            sim_fft: "1.1".into(),
         }
     }
 }

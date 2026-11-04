@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseFrame, buildFrame, spectrumRange, SeqTracker, KIND, FLAG, FrameError } from '../../src/api/frames.js';
+import { parseFrame, buildFrame, spectrumRange, requestBins, SeqTracker, KIND, FLAG, FrameError } from '../../src/api/frames.js';
 
 test('video AU: header fields, PTS/DTS, payload view', () => {
   const payload = new Uint8Array([0, 0, 0, 1, 0x65, 1, 2, 3]);
@@ -87,6 +87,29 @@ test('spectrum f32 and u8', () => {
 
   const g = parseFrame(buildFrame({ kind: KIND.SPECTRUM, format: 2, offsetDb: -140, stepDb: 0.5, payload: new Uint8Array([0, 1, 255]) }));
   assert.deepEqual([...g.db], [-140, -139.5, -12.5]);
+});
+
+test('spectrum at N != 4096: the bin count and range come from the message (FFT core 1.1: 512..4096)', () => {
+  for (const [n, fs] of [[512, 12e6], [1024, 12e6], [2048, 600e3], [4096, 600e3]]) {
+    const payload = new Uint8Array(n).map((_, i) => i % 256);
+    const f = parseFrame(buildFrame({ kind: KIND.SPECTRUM, source: n === 2048 ? 20 : 0, format: 2, centreHz: 744.5e6, binHz: fs / n, offsetDb: -140, stepDb: 0.5, payload }));
+    assert.equal(f.bins, n);
+    assert.equal(f.db.length, n);
+    assert.equal(f.db[1], -139.5);
+    const r = spectrumRange(f);
+    assert.equal(r.spanHz, fs, `${n} bins span fs`);
+    assert.equal(r.startHz, 744.5e6 - fs / 2 - fs / n / 2);
+  }
+  // a u8 message shorter than its bin count is refused, not drawn
+  assert.throws(() => parseFrame(buildFrame({ kind: KIND.SPECTRUM, format: 2, payload: new Uint8Array(100) }).slice(0, 56 + 50)), FrameError);
+  // what to ask for: the view's need, at most the source's N
+  assert.equal(requestBins(2048, 4096), 2048);
+  assert.equal(requestBins(2048, 1024), 1024);
+  assert.equal(requestBins(4096, 2048), 2048);
+  assert.equal(requestBins(1024, undefined), 1024, 'an older daemon: 4096');
+  assert.equal(requestBins(1024, 512), 512);
+  assert.equal(requestBins(1500, 4096), 2048, 'a power of two');
+  assert.equal(requestBins(100, 4096), 512);
 });
 
 test('spectrum range: bin k centred at centre + (k - N/2) * bin', () => {

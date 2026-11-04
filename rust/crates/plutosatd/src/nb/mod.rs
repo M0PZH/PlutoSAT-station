@@ -106,6 +106,9 @@ pub struct NbShared {
     sessions_sig: Mutex<String>,
     /// The background FT8 / FT4 decoder (set by [`crate::ft8d::Ft8d::new`]).
     pub ft8: Mutex<Option<Arc<crate::ft8d::Link>>>,
+    /// Transform lengths the FFT computes (set by the spectrum thread; a
+    /// 1.0 core: 4096 only).
+    pub fft_lens: Mutex<&'static [u32]>,
 }
 
 impl NbShared {
@@ -114,8 +117,15 @@ impl NbShared {
         self.fft.lock().unwrap().clone()
     }
 
+    /// The overview's transform length in use: the configured one if the
+    /// FFT computes it, else the largest below (a 1.0 core: 4096).
+    pub fn fft_len(&self) -> u32 {
+        crate::spectrum::fit_len(self.cfg.lock().unwrap().fft_len, *self.fft_lens.lock().unwrap())
+    }
+
     /// The overview / NB configuration object (`GET /api/nb`, `nb.config`).
     pub fn config_json(&self) -> Value {
+        let n = self.fft_len();
         let c = self.cfg.lock().unwrap().clone();
         let r = self.radio.lock().unwrap().clone();
         let a = self.alloc.lock().unwrap().clone();
@@ -132,8 +142,10 @@ impl NbShared {
             "downlink_centre_hz": c.centre_hz + r.lnb_lo_hz,
             "rate_hz": OVERVIEW_RATE,
             "span_hz": OVERVIEW_RATE,
-            "bins": c.fft_len,
-            "bin_hz": OVERVIEW_RATE / c.fft_len as f64,
+            "bins": n,
+            "bin_hz": OVERVIEW_RATE / n as f64,
+            "fft_len": n,
+            "fft_len_config": c.fft_len,
             "fps": c.fps,
             "vfo_min_hz": c.centre_hz - session::VFO_SPAN_HALF,
             "vfo_max_hz": c.centre_hz + session::VFO_SPAN_HALF,
@@ -244,6 +256,7 @@ impl Nb {
             next_id: AtomicU32::new(1),
             sessions_sig: Mutex::new(String::new()),
             ft8: Mutex::new(None),
+            fft_lens: Mutex::new(crate::spectrum::ALL_LENS),
         });
         let (tx, thread) = match factory.filter(|_| available) {
             Some(f) => {

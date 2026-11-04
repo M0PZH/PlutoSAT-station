@@ -17,6 +17,7 @@
     "e2e": "node test/e2e/e2e.mjs",
     "e2e:nb": "node test/e2e/nb.mjs",
     "e2e:tx": "node test/e2e/tx.mjs",
+    "e2e:spectrum": "node test/e2e/spectrum.mjs",
     "wasm": "node tools/build-ft8-wasm.mjs"
   },
   "dependencies": {

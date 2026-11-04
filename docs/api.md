@@ -248,7 +248,8 @@ included) goes to the destination while the slot runs and is locked.
 {
   "source": "rx0",          // the wideband view: "rx0" (the AD9363 channel 0 at 12 MS/s)
   "fps": 30,                // target frames per second, 1..60
-  "fft_len": 4096,          // transform length N of the wideband view: 512, 1024, 2048, 4096 (FFT core >= 1.1)
+  "fft_len": 4096,          // read-only: the transform length N in use (= bins; 1.4)
+  "fft_len_config": 4096,   // the configured N (PUT fft_len): 512, 1024, 2048, 4096; a 1.0 core uses 4096 (1.4)
   "navg": 23,               // read-only: spectra averaged per frame now (fps and the FFT time-sharing decide it)
   "bins": 4096,             // read-only: the N in use (a 1.0 core: always 4096)
   "bin_hz": 2929.6875,      // read-only
@@ -269,11 +270,17 @@ included) goes to the destination while the slot runs and is locked.
 }
 ```
 
-`PUT` takes `source`, `fps` and `fft_len`. The narrowband overview's
-length is `nb.fft_len` (section 6.1). A shorter N gives coarser bins
-(`bin_hz` = fs / N) and, for the same FFT time, a larger NAVG; the spectrum
-messages carry their bin count (section 3.4), clients must not assume
-4096.
+`PUT` takes `source`, `fps` and `fft_len` (the configured N, kept in
+`fft_len_config`; `fft_len` and `bins` report the N the FFT computes of it:
+the largest of `fft_lens` up to it, so 4096 on a 1.0 core). The narrowband
+overview's length is `nb.fft_len` (section 6.1). A shorter N gives coarser
+bins (`bin_hz` = fs / N) and, for the same FFT time, a larger NAVG; the
+spectrum messages carry their bin count (section 3.4), clients must not
+assume 4096. A `bins` option (3.2) above N gets N bins; below it, each
+sent bin is the maximum of N / bins adjacent ones and the message's
+centre is moved by (N / bins - 1) / 2 full bins (1.4; before: the
+reduced spectrum sat that much low), so bin k is always centred at
+centre + (k - bins / 2) x `bin_hz` of the message.
 
 **Readout.** With FFT core >= 1.1 (and `spectrum.dma`, default true, in
 the config file) the core streams each result (16-byte header + 4 N
@@ -915,6 +922,7 @@ stall_s = 30
 [hardware]
 mode = "board"                # "board" or "sim" (simulated cores, for front-end development on a PC)
 # sim_ts = "/path/to/file.ts" # sim: TS played through the simulated receiver
+# sim_fft = "1.1"             # sim: the FFT core: "1.1" (512..4096 points) or "1.0" (4096 only)
 ```
 
 `plutosatd --sim` runs the whole daemon against simulated hardware on a
@@ -1034,6 +1042,7 @@ sessions and statistics:
   "source": "rx1", "centre_hz": 739750000, "offset_hz": -4750000, "rx_lo_hz": 744500000,
   "lnb_lo_hz": 9750000000, "downlink_centre_hz": 10489750000,
   "rate_hz": 600000, "span_hz": 600000, "bins": 4096, "bin_hz": 146.484375, "fps": 30,
+  "fft_len": 4096, "fft_len_config": 4096,   // 1.4: the overview's N in use, the configured one
   "vfo_min_hz": 739450000, "vfo_max_hz": 740050000,
   "channels": 4, "channels_free": 2, "channel_rate_hz": 48000,
   "zoom": {"rate_hz": 48000, "bins": 4096, "bin_hz": 11.71875, "fps": 11.7, "computed": "arm"},
@@ -1064,7 +1073,8 @@ demodulation, zooms; per session its share.)
 5.7 MHz, else `400`), `source` (`"rx0"` / `"rx1"`: all narrowband
 channels restart on the new input, the sessions keep running with a gap),
 `fps`, `fft_len` (the overview's N, 512..4096: `bins` / `bin_hz` follow;
-1.3), `zoom_fps`, `smeter_cal_db` (1.2). Returns the object above; every client gets `nb.config`.
+1.3; the object's `fft_len` / `bins` are the N in use, `fft_len_config` the
+configured one, which differ on a 1.0 FFT core: 1.4), `zoom_fps`, `smeter_cal_db` (1.2). Returns the object above; every client gets `nb.config`.
 
 `GET /api/nb/sessions` (user): all sessions (everyone may see where the
 others listen). `POST /api/nb/sessions` (user):
@@ -1914,3 +1924,9 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     (1 MS/s: 220 -> 364 ms); `late_aus` counted exactly by the muxer
     (7.4);
   * 7.4: browser encoders at very low symbol rates (frame-rate thinning);
+  * spectrum: `GET /api/spectrum` / `spectrum.config` `fft_len` (in use)
+    and `fft_len_config`; `nb.config` / `GET /api/nb` `bins`, `bin_hz`,
+    `fft_len` report the overview's N in use (a 1.0 FFT core: 4096, was
+    the configured one), `fft_len_config`; reduced spectra (`bins` < N)
+    carry the centre of their bins (2, "Spectrum"); config
+    `hardware.sim_fft` (5).

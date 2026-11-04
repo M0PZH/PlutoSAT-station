@@ -183,6 +183,20 @@ export function spectrumRange(f, shiftHz = 0) {
 }
 
 /**
+ * The spectrum `bins` option to ask for (api.md 3.2: 512 .. 4096, powers
+ * of two): what the view needs, at most the source's transform length
+ * (`GET /api/spectrum` / `nb.config` `bins`; 512..4096 since protocol 1.3,
+ * unknown: 4096). The server sends min(requested, N) bins anyway; the
+ * frames always carry their own count, which is what the views use.
+ */
+export function requestBins(want, sourceBins) {
+  const n = sourceBins >= 512 && sourceBins <= 4096 ? sourceBins : 4096;
+  let b = 512;
+  while (b < want && b < n) b *= 2;
+  return Math.min(b, n);
+}
+
+/**
  * Per-stream sequence tracking. `check(f)` returns the number of messages
  * missed before f (0 = none) and remembers f.seq. The first message of a
  * stream (or after reset) never counts as a gap.

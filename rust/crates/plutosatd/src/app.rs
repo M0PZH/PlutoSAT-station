@@ -111,7 +111,17 @@ impl Hardware {
             t
         };
         let nb = FakeNbiq::new(Band::qo100(cfg.radio.lnb_lo_hz), cfg.radio.rx_lo_hz, cfg.radio.adc_rate_hz);
-        Ok(Self::with_fakes(FakeRxDevice::new(sig), nb))
+        let mut hw = Self::with_fakes(FakeRxDevice::new(sig), nb.clone());
+        match h.sim_fft.as_str() {
+            "1.1" => {}
+            "1.0" => {
+                let mut f = SimFft::new(Some(nb));
+                f.lens = crate::spectrum::LENS_1_0;
+                hw.spectrum = Box::new(f);
+            }
+            v => return Err(format!("hardware.sim_fft '{v}' (\"1.1\" or \"1.0\")")),
+        }
+        Ok(hw)
     }
 
     /// Simulated hardware around a given fake receiver (and the simulated

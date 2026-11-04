@@ -5,7 +5,7 @@
 // the clicked signal lands at the mode's pitch (USB: dial = click - 1 kHz,
 // LSB: + 1 kHz, CW: the carrier itself).
 import { Panadapter, bandplans } from 'hamui';
-import { spectrumRange } from '../../api/frames.js';
+import { spectrumRange, requestBins } from '../../api/frames.js';
 import { dialForClick, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { formatMHz } from '../../freq.js';
 import { el } from '../util.js';
@@ -53,15 +53,18 @@ export default {
     });
     host.psPan = pan;      // for the e2e test (view geometry)
 
-    // 4096 bins = 146 Hz each; fewer on small screens (the server keeps the max of adjacent bins)
-    const bins = () => (host.clientWidth * (devicePixelRatio || 1) > 1800 ? 4096 : 2048);
+    // 4096 bins = 146 Hz each; fewer on small screens (the server keeps the
+    // max of adjacent bins), at most the overview's transform length
+    // (nb.config bins, 512..4096); the frames carry their own bin count
+    const bins = () => requestBins(host.clientWidth * (devicePixelRatio || 1) > 1800 ? 4096 : 2048, store.state.nbConfig?.bins);
     let curBins = bins();
     const want = (b) => station.want(['nb.spectrum'], { 'nb.spectrum': { bins: b, format: 'u8' } });
     let release = want(curBins);
-    const ro = new ResizeObserver(() => {
+    const rewant = () => {
       const b = bins();
       if (b !== curBins) { curBins = b; release(); release = want(b); }
-    });
+    };
+    const ro = new ResizeObserver(rewant);
     ro.observe(host);
 
     let frames = 0, fpsAt = performance.now(), fps = 0;
@@ -111,7 +114,7 @@ export default {
     });
 
     offs.push(store.watch(['nbWant', 'nbSession', 'nbTable', 'lnbLo', 'ft8Selected', 'client'], sync));
-    offs.push(store.watch(['nbConfig'], () => status()));
+    offs.push(store.watch(['nbConfig'], () => { status(); rewant(); }));
     sync();
     return {
       update(n) {

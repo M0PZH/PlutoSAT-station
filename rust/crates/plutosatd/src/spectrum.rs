@@ -108,9 +108,14 @@ pub trait SpectrumSource: Send {
     }
     /// Transform lengths it computes.
     fn lengths(&self) -> &'static [u32] {
-        &[512, 1024, 2048, 4096]
+        ALL_LENS
     }
 }
+
+/// The transform lengths of an FFT core >= 1.1.
+pub const ALL_LENS: &[u32] = &[512, 1024, 2048, 4096];
+/// A 1.0 core: 4096 only.
+pub const LENS_1_0: &[u32] = &[4096];
 
 // ------------------------------------------------------------------ PL FFT
 
@@ -472,9 +477,9 @@ impl<R: RegIo + Send + 'static, D: RegIo + Send + 'static, B: RegIo + Send + 'st
 
     fn lengths(&self) -> &'static [u32] {
         if self.run_time_len() {
-            &[512, 1024, 2048, 4096]
+            ALL_LENS
         } else {
-            &[4096]
+            LENS_1_0
         }
     }
 
@@ -682,11 +687,13 @@ pub struct SimFft {
     pub nbiq: Option<FakeNbiq>,
     fft: Fft,
     win: Vec<f32>,
+    /// The lengths it offers ([`LENS_1_0`]: as an FFT core 1.0).
+    pub lens: &'static [u32],
 }
 
 impl SimFft {
     pub fn new(nbiq: Option<FakeNbiq>) -> SimFft {
-        SimFft { wide: SimSpectrum::default(), nbiq, fft: Fft::new(4096), win: blackman_harris(4096) }
+        SimFft { wide: SimSpectrum::default(), nbiq, fft: Fft::new(4096), win: blackman_harris(4096), lens: ALL_LENS }
     }
 
     /// The transform and window for N points.
@@ -739,6 +746,10 @@ impl SpectrumSource for SimFft {
     }
 
     fn idle(&mut self) {}
+
+    fn lengths(&self) -> &'static [u32] {
+        self.lens
+    }
 }
 
 // ------------------------------------------------------------------ thread
@@ -757,6 +768,10 @@ pub struct SpectrumInfo {
     pub source: String,
     pub fps: f64,
     pub navg: u16,
+    /// The transform length in use (= `bins`) and the configured one (a
+    /// 1.0 core computes 4096 only).
+    pub fft_len: u32,
+    pub fft_len_config: u32,
     pub bins: usize,
     pub bin_hz: f64,
     pub centre_hz: f64,
@@ -801,12 +816,17 @@ impl Spectrum {
         nb: Option<Arc<NbShared>>,
     ) -> Spectrum {
         src.idle();
+        if let Some(nb) = &nb {
+            *nb.fft_lens.lock().unwrap() = src.lengths();
+        }
         let wide = Wide { fps: cfg.fps, n: fit_len(cfg.fft_len, src.lengths()), fs, centre_hz };
         let navg = Scheduler::navg_for(&wide.demand(), 1);
         let info = Arc::new(Mutex::new(SpectrumInfo {
             source: "rx0".into(),
             fps: wide.fps,
             navg: navg as u16,
+            fft_len: wide.n,
+            fft_len_config: cfg.fft_len,
             bins: wide.n as usize,
             bin_hz: fs / wide.n as f64,
             centre_hz,
@@ -973,6 +993,8 @@ fn spectrum_thread(
                     wide = Wide { fps, n: fit_len(n, src.lengths()), fs, centre_hz };
                     let mut i = info.lock().unwrap();
                     i.fps = fps;
+                    i.fft_len = wide.n;
+                    i.fft_len_config = n;
                     i.bins = wide.n as usize;
                     i.bin_hz = fs / wide.n as f64;
                     i.centre_hz = centre_hz;

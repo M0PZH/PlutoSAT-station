@@ -317,10 +317,17 @@ async fn spectrum_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body
         c.radio.clone()
     };
     app.spectrum.configure(&new, radio.adc_rate_hz, radio.rx_lo_hz);
-    // the thread applies it; report what was asked for
-    let mut v = info_json(&app.spectrum.info.lock().unwrap());
+    // the thread applies it; report what was asked for (the length: what
+    // the FFT computes of it)
+    let (mut v, n) = {
+        let i = app.spectrum.info.lock().unwrap();
+        (info_json(&i), crate::spectrum::fit_len(new.fft_len, i.fft_lens))
+    };
     v["fps"] = json!(new.fps);
-    v["fft_len"] = json!(new.fft_len);
+    v["fft_len"] = json!(n);
+    v["fft_len_config"] = json!(new.fft_len);
+    v["bins"] = json!(n);
+    v["bin_hz"] = json!(radio.adc_rate_hz / n as f64);
     v.as_object_mut().unwrap().remove("type");
     ok(v)
 }

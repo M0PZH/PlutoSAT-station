@@ -3,7 +3,7 @@
 // (frequency and symbol rate); clicking the spectrum moves the slot's
 // frequency and keeps its symbol rate.
 import { Panadapter, bandplans } from 'hamui';
-import { spectrumRange } from '../../api/frames.js';
+import { spectrumRange, requestBins } from '../../api/frames.js';
 import { offsetFor, downlinkOfSlot, checkSymRate, formatSymRate, formatMHz } from '../../freq.js';
 import { el, showError, slotKeys } from '../util.js';
 
@@ -45,14 +45,19 @@ export default {
       label: 'Wideband spectrum',
     });
 
-    // spectrum frames: fewer bins on small screens (the server takes the max of adjacent bins)
-    const bins = () => (host.clientWidth * (devicePixelRatio || 1) > 1600 ? 2048 : 1024);
+    host.psPan = pan;      // for the e2e test (view geometry, bins)
+
+    // spectrum frames: fewer bins on small screens (the server takes the max
+    // of adjacent bins), at most the transform length (512..4096); every
+    // frame carries its own bin count and range, which is what is drawn
+    const bins = () => requestBins(host.clientWidth * (devicePixelRatio || 1) > 1600 ? 2048 : 1024, store.state.spectrumCfg?.bins);
     let curBins = bins();
     let release = station.want(['spectrum'], { spectrum: { bins: curBins, format: 'u8' } });
-    const ro = new ResizeObserver(() => {
+    const rewant = () => {
       const b = bins();
       if (b !== curBins) { curBins = b; release(); release = station.want(['spectrum'], { spectrum: { bins: b, format: 'u8' } }); }
-    });
+    };
+    const ro = new ResizeObserver(rewant);
     ro.observe(host);
 
     let flagsShown = '';
@@ -117,6 +122,7 @@ export default {
       offSpec,
       // (the data range follows the frames: each carries its centre and bin width)
       store.watch(['slot', 'rx0', 'rx1', 'radio', 'lnbLo'], sync),
+      store.watch(['spectrumCfg'], rewant),
     ];
     sync();
     return {
