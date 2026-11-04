@@ -156,6 +156,10 @@ try {
       check('A/V offset still within one frame', st2.sync.avOffsetMs != null && Math.abs(st2.sync.avOffsetMs) <= 45, `${st2.sync.avOffsetMs?.toFixed(1)} ms`);
       check('net→screen latency bounded', st.latency.video != null && st.latency.video < 800, `${st.latency.video?.toFixed(0)} ms`);
       check('sound chip gone once audio runs', !(await page.$(chip)));
+      check('mute and volume enabled (the stream has sound)', await page.evaluate(() => {
+        const bar = document.querySelector('.hd-card[data-type="datv-video"] .ham-video-bar');
+        return [...bar.querySelectorAll('button[aria-label="Mute"], input[type=range]')].every((c) => !c.disabled);
+      }));
       check('level meter moves', await waitFor(page, () => parseFloat(document.querySelector('.hd-card[data-type="datv-video"] .ham-video-level i')?.style.width) > 0, null, 5000));
       // mute (the panel's button): gain 0, the audio stays the clock; unmute restores the volume
       const muteBtn = '.hd-card[data-type="datv-video"] .ham-video-bar button[aria-label="Mute"]';
@@ -168,6 +172,18 @@ try {
     }
     await page.click('.hd-card[data-type="datv-video"] .ham-video-bar button:has-text("Stats")');
     await sleep(1200);
+    check('stats overlay bottom right, clear of the title', await page.evaluate(() => {
+      const card = document.querySelector('.hd-card[data-type="datv-video"]');
+      const st = card.querySelector('.ham-video-stats'), title = card.querySelector('.ham-video-title');
+      if (!st || st.hidden || st.dataset.pos !== 'bottom-right') return false;
+      // the title bar spans the stage; its text is in the child spans
+      const a = st.getBoundingClientRect(), stage = card.querySelector('.ham-video-stage').getBoundingClientRect();
+      const clear = title.hidden || [...title.children].every((c) => {
+        const b = c.getBoundingClientRect();
+        return a.top >= b.bottom || a.bottom <= b.top || a.left >= b.right || a.right <= b.left;
+      });
+      return clear && stage.bottom - a.bottom < 20;
+    }));
     await shot(page, 'desktop-locked');
 
     // 2. the sim plays its TS file in a loop: at the wrap the PTS jumps back
@@ -186,6 +202,15 @@ try {
     await sleep(4000);
     const st = await page.evaluate(() => window.plutosat.players.get(0)?.stats());
     console.log(`audio without video: state ${st?.audio.state} (${st?.audio.message}) clock ${st?.sync.clock} fill ${st?.audio.fill} underruns ${st?.audio.underruns}`);
+    if (st?.audio.state === 'unsupported') {
+      // the audio codec cannot be decoded here: mute and volume disabled, the reason as their tooltip
+      const c = await page.evaluate(() => {
+        const bar = document.querySelector('.hd-card[data-type="datv-video"] .ham-video-bar');
+        const b = bar.querySelector('button[aria-label="Mute"], button[aria-label="Unmute"]'), v = bar.querySelector('input[type=range]');
+        return { disabled: !!b?.disabled && !!v?.disabled, title: b?.title ?? '' };
+      });
+      check('no playable sound: mute and volume disabled with the reason', c.disabled && /audio/i.test(c.title), c.title);
+    }
     await sleep(1500);
     await shot(page, 'desktop-unsupported');
   }

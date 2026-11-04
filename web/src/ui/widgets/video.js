@@ -27,7 +27,8 @@ export default {
     const n = store.state.slot;
     const box = el('div', { class: 'ps-video' });
     ctx.el.append(box);
-    const vp = new VideoPanel(box, { label: `Video, receive slot ${n}`, aspect: 'fill' });
+    // stats bottom right: at the top they cover the title row in narrow cards
+    const vp = new VideoPanel(box, { label: `Video, receive slot ${n}`, aspect: 'fill', statsPosition: 'bottom-right' });
     const player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: o.audioTarget / 1000 });
     vp.showStats(o.stats);
     station.players.set(n, player);      // for the console and the e2e test
@@ -61,6 +62,7 @@ export default {
     ];
     if (store.state[`media${n}`]) player.setMedia(store.state[`media${n}`]);
     let wasRunning = !!store.state[`rx${n}`]?.running;
+    let audioWhy = null;                 // what setAudioAvailable() was last given
 
     function update() {
       const s = store.state[`rx${n}`], status = store.state[`status${n}`], media = store.state[`media${n}`];
@@ -86,14 +88,10 @@ export default {
       // sound chip and the panel's audio controls
       const aState = st.audio.state;
       const noSound = !a || aState === 'unsupported';
-      vp.setSoundBlocked(!noSound && !player.audioEnabled);
-      // VideoPanel has no setter for "this stream has no sound": disable its controls directly
+      // no sound in this stream: mute and volume disabled, with the reason as their tooltip
       const why = noSound ? (a ? st.audio.message : 'No audio in this service') : '';
-      for (const c of [vp.muteBtn, vp.volEl]) {
-        if (!c) continue;
-        c.disabled = noSound;
-        if (c.title !== why) c.title = why;
-      }
+      if (why !== audioWhy) { vp.setAudioAvailable(!noSound, why); audioWhy = why; }
+      vp.setSoundBlocked(!noSound && !player.audioEnabled);
       ctx.setStatus(aState === 'unsupported' && a ? st.audio.message : st.video.fps ? `${st.video.fps.toFixed(0)} fps` : '');
 
       const pong = station.socket.pong?.queue;
