@@ -190,6 +190,16 @@ impl TsSource {
         TsSource::File { data, pos: 0, rate_bps: rate, sent: 0, t_last: 0.0, t_off: 0.0 }
     }
 
+    /// A frame went by that the receiver did not decode (not in sync, still
+    /// acquiring, LDPC failed): what the transmitter had on air is gone, it
+    /// does not wait for the receiver (else the loop of `--sim` would delay
+    /// the downlink by everything sent before the receiver locked).
+    fn missed(&mut self) {
+        if let TsSource::Air(q) = self {
+            q.lock().unwrap().clear();
+        }
+    }
+
     /// The packet at media time `t` (s).
     fn next(&mut self, t: f64, out: &mut [u8; TS_LEN]) {
         match self {
@@ -382,9 +392,11 @@ impl State {
                     self.locked = false;
                     self.c.fs_lost += 1;
                 }
+                self.sig.ts.missed();
                 continue;
             }
             if self.k <= ACQ_FRAMES {
+                self.sig.ts.missed();
                 continue;
             }
             if !self.locked {
@@ -419,6 +431,7 @@ impl State {
         } else {
             self.c.ldpc_failed += 1;
             self.c.bch_failed += 1;
+            self.sig.ts.missed();
         }
         let h: u64 = kb as u64
             | (self.count as u64) << 16
