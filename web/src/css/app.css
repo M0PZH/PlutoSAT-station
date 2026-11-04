@@ -81,6 +81,6 @@ html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(
 .ps-events li[data-level="error"] { color: var(--ham-tx); }
 .ps-events .ps-empty { color: var(--ham-fg-faint); border: 0; }
 
-/* video card: HamUI's VideoPanel (hamui/css, aspect 'fill') fills the flush
+/* video card: HamUI's VideoPanel (hamui/css/video, aspect 'fill') fills the flush
    card body; the card already draws the frame, so the panel has none */
 .ps-video.ham-video { border: 0; border-radius: 0; }

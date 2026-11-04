@@ -1,5 +1,6 @@
 // Entry point: theme, session check, then the login page or the station.
-import 'hamui/css';
+import 'hamui/css';          // HamUI core styles (vite.config.js)
+import 'hamui/css/video';    // VideoPanel
 import 'hamui-dashboard/css';
 import './css/app.css';
 import { theme } from 'hamui';
