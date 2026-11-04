@@ -8,8 +8,9 @@
 //   node test/e2e/e2e.mjs --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots DIR
 //
 // Steps: login page, login, connection, tune away by the settings form (no
-// signal), tune back by clicking the spectrum (lock), sound on, video frames
-// decoded and shown, A/V offset and audio buffer, a slot restart (new
+// signal), tune back by clicking the spectrum (lock), sound on (the
+// VideoPanel chip), video frames decoded and shown, A/V offset and audio
+// buffer, level meter, mute / unmute, a slot restart (new
 // timeline) resyncs, admin login shows the radio panel, phone layout puts the
 // video first. Headless Chromium has no H.264 / H.265 / AAC decoders: use an
 // AV1 + Opus sim_ts (tools/make-test-ts.mjs) for the decode checks; with
@@ -130,8 +131,10 @@ try {
   // 1. the auto-started slot: lock, programme, sound on (a user gesture), video
   check('receiver locked (auto start)', await waitFor(page, () => window.plutosat.state.status0?.locked === true, null, 20000));
   await waitFor(page, () => !!window.plutosat.state.media0?.video?.codec_string, null, 15000);
-  await page.waitForSelector('.ps-sound:not([disabled])', { timeout: 10000 }).catch(() => {});
-  if (await page.$('.ps-sound:not([disabled])')) await page.click('.ps-sound');
+  // VideoPanel's "Turn sound on" chip (shown while the browser holds audio back)
+  const chip = '.hd-card[data-type="datv-video"] .ham-video-sound:not([hidden])';
+  await page.waitForSelector(chip, { timeout: 10000 }).catch(() => {});
+  if (await page.$(chip)) await page.click(chip);
   const media = await page.evaluate(() => window.plutosat.state.media0);
   const vcodec = media?.video?.codec, acodec = media?.audio?.codec;
   console.log(`programme: ${media?.service?.name} video ${vcodec} (${media?.video?.codec_string}) audio ${acodec}`);
@@ -152,6 +155,16 @@ try {
         `fill ${((st2.audio.fill ?? NaN) * 1000).toFixed(0)} ms, target ${(st2.audio.target * 1000).toFixed(0)} ms (jitter ${(st2.audio.jitter * 1000).toFixed(0)} ms), ${st2.audio.ppm?.toFixed(0)} ppm, start-up underruns ${st.audio.underruns} drops ${st.audio.drops}`);
       check('A/V offset still within one frame', st2.sync.avOffsetMs != null && Math.abs(st2.sync.avOffsetMs) <= 45, `${st2.sync.avOffsetMs?.toFixed(1)} ms`);
       check('net→screen latency bounded', st.latency.video != null && st.latency.video < 800, `${st.latency.video?.toFixed(0)} ms`);
+      check('sound chip gone once audio runs', !(await page.$(chip)));
+      check('level meter moves', await waitFor(page, () => parseFloat(document.querySelector('.hd-card[data-type="datv-video"] .ham-video-level i')?.style.width) > 0, null, 5000));
+      // mute (the panel's button): gain 0, the audio stays the clock; unmute restores the volume
+      const muteBtn = '.hd-card[data-type="datv-video"] .ham-video-bar button[aria-label="Mute"]';
+      await page.click(muteBtn);
+      await sleep(600);
+      const m = await page.evaluate(() => { const p = window.plutosat.players.get(0); return { gain: p.gain?.gain.value, clock: p.stats().sync.clock }; });
+      check('mute: gain 0, audio still the clock', m.gain === 0 && m.clock === 'audio', JSON.stringify(m));
+      await page.click('.hd-card[data-type="datv-video"] .ham-video-bar button[aria-label="Unmute"]');
+      check('unmute: gain back to 1', await waitFor(page, () => window.plutosat.players.get(0).gain?.gain.value === 1, null, 2000));
     }
     await page.click('.hd-card[data-type="datv-video"] .ham-video-bar button:has-text("Stats")');
     await sleep(1200);

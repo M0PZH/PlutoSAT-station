@@ -1,6 +1,7 @@
 // DATV video and audio of the selected slot: one Player (WebCodecs + the
-// AudioWorklet clock) per slot, drawn in a VideoPanel.
-import { VideoPanel } from '../../components/video-panel.js';
+// AudioWorklet clock) per slot, drawn in HamUI's VideoPanel (which brings
+// the mute button, volume slider and level meter).
+import { VideoPanel } from 'hamui';
 import { Player } from '../../media/player.js';
 import { codecName } from '../../media/codecs.js';
 import { formatBitrate } from '../../freq.js';
@@ -26,22 +27,30 @@ export default {
     const n = store.state.slot;
     const box = el('div', { class: 'ps-video' });
     ctx.el.append(box);
-    const vp = new VideoPanel(box, { label: `Video, receive slot ${n}` });
+    const vp = new VideoPanel(box, { label: `Video, receive slot ${n}`, aspect: 'fill' });
     const player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: o.audioTarget / 1000 });
     vp.showStats(o.stats);
     station.players.set(n, player);      // for the console and the e2e test
 
-    const sound = vp.addButton({ label: 'Sound on', cls: 'ps-sound', onclick: async () => {
-      try {
-        if (!player.audioCtx) await player.enableAudio();
-        else if (player.audioCtx.state === 'running') await player.audioCtx.suspend();
-        else await player.audioCtx.resume();
-      } catch (err) { console.warn(err); }
+    // Sound. Browsers start audio only from a click or tap: until then the
+    // panel shows its "Turn sound on" chip. Unmuting from the control bar (a
+    // click, the slider, the M key) starts it too. Muting only sets the gain
+    // to 0: the audio keeps running as the A/V clock.
+    const hasSound = () => !!store.state[`media${n}`]?.audio && player.aState !== 'unsupported';
+    const startSound = async () => {
+      try { await player.enableAudio(); } catch (err) { console.warn(err); }
       update();
-    } });
-    const vol = el('input', { type: 'range', class: 'ham-range ps-volume', min: 0, max: 1, step: 0.05, value: 1, 'aria-label': 'Volume' });
-    vol.addEventListener('input', () => player.setVolume(+vol.value));
-    vp.addControl(vol);
+    };
+    player.setVolume(vp.gain);
+    const offVp = [
+      vp.on('unmute', () => startSound()),
+      vp.on('volume', (e) => {
+        player.setVolume(e.detail.gain);
+        if (!e.detail.muted && !player.audioEnabled && hasSound()) startSound();
+        update();
+      }),
+    ];
+    const levelTimer = setInterval(() => vp.setLevel(player.level()), 50);
 
     const release = station.want([`rx${n}.video`, `rx${n}.audio`]);
     const offs = [
@@ -74,13 +83,17 @@ export default {
       else if (st.video.state !== 'playing') msg = st.video.message || (v ? 'Starting video…' : 'No video in this service');
       vp.setMessage(msg, tone);
 
-      // sound button / audio notice
+      // sound chip and the panel's audio controls
       const aState = st.audio.state;
-      sound.disabled = !a || aState === 'unsupported';
-      sound.textContent = !a ? 'No audio' : aState === 'unsupported' ? 'Audio n/a' : player.audioEnabled ? 'Mute' : 'Sound on';
-      sound.title = aState === 'unsupported' ? st.audio.message : '';
-      sound.setAttribute('aria-pressed', String(player.audioEnabled));
-      vol.hidden = !player.audioEnabled;
+      const noSound = !a || aState === 'unsupported';
+      vp.setSoundBlocked(!noSound && !player.audioEnabled);
+      // VideoPanel has no setter for "this stream has no sound": disable its controls directly
+      const why = noSound ? (a ? st.audio.message : 'No audio in this service') : '';
+      for (const c of [vp.muteBtn, vp.volEl]) {
+        if (!c) continue;
+        c.disabled = noSound;
+        if (c.title !== why) c.title = why;
+      }
       ctx.setStatus(aState === 'unsupported' && a ? st.audio.message : st.video.fps ? `${st.video.fps.toFixed(0)} fps` : '');
 
       const pong = station.socket.pong?.queue;
@@ -88,7 +101,7 @@ export default {
       vp.setStats([
         ['Video', `${st.video.codec ?? '—'} · ${formatBitrate(st.video.bitrate)}`],
         ['Frames', `${st.video.fps.toFixed(1)} fps · shown ${st.video.shown} · late ${st.video.late} · skipped ${st.video.skipped}`, st.video.late + st.video.skipped > 0 ? 'warn' : ''],
-        ['Audio', a ? `${st.audio.codec ?? codecName(a.codec_id)} · ${formatBitrate(st.audio.bitrate)}${aState === 'unsupported' ? ' · not supported' : st.audio.enabled ? '' : ' · muted'}` : 'none', aState === 'unsupported' ? 'warn' : ''],
+        ['Audio', a ? `${st.audio.codec ?? codecName(a.codec_id)} · ${formatBitrate(st.audio.bitrate)}${aState === 'unsupported' ? ' · not supported' : !st.audio.enabled ? ' · sound off' : vp.muted ? ' · muted' : ''}` : 'none', aState === 'unsupported' ? 'warn' : ''],
         ['Audio buffer', st.audio.fill == null ? '—' : `${(st.audio.fill * 1000).toFixed(0)} / ${(st.audio.target * 1000).toFixed(0)} ms · ${st.audio.ppm >= 0 ? '+' : ''}${st.audio.ppm.toFixed(0)} ppm`],
         ['Arrival jitter', `${(st.audio.jitter * 1000).toFixed(0)} ms (buffer at least ${(st.audio.minTarget * 1000).toFixed(0)} ms)`],
         ['Underruns / drops', `${st.audio.underruns} / ${st.audio.drops}`, st.audio.underruns + st.audio.drops > 0 ? 'warn' : ''],
@@ -113,7 +126,9 @@ export default {
       resize: () => true,
       destroy() {
         clearInterval(timer);
+        clearInterval(levelTimer);
         offs.forEach((f) => f());
+        offVp.forEach((f) => f());
         release();
         if (station.players.get(n) === player) station.players.delete(n);
         player.destroy();
