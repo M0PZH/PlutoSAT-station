@@ -1,0 +1,9 @@
+[package]
+name = "plutosat-dsp"
+version = "0.1.0"
+edition = "2021"
+description = "PlutoSAT pure computation: DVB-S2 TX/RX coefficient design, BBFRAME framing, nbiq filter design, ts-prbs, narrowband demodulation, MPEG-TS helpers"
+license = "MIT"
+publish = false
+
+[dependencies]
