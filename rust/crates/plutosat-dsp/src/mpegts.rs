@@ -545,6 +545,22 @@ pub fn is_keyframe(codec: Codec, au: &[u8]) -> bool {
     }
 }
 
+/// Does the data start with an AV1 temporal-delimiter OBU (obu_type 2,
+/// forbidden and reserved bits 0, empty payload)? Every temporal unit in
+/// the low-overhead format starts with one.
+pub fn starts_with_temporal_delimiter(b: &[u8]) -> bool {
+    let Some(&h) = b.first() else { return false };
+    if h & 0x81 != 0 || (h >> 3) & 15 != 2 {
+        return false;
+    }
+    let hl = 1 + ((h >> 2) & 1) as usize;
+    if h & 2 != 0 {
+        matches!(b.get(hl..).and_then(leb128), Some((0, _)))
+    } else {
+        b.len() == hl
+    }
+}
+
 /// A complete access unit (one PES) from the demuxer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessUnit {
@@ -577,7 +593,9 @@ pub struct DemuxStats {
 }
 
 /// TS demuxer: follows PAT -> first program's PMT -> its elementary
-/// streams, assembles PES into access units. Also reads the SDT.
+/// streams, assembles PES into access units. Also reads the SDT. AV1 as
+/// FFmpeg writes it (private data, no registration descriptor) is
+/// recognised from the data, see [`Demux::codec`].
 #[derive(Debug, Default)]
 pub struct Demux {
     pub pat: Option<Pat>,
@@ -588,11 +606,24 @@ pub struct Demux {
     pub stats: DemuxStats,
     psi: HashMap<u16, SectionAssembler>,
     pes: HashMap<u16, PesState>,
+    /// codecs recognised from the data (AV1 without a registration descriptor)
+    sniffed: HashMap<u16, Codec>,
 }
 
 impl Demux {
     pub fn new() -> Demux {
         Demux::default()
+    }
+
+    /// Codec of an elementary stream: from the PMT, or recognised from the
+    /// data (AV1 as private data, stream_type 0x06 without the 'AV01'
+    /// registration descriptor, recognised by its temporal-delimiter OBU).
+    pub fn codec(&self, pid: u16) -> Option<Codec> {
+        let pmt = self.pmt.as_ref()?.streams.iter().find(|e| e.pid == pid)?.codec;
+        Some(match pmt {
+            Codec::Other(0x06) => self.sniffed.get(&pid).copied().unwrap_or(pmt),
+            c => c,
+        })
     }
 
     fn finish(&mut self, pid: u16, sink: &mut dyn FnMut(AccessUnit)) {
@@ -604,9 +635,15 @@ impl Demux {
         let (rai, broken) = (st.rai, st.broken);
         st.broken = false;
         st.rai = false;
-        let codec = self.pmt.as_ref().and_then(|p| p.streams.iter().find(|e| e.pid == pid)).map(|e| e.codec).unwrap_or(Codec::Other(0));
+        let mut codec = self.codec(pid).unwrap_or(Codec::Other(0));
         match Pes::parse(&buf) {
             Some(p) if !broken => {
+                // AV1 the way FFmpeg writes it: stream_type 0x06 without the
+                // 'AV01' registration, each PES a temporal unit
+                if codec == Codec::Other(0x06) && starts_with_temporal_delimiter(&p.payload) {
+                    codec = Codec::Av1;
+                    self.sniffed.insert(pid, codec);
+                }
                 self.stats.access_units += 1;
                 let keyframe = if codec.is_video() { is_keyframe(codec, &p.payload) || rai } else { true };
                 sink(AccessUnit { pid, codec, pts: p.pts, dts: p.dts, keyframe, data: p.payload });
@@ -1011,6 +1048,8 @@ mod tests {
         assert!(is_keyframe(Codec::Av1, &av1_key));
         assert!(!is_keyframe(Codec::Av1, &av1_inter));
         assert!(is_keyframe(Codec::Av1, &av1_key_frame));
+        assert!(starts_with_temporal_delimiter(&av1_key) && starts_with_temporal_delimiter(&av1_inter));
+        assert!(!starts_with_temporal_delimiter(&h264_idr) && !starts_with_temporal_delimiter(&[0x12, 1, 0]));
     }
 
     fn fake_au(k: u32, key: bool) -> Vec<u8> {

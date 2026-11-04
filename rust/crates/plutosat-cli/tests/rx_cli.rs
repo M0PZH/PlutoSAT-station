@@ -1,0 +1,113 @@
+//! `plutosat rx --dump-coefs` and `plutosat selftest`'s decimation check
+//! against the C tools of the main repository (dvbs2/sw/dvbs2_rx.c built
+//! with gcc on the host, the rule of awgn/sw/dvbs2-selftest). Runs on the
+//! host, no hardware: both stop before touching a device. Skipped when the
+//! repository or gcc is missing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn fw_root() -> Option<PathBuf> {
+    let p = std::env::var_os("PLUTOSAT_FW")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.."));
+    p.join("dvbs2/sw/dvbs2_rx.c").exists().then_some(p)
+}
+
+/// Built once per test process (the tests run in parallel threads).
+fn dvbs2_rx() -> Option<PathBuf> {
+    static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(build).clone()
+}
+
+fn build() -> Option<PathBuf> {
+    let root = fw_root()?;
+    let sw = root.join("dvbs2/sw");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("plutosat-cli-rx");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("dvbs2-rx");
+    let ok = Command::new(std::env::var("CC").unwrap_or_else(|_| "gcc".into()))
+        .args(["-O2", "-std=gnu11", "-o"])
+        .arg(&exe)
+        .args([sw.join("dvbs2_rx.c"), sw.join("bbdeframe.c"), sw.join("bbframe.c")])
+        .arg("-lm")
+        .status()
+        .ok()?
+        .success();
+    ok.then_some(exe)
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+fn run(exe: &Path, args: &[&str]) -> Run {
+    let o = Command::new(exe).args(args).output().unwrap();
+    Run {
+        code: o.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&o.stdout).into_owned(),
+        err: String::from_utf8_lossy(&o.stderr).trim().to_string(),
+    }
+}
+
+const PLUTOSAT: &str = env!("CARGO_BIN_EXE_plutosat");
+
+#[test]
+fn rx_dump_coefs_like_dvbs2_rx() {
+    let Some(c) = dvbs2_rx() else {
+        eprintln!("SKIP: no repository / gcc");
+        return;
+    };
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for dec in (1..=1030u32).step_by(7).chain([16, 32, 33, 180, 360, 1024, 37, 1021]) {
+        cases.push(vec!["-s".into(), format!("{:?}", 6e6 / dec as f64), "-d".into(), dec.to_string()]);
+    }
+    for sr in ["33333", "50000", "100000", "250000", "333000", "500000", "1000000", "2000000", "7000000"] {
+        for extra in [&[][..], &["-F", "auto"], &["-F", "30.72e6"], &["-F", "61.44e6"], &["-d", "180"], &["-d", "4", "-F", "12e6"], &["-S", "0"]] {
+            let mut v = vec!["-s".to_string(), sr.to_string()];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            cases.push(v);
+        }
+    }
+    for args in &cases {
+        let mut a: Vec<&str> = vec!["--dump-coefs"];
+        a.extend(args.iter().map(|s| s.as_str()));
+        let want = run(&c, &a);
+        let mut b = vec!["rx"];
+        b.extend(&a);
+        let got = run(Path::new(PLUTOSAT), &b);
+        assert_eq!(got.code, want.code, "{args:?}: exit code ({})", got.err);
+        assert_eq!(got.out, want.out, "{args:?}");
+        if want.code != 0 {
+            assert_eq!(got.err.strip_prefix("plutosat: ").unwrap_or(&got.err), want.err, "{args:?}");
+        }
+    }
+    eprintln!("plutosat rx --dump-coefs = dvbs2-rx --dump-coefs for {} option sets", cases.len());
+}
+
+#[test]
+fn selftest_accepts_what_dvbs2_selftest_accepts() {
+    let Some(c) = dvbs2_rx() else {
+        eprintln!("SKIP: no repository / gcc");
+        return;
+    };
+    const FS: u64 = 12_000_000;
+    let mut srs: Vec<u64> = (1..=40).map(|d| FS / (2 * d)).collect();
+    srs.extend([333_000, 250_001, 7_000_000, 6_000_000, 100_000, 66_666, 33_333, 150_000, 12_000_000]);
+    for sr in srs {
+        // the rule of awgn/sw/dvbs2-selftest (shell integer arithmetic)
+        let dec = FS / (2 * sr);
+        let shell_ok = dec * 2 * sr == FS
+            && (2..=64).contains(&(2 * dec))
+            && run(&c, &["--dump-coefs", "-s", &sr.to_string(), "-d", &dec.to_string()]).code == 0;
+        let got = run(Path::new(PLUTOSAT), &["selftest", "-s", &sr.to_string(), "-e", "off", "-t", "1", "-w", "0"]);
+        // past the check it needs the AD9363, which the host does not have
+        let passed = got.err.contains("ad9361") || got.err.contains("IIO") || got.err.contains("loopback");
+        assert_eq!(passed, shell_ok, "symbol rate {sr}: {}", got.err);
+        if !shell_ok {
+            assert_eq!(got.code, 1, "{}", got.err);
+        }
+    }
+}

@@ -10,11 +10,18 @@
 //! | MODCOD | `modcod | pilots << 8` |
 //! | GOLD_XA / GOLD_XB | Gold code x states |
 //! | DDC_FINC | `llround(-offset / fs * 2^32)` |
-//! | DDC_CFG | `dec | ntaps << 8 | (16 - ddc_gain) << 24` |
+//! | DDC_CFG | `D | ntaps << 8 | shift << 24` (FIR decimation, taps, output shift) |
+//! | DDC_CIC (VERSION >= 0x0001_0100 only) | `(R if R > 1 else 0) | cic_shift << 8` |
 //! | DDC_CADDR = 0, DDC_CDATA x ntaps | DDC lowpass, 18-bit words |
 //! | RRC_CADDR = 0, RRC_CDATA x 32*32 | RRC bank, 32 phases x 32 slots (25 used) |
 //! | TIMING_GAINS | `kp | ki << 16` |
 //! | FS_THRESH, PLL_KP, PLL_KI, LDPC_MAX_IT | constants / iterations |
+//!
+//! The DDC decimates by R x D: an optional 3-stage CIC (R = 2..32) and a
+//! polyphase FIR (D), see [`ddc_split`] / [`ddc_config`] (=
+//! `rxfixed.ddc_split` / `ddc_config`). A core older than [`VERSION_CIC`]
+//! has no CIC: decimations that need one must be refused there
+//! ([`RxSetup::needs_cic`]), and DDC_CIC must not be written.
 //!
 //! The BBFRAMEs come back as one 8192-byte DMA packet each:
 //! [`PacketHeader`] and [`FrameTracker`] do what the tool's main loop does
@@ -52,6 +59,26 @@ pub const DDC_TPP: usize = 12;
 pub const DDC_NMAX: usize = 512;
 /// Maximum ADC rate.
 pub const FS_MAX: f64 = 61.44e6;
+/// The system's fixed ADC rate (shared with nbiq and the spectrum core).
+pub const FS_SYSTEM: f64 = 12e6;
+/// DDC split rules (`rxfixed.ddc_split`): the FIR alone up to this
+/// decimation, unless the CIC path gives a FIR decimation >= D_GOOD;
+/// above it the CIC path needs D >= DMIN.
+pub const DDC_FIR_ONLY_MAX: u32 = 32;
+pub const DDC_CIC_D_GOOD: u32 = 8;
+pub const DDC_CIC_DMIN: u32 = 4;
+/// FIR after the CIC: taps per decimation step, Kaiser beta.
+pub const DDC_CIC_TPP: usize = 16;
+pub const DDC_CIC_BETA: f64 = 8.0;
+/// CIC stages and largest decimation.
+pub const CIC_N: u32 = 3;
+pub const CIC_RMAX: u32 = 32;
+/// Largest total decimation R x D.
+pub const DEC_MAX: u32 = CIC_RMAX * DDC_FIR_ONLY_MAX;
+/// First core version with the CIC (VERSION register).
+pub const VERSION_CIC: u32 = 0x0001_0100;
+/// Core clock (sys_cpu_clk); the DDC's speed limit derives from it.
+pub const CORE_CLK: f64 = 100e6;
 
 /// Frame sync state names (FS_STATE & 3).
 pub const FS_STATES: [&str; 4] = ["search", "check", "locked", "?"];
@@ -107,7 +134,129 @@ pub fn ddc_coefs(dec: usize) -> Vec<i32> {
 
 /// Default decimation of the tool: ADC rate >= 2.1 MS/s.
 pub fn default_decimation(sym_rate: f64) -> u32 {
-    ((2.1e6 / (2.0 * sym_rate)).ceil() as i64).max(1) as u32
+    let mut dec = ((2.1e6 / (2.0 * sym_rate)).ceil() as i64).max(1) as u32;
+    // the next decimation the DDC supports
+    while dec < DEC_MAX && ddc_split(dec).is_none() {
+        dec += 1;
+    }
+    dec
+}
+
+/// `(R, D)` for a total decimation (`rxfixed.ddc_split`): the CIC with the
+/// smallest R in 2..=32 dividing `dec` with D = dec / R <= 32, if D >= 8
+/// (or, above 32, D >= 4); else the FIR alone `(1, dec)` up to 32; else
+/// not supported.
+pub fn ddc_split(dec: u32) -> Option<(u32, u32)> {
+    let r = (2..=CIC_RMAX).find(|&k| dec.is_multiple_of(k) && dec / k <= DDC_FIR_ONLY_MAX);
+    let d = r.map(|r| dec / r).unwrap_or(0);
+    if d >= DDC_CIC_D_GOOD || (dec > DDC_FIR_ONLY_MAX && d >= DDC_CIC_DMIN) {
+        return Some((r.unwrap(), d));
+    }
+    if (1..=DDC_FIR_ONLY_MAX).contains(&dec) {
+        return Some((1, dec));
+    }
+    None
+}
+
+/// CIC output shift: `max(0, bitlen(R^3 - 1) - 5)`.
+pub fn cic_shift_for(r: u32) -> u32 {
+    let v = r * r * r - 1;
+    let bits = 32 - v.leading_zeros();
+    bits.saturating_sub(5)
+}
+
+/// FIR after the CIC (float, sum 1), `ddc_cic_fir()` of dvbs2_rx.c (=
+/// `rxfixed.ddc_cic_fir`): Kaiser-windowed (beta 8, series I0) lowpass,
+/// cutoff 1/(2D), ideal response 1 + c f^2 compensating the CIC droop,
+/// D * 16 taps.
+pub fn ddc_cic_fir(r: u32, d: u32) -> Vec<f64> {
+    let n = d as usize * DDC_CIC_TPP;
+    let fc = 1.0 / (2 * d) as f64;
+    let c = CIC_N as f64 * PI * PI * (1.0 - 1.0 / (r as f64 * r as f64)) / 6.0;
+    let i0b = bessel_i0_series(DDC_CIC_BETA);
+    let mut s = 0.0;
+    let mut h: Vec<f64> = (0..n)
+        .map(|i| {
+            let k = i as f64 - (n as f64 - 1.0) / 2.0;
+            let w = 2.0 * PI * k;
+            let (g, sinc) = if k == 0.0 {
+                (2.0 * fc * fc * fc / 3.0, 2.0 * fc)
+            } else {
+                (
+                    2.0 * (fc * fc * (w * fc).sin() / w + 2.0 * fc * (w * fc).cos() / (w * w) - 2.0 * (w * fc).sin() / (w * w * w)),
+                    (w * fc).sin() / (PI * k),
+                )
+            };
+            let x = 2.0 * i as f64 / (n as f64 - 1.0) - 1.0;
+            let win = bessel_i0_series(DDC_CIC_BETA * (1.0 - x * x).sqrt()) / i0b;
+            let v = (sinc + c * g) * win;
+            s += v;
+            v
+        })
+        .collect();
+    for v in h.iter_mut() {
+        *v /= s;
+    }
+    h
+}
+
+/// DDC settings for a total decimation (`ddc_config()`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdcConfig {
+    /// CIC decimation (1: no CIC).
+    pub r: u32,
+    /// FIR decimation.
+    pub d: u32,
+    pub cic_shift: u32,
+    /// FIR output shift (DDC_CFG bits 31:24).
+    pub shift: u32,
+    pub coefs: Vec<i32>,
+}
+
+impl DdcConfig {
+    /// Total decimation R x D.
+    pub fn decim(&self) -> u32 {
+        self.r * self.d
+    }
+
+    /// DDC_CFG value.
+    pub fn cfg_word(&self) -> u32 {
+        self.d | (self.coefs.len() as u32) << 8 | self.shift << 24
+    }
+
+    /// DDC_CIC value.
+    pub fn cic_word(&self) -> u32 {
+        (if self.r > 1 { self.r } else { 0 }) | self.cic_shift << 8
+    }
+
+    /// The DDC keeps up (`ddc_fast_enough()`): one input sample per 2
+    /// clocks, an output per ntaps/2 clocks, 5 % margin.
+    pub fn fast_enough(&self, fs: f64) -> bool {
+        let dec = self.r as f64 * self.d as f64;
+        fs <= 0.95 * CORE_CLK / 2.0 && fs * (self.coefs.len() / 2) as f64 / dec <= 0.95 * CORE_CLK
+    }
+}
+
+/// DDC configuration for a total decimation and gain 2^gain_log2
+/// (`ddc_config()` of dvbs2_rx.c = `rxfixed.ddc_config`). FIR alone: the
+/// [`ddc_coefs`] lowpass, shift 16 - gain_log2. With the CIC:
+/// [`ddc_cic_fir`] scaled to sum 2^shift 2^gain_log2 / (R^3 / 2^cic_shift)
+/// with the largest shift keeping every coefficient below 2^17.
+pub fn ddc_config(dec: u32, gain_log2: u32) -> Option<DdcConfig> {
+    let (r, d) = ddc_split(dec)?;
+    if r == 1 {
+        return Some(DdcConfig { r, d, cic_shift: 0, shift: 16 - gain_log2, coefs: ddc_coefs(d as usize) });
+    }
+    let cs = cic_shift_for(r);
+    let scale = (1u32 << gain_log2) as f64 * (1u32 << cs) as f64 / (r as f64 * r as f64 * r as f64);
+    let h = ddc_cic_fir(r, d);
+    let mx = h.iter().fold(0.0f64, |m, v| m.max(v.abs())) * scale;
+    let mut shift = 0;
+    while shift < 31 && mx * 2f64.powi(shift as i32 + 1) < ((1 << 17) - 1) as f64 {
+        shift += 1;
+    }
+    let coefs = h.iter().map(|&v| (v * scale * 2f64.powi(shift as i32)).round_ties_even() as i32).collect();
+    Some(DdcConfig { r, d, cic_shift: cs, shift, coefs })
 }
 
 /// Second-order loop gains `(kp, ki)` for a normalised bandwidth
@@ -148,11 +297,27 @@ pub fn fs_threshold(frac: f64) -> u32 {
     ((a * a) as i64 >> 8) as u32
 }
 
+/// How the ADC rate is chosen (dvbs2-rx -F).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AdcRate {
+    /// The system's 12 MS/s, unless [`RxParams::decim`] is given (then
+    /// 2 x sym_rate x decim, as `-d` alone).
+    System,
+    /// `-F HZ`: decimation HZ / (2 sym_rate), an integer within 100 ppm;
+    /// with `decim` too, both must agree.
+    Hz(f64),
+    /// `-F auto`: the lowest rate >= 2.1 MS/s with a supported decimation.
+    Auto,
+}
+
 /// Parameters of a reception (the options of dvbs2-rx).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RxParams {
     pub sym_rate: f64,
-    /// ADC samples per 2 symbols, 1..=32; `None`: [`default_decimation`].
+    /// ADC rate rule (default: the system's 12 MS/s).
+    pub adc_rate: AdcRate,
+    /// ADC samples per 2 symbols (`-d`), 1..=1024 where [`ddc_split`]
+    /// supports it.
     pub decim: Option<u32>,
     pub modcod: Modcod,
     pub pilots: bool,
@@ -170,6 +335,7 @@ impl Default for RxParams {
     fn default() -> Self {
         RxParams {
             sym_rate: 500e3,
+            adc_rate: AdcRate::System,
             decim: None,
             modcod: Modcod::DEFAULT,
             pilots: false,
@@ -185,16 +351,31 @@ impl Default for RxParams {
 /// Everything dvbs2-rx writes to the core and the AD9363.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RxSetup {
+    /// Total decimation R x D.
     pub decim: u32,
-    /// ADC sample rate `2 * sym_rate * decim` (in_voltage_sampling_frequency).
+    /// The exact symbol rate: fs / (2 decim) when an ADC rate is in effect
+    /// (the 12 MS/s default or `AdcRate::Hz`), else the requested one. Use
+    /// it for the status (frequency offset) and the banner, as dvbs2-rx does.
+    pub sym_rate: f64,
+    /// ADC sample rate (in_voltage_sampling_frequency): the ADC rate in
+    /// effect, or 2 * sym_rate * decim with `decim` alone / `AdcRate::Auto`.
     pub fs: f64,
-    /// AD9363 RF bandwidth `max(sym_rate * (1 + rolloff) * 1.2, 200e3)`.
-    pub rf_bandwidth: f64,
+    /// CIC decimation (1: none), FIR decimation, CIC and FIR shifts.
+    pub cic_r: u32,
+    pub fir_d: u32,
+    pub cic_shift: u32,
+    pub ddc_shift: u32,
+    /// AD9363 RF bandwidth `max(sym_rate * (1 + rolloff) * 1.2, 200e3)`,
+    /// `None` at the system rate (12 MS/s: the analog filter is shared with
+    /// nbiq and the spectrum core; leave it alone).
+    pub rf_bandwidth: Option<f64>,
     pub modcod_reg: u32,
     pub gold_xa: u32,
     pub gold_xb: u32,
     pub ddc_finc: u32,
     pub ddc_cfg: u32,
+    /// DDC_CIC value; write it only to cores with VERSION >= [`VERSION_CIC`].
+    pub ddc_cic: u32,
     /// Signed DDC coefficients and their 18-bit words.
     pub ddc_coefs: Vec<i32>,
     pub ddc_words: Vec<u32>,
@@ -209,32 +390,79 @@ pub struct RxSetup {
 }
 
 impl RxParams {
-    /// Compute the register values (same checks as dvbs2-rx).
+    /// Compute the register values, with dvbs2-rx's rules and checks (its
+    /// messages; all are exit code 2 there).
     pub fn setup(&self) -> Result<RxSetup, ConfigError> {
-        let dec = self.decim.unwrap_or_else(|| default_decimation(self.sym_rate));
-        let fs = 2.0 * self.sym_rate * dec as f64;
-        if !(1..=32).contains(&dec)
-            || fs > FS_MAX
-            || self.ddc_gain > 8
-            || !(1..=63).contains(&self.iterations)
-            || self.gold >= GOLD_CODES
-        {
-            return Err(ConfigError(format!("bad parameters (decimation {dec}, ADC rate {fs:.0})")));
+        let mut sr = self.sym_rate;
+        // adc: > 0 explicit / system rate, 0 none (-d alone or auto)
+        let adc = match (self.adc_rate, self.decim) {
+            (AdcRate::System, Some(_)) => 0.0,
+            (AdcRate::System, None) => FS_SYSTEM,
+            (AdcRate::Hz(f), _) => f,
+            (AdcRate::Auto, _) => 0.0,
+        };
+        // -d 0 is "not given" in the tool
+        let decim = self.decim.filter(|&d| d > 0);
+        let adc = if decim.is_none() && self.adc_rate == AdcRate::System { FS_SYSTEM } else { adc };
+        let mut dec: i64 = decim.map(|d| d as i64).unwrap_or(0);
+        if adc > 0.0 && dec == 0 {
+            dec = (adc / (2.0 * sr)).round() as i64;
+            if dec < 1 || (2.0 * sr * dec as f64 - adc).abs() > 1e-4 * adc {
+                return Err(ConfigError(format!(
+                    "the ADC rate {adc:.0} is not 2 x {sr:.0} S/s x an integer (-F auto: choose one)"
+                )));
+            }
         }
-        let ddc = ddc_coefs(dec as usize);
+        if dec == 0 {
+            dec = default_decimation(sr) as i64;
+        }
+        let mut fs = 2.0 * sr * dec as f64;
+        if adc > 0.0 {
+            if (fs - adc).abs() > 1e-4 * adc {
+                return Err(ConfigError(format!("-d {dec} and -F {adc:.0} disagree (ADC rate {fs:.0})")));
+            }
+            // the ADC runs at the given rate (12 MS/s by default); the
+            // symbol rate is the exact fs / (2 dec), e.g. 33333.33 for 33333
+            fs = adc;
+            sr = fs / (2.0 * dec as f64);
+        }
+        let cfg = (1..=DEC_MAX as i64).contains(&dec).then(|| ddc_config(dec as u32, self.ddc_gain.min(16))).flatten();
+        let cfg = match cfg {
+            Some(c)
+                if fs <= FS_MAX
+                    && self.ddc_gain <= 8
+                    && (1..=63).contains(&self.iterations)
+                    && self.gold < GOLD_CODES =>
+            {
+                c
+            }
+            _ => return Err(ConfigError(format!("bad parameters (decimation {dec}, ADC rate {fs:.0})"))),
+        };
+        if !cfg.fast_enough(fs) {
+            return Err(ConfigError(format!(
+                "the DDC is too slow for an ADC rate of {fs:.0} S/s with decimation {dec} ({} taps)",
+                cfg.coefs.len()
+            )));
+        }
         let bank = rrc_bank(self.rolloff);
         let (xa, xb) = gold_init(self.gold);
         Ok(RxSetup {
-            decim: dec,
+            decim: dec as u32,
+            sym_rate: sr,
+            cic_r: cfg.r,
+            fir_d: cfg.d,
+            cic_shift: cfg.cic_shift,
+            ddc_shift: cfg.shift,
             fs,
-            rf_bandwidth: (self.sym_rate * (1.0 + self.rolloff) * 1.2).max(200e3),
+            rf_bandwidth: ((fs - FS_SYSTEM).abs() > 1.0).then(|| (sr * (1.0 + self.rolloff) * 1.2).max(200e3)),
             modcod_reg: self.modcod.modcod() | (self.pilots as u32) << 8,
             gold_xa: xa,
             gold_xb: xb,
             ddc_finc: llround_u32(-self.offset_hz / fs * 4294967296.0),
-            ddc_cfg: dec | (ddc.len() as u32) << 8 | (16 - self.ddc_gain) << 24,
-            ddc_words: ddc.iter().map(|&c| c as u32 & 0x3FFFF).collect(),
-            ddc_coefs: ddc,
+            ddc_cfg: cfg.cfg_word(),
+            ddc_cic: cfg.cic_word(),
+            ddc_words: cfg.coefs.iter().map(|&c| c as u32 & 0x3FFFF).collect(),
+            ddc_coefs: cfg.coefs,
             rrc_words: bank.iter().flatten().map(|&c| c as u32 & 0x3FFFF).collect(),
             rrc_bank: bank,
             timing_gains: TIMING_KP | TIMING_KI << 16,
@@ -247,8 +475,30 @@ impl RxParams {
 }
 
 impl RxSetup {
+    /// This set-up uses the CIC: refuse it on a core with VERSION <
+    /// [`VERSION_CIC`].
+    pub fn needs_cic(&self) -> bool {
+        self.cic_r > 1
+    }
+
+    /// Check against the core's VERSION register (dvbs2-rx's message).
+    pub fn check_version(&self, version: u32) -> Result<(), ConfigError> {
+        if self.needs_cic() && version < VERSION_CIC {
+            return Err(ConfigError(format!(
+                "decimation {} needs the DDC's CIC (core version {version:08x} < {VERSION_CIC:08x}: old bitstream)",
+                self.decim
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether DDC_CIC exists on a core of this version (write it then).
+    pub fn has_cic_register(version: u32) -> bool {
+        version >= VERSION_CIC
+    }
+
     /// The text `dvbs2-rx --dump-coefs` prints (32 RRC lines, the DDC
-    /// line, the Gold states).
+    /// line, the Gold states, "R D cic_shift shift").
     pub fn dump_coefs(&self) -> String {
         let mut s = String::new();
         for row in &self.rrc_bank {
@@ -260,6 +510,7 @@ impl RxSetup {
         s += &v.join(" ");
         s.push('\n');
         s += &format!("{} {}\n", self.gold_xa, self.gold_xb);
+        s += &format!("{} {} {} {}\n", self.cic_r, self.fir_d, self.cic_shift, self.ddc_shift);
         s
     }
 }
@@ -544,16 +795,47 @@ mod tests {
 
     #[test]
     fn setup_defaults() {
+        // the system's 12 MS/s: 500 kS/s is decimation 12, FIR alone
         let s = RxParams::default().setup().unwrap();
-        assert_eq!(s.decim, 3);
-        assert_eq!(s.fs, 3e6);
-        assert_eq!(s.ddc_coefs.len(), 36);
+        assert_eq!((s.decim, s.cic_r, s.fir_d), (12, 1, 12));
+        assert_eq!(s.fs, 12e6);
+        assert_eq!(s.rf_bandwidth, None);
+        assert_eq!(s.ddc_coefs.len(), 144);
         assert!((s.ddc_coefs.iter().sum::<i32>() - 65536).abs() <= 8);
         assert_eq!(s.modcod_reg, 4);
-        assert_eq!(s.ddc_cfg, 3 | 36 << 8 | 12 << 24);
+        assert_eq!(s.ddc_cfg, 12 | 144 << 8 | 12 << 24);
+        assert_eq!(s.ddc_cic, 0);
         assert_eq!(s.rrc_words.len(), 1024);
+        // -d alone: ADC 2 x sym_rate x decim, RF bandwidth narrowed
+        let s = RxParams { decim: Some(3), ..Default::default() }.setup().unwrap();
+        assert_eq!((s.fs, s.rf_bandwidth), (3e6, Some(810e3)));
+        assert_eq!(RxParams { adc_rate: AdcRate::Auto, ..Default::default() }.setup().unwrap().decim, 3);
         assert_eq!(RxParams { decim: Some(1), ..Default::default() }.setup().unwrap().ddc_coefs, vec![65536, 0]);
-        assert!(RxParams { decim: Some(33), ..Default::default() }.setup().is_err());
+        // 33.33 kS/s at 12 MS/s: 180 = CIC 6 x FIR 30
+        let s = RxParams { sym_rate: 33333.0, ..Default::default() }.setup().unwrap();
+        assert_eq!((s.decim, s.cic_r, s.fir_d, s.cic_shift), (180, 6, 30, 3));
+        assert_eq!((s.fs, s.sym_rate, s.rf_bandwidth), (12e6, 12e6 / 360.0, None));
+        assert_eq!(s.ddc_cic, 6 | 3 << 8);
+        assert!(s.check_version(0x0001_0000).is_err() && s.check_version(VERSION_CIC).is_ok());
+        for bad in [37u32, 1025, 1021] {
+            assert!(RxParams { decim: Some(bad), ..Default::default() }.setup().is_err(), "{bad}");
+        }
+        assert!(RxParams { adc_rate: AdcRate::Hz(12e6), sym_rate: 333e3, ..Default::default() }.setup().is_err());
+        assert!(RxParams { adc_rate: AdcRate::Hz(12e6), decim: Some(10), ..Default::default() }.setup().is_err());
+    }
+
+    #[test]
+    fn split_rules() {
+        assert_eq!(ddc_split(1), Some((1, 1)));
+        assert_eq!(ddc_split(12), Some((1, 12)));
+        assert_eq!(ddc_split(16), Some((2, 8)));
+        assert_eq!(ddc_split(33), Some((3, 11)));
+        assert_eq!(ddc_split(1024), Some((32, 32)));
+        assert_eq!(ddc_split(37), None);
+        assert_eq!(ddc_split(0), None);
+        assert_eq!(cic_shift_for(2), 0);
+        assert_eq!(cic_shift_for(4), 1);
+        assert_eq!(cic_shift_for(32), 10);
     }
 
     #[test]

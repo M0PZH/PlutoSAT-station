@@ -137,10 +137,11 @@ fn h265_ffmpeg() {
     check("libx265", Codec::H265, &["-x265-params", "log-level=error"]);
 }
 
-/// AV1: FFmpeg 6.1 writes AV1 into MPEG-TS as plain private data (no
-/// 'AV01' registration), so it is no reference there. Instead: real AV1
-/// temporal units from an IVF file, key frames per ffprobe vs
-/// `is_keyframe`, then through our muxer and demuxer.
+/// AV1: real temporal units from an IVF file, key frames per ffprobe vs
+/// `is_keyframe`, then through our muxer and demuxer; and FFmpeg's own
+/// AV1 MPEG-TS (stream_type 0x06 private data without the 'AV01'
+/// registration, which ffprobe itself reads as bin_data): our demuxer must
+/// recognise it as AV1 and give back the same temporal units.
 #[test]
 fn av1_ffmpeg() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
@@ -188,4 +189,32 @@ fn av1_ffmpeg() {
         assert_eq!(&au.data, tu);
         assert_eq!(au.keyframe, p.2);
     }
+
+    // FFmpeg's AV1 in MPEG-TS, the same temporal units (stream copy) plus AAC
+    let ffts = tmp("av1_ffmpeg.ts");
+    let st = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&ivf)
+        .args(["-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-t", "4", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-f", "mpegts"])
+        .arg(&ffts)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let (d, aus) = demux(&std::fs::read(&ffts).unwrap());
+    let pmt = d.pmt.clone().unwrap();
+    let v = pmt.streams.iter().find(|e| e.stream_type == 0x06).expect("AV1 as stream_type 0x06");
+    assert_eq!(v.codec, Codec::Other(0x06), "ffmpeg writes no registration descriptor");
+    assert_eq!(d.codec(v.pid), Some(Codec::Av1));
+    let a_pid = pmt.streams.iter().find(|e| e.codec == Codec::Aac).unwrap().pid;
+    assert_eq!(d.codec(a_pid), Some(Codec::Aac));
+    let vaus: Vec<&AccessUnit> = aus.iter().filter(|a| a.pid == v.pid).collect();
+    assert_eq!(vaus.len(), tus.len());
+    // the first access unit is decided before the stream is recognised
+    assert_eq!(vaus[0].codec, Codec::Av1);
+    for (k, ((_, tu), (au, p))) in tus.iter().zip(vaus.iter().zip(&pv)).enumerate() {
+        assert_eq!(&au.data, tu, "temporal unit {k}");
+        assert_eq!(au.codec, Codec::Av1);
+        assert_eq!(au.keyframe, p.2, "key frame flag of temporal unit {k}");
+    }
+    assert!(aus.iter().any(|a| a.pid == a_pid));
 }

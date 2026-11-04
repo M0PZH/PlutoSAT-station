@@ -4,7 +4,7 @@
 //!   packet per BBFRAME) -> DMA buffer -> BBFRAME de-adaptation -> TS
 
 use crate::common::*;
-use plutosat_dsp::dvbs2::rx::{status_line, BerMeter, FrameTracker, PacketHeader, RxParams, RxSetup, RxStatus, StatusRegs};
+use plutosat_dsp::dvbs2::rx::{status_line, AdcRate, BerMeter, FrameTracker, PacketHeader, RxParams, RxSetup, RxStatus, StatusRegs};
 use plutosat_dsp::modcod::Modcod;
 use plutosat_dsp::TS_LEN;
 use plutosat_hw::{stop, Ad9361, AxiDmac, CoreDev, DmaBuf, GainMode, RegIo, RxRing, UioMap};
@@ -20,7 +20,14 @@ pub struct RxArgs {
     /// symbol rate, S/s
     #[arg(short = 's', long = "sym-rate", default_value = "500000", value_parser = parse_hz)]
     pub sym_rate: f64,
-    /// ADC samples per 2 symbols, 1..32 (default: ADC >= 2.1 MS/s)
+    /// ADC sample rate, Hz (default 12e6, the system's fixed rate):
+    /// decimation = rate / (2 x sym-rate), which must be (within 100 ppm) an
+    /// integer the DDC supports (1..32, larger ones with its CIC, e.g. 180 =
+    /// 6 x 30 for 33.33 kS/s); 'auto': the lowest rate >= 2.1 MS/s with a
+    /// supported decimation
+    #[arg(short = 'F', long = "adc-rate", value_parser = parse_adc_rate)]
+    pub adc_rate: Option<AdcRate>,
+    /// ADC samples per 2 symbols instead (ADC rate 2 x sym-rate x N)
     #[arg(short = 'd', long)]
     pub decim: Option<u32>,
     /// qpsk1/4 .. qpsk9/10
@@ -73,10 +80,20 @@ pub struct RxArgs {
     pub dump_coefs: bool,
 }
 
+/// `-F`: a rate in Hz (k/M suffix allowed) or "auto".
+fn parse_adc_rate(s: &str) -> Result<AdcRate, String> {
+    if s == "auto" {
+        Ok(AdcRate::Auto)
+    } else {
+        parse_hz(s).map(AdcRate::Hz)
+    }
+}
+
 impl RxArgs {
     pub fn params(&self) -> RxParams {
         RxParams {
             sym_rate: self.sym_rate,
+            adc_rate: self.adc_rate.unwrap_or(AdcRate::System),
             decim: self.decim,
             modcod: self.modcod,
             pilots: self.pilots,
@@ -93,7 +110,12 @@ impl RxArgs {
 pub fn setup_iio(s: &RxSetup, freq: Option<f64>, gain: Option<f64>) -> Res<()> {
     let ad = Ad9361::open()?;
     warn_on(ad.set_rx_sample_rate(s.fs), "in_voltage_sampling_frequency");
-    warn_on(ad.set_rx_rf_bandwidth(s.rf_bandwidth), "in_voltage_rf_bandwidth");
+    // at the system rate (12 MS/s) the analog filter is shared with nbiq and
+    // the spectrum core: leave it; narrow it only for a rate chosen for this
+    // receiver (-F, -d)
+    if let Some(bw) = s.rf_bandwidth {
+        warn_on(ad.set_rx_rf_bandwidth(bw), "in_voltage_rf_bandwidth");
+    }
     if let Some(f) = freq.filter(|f| *f > 0.0) {
         warn_on(ad.set_rx_lo(f), "out_altvoltage0_RX_LO_frequency");
     }
@@ -145,6 +167,8 @@ impl Rx {
             return fail(format!("DMA buffer too small ({})", bufmap.size()));
         }
         let phys = bufmap.phys();
+        // decimations with the CIC need core version >= 1.1 (DDC_CIC)
+        s.check_version(dev.version()).map_err(|e| CliError { code: 1, msg: e.0 })?;
         let ring = RxRing::new(AxiDmac::new(dmac), DmaBuf::new(bufmap, phys), PKT_BYTES, NSLOTS)?;
         Ok(Rx { dev, setup: s, params: p, ring })
     }
@@ -159,6 +183,9 @@ impl Rx {
         d.wr(reg::GOLD_XB, s.gold_xb);
         d.wr(reg::DDC_FINC, s.ddc_finc);
         d.wr(reg::DDC_CFG, s.ddc_cfg);
+        if RxSetup::has_cic_register(d.version()) {
+            d.wr(reg::DDC_CIC, s.ddc_cic);
+        }
         d.wr(reg::DDC_COEF_ADDR, 0);
         for w in &s.ddc_words {
             d.wr(reg::DDC_COEF_DATA, reg::ddc_coef_data::DATA.val(*w));
@@ -265,7 +292,7 @@ impl Rx {
             let st = if tn - last >= 1.0 {
                 last = tn;
                 let r = self.status_regs();
-                let s = RxStatus::decode(&r, self.params.sym_rate);
+                let s = RxStatus::decode(&r, self.setup.sym_rate);
                 let b = ber.update(&r);
                 let line = status_line(modcod, &s, b, t.ts_packets, t.deframer.stats.crc_errors, t.bad);
                 Some((s, line))
@@ -299,12 +326,14 @@ impl Drop for Rx {
 
 pub fn banner(p: &RxParams, s: &RxSetup) -> String {
     format!(
-        "{}{}, {:.0} S/s, ADC {:.0} S/s (decimation {}, {} taps), roll-off {:.2}, Gold {}, offset {:.0} Hz",
+        "{}{}, {:.0} S/s, ADC {:.0} S/s (decimation {} = CIC {} x FIR {}, {} taps), roll-off {:.2}, Gold {}, offset {:.0} Hz",
         p.modcod,
         if p.pilots { " pilots" } else { "" },
-        p.sym_rate,
+        s.sym_rate,
         s.fs,
         s.decim,
+        s.cic_r,
+        s.fir_d,
         s.ddc_coefs.len(),
         p.rolloff,
         p.gold,

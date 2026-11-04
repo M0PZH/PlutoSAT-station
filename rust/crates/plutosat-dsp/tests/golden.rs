@@ -10,7 +10,7 @@
 //! "SKIP" and passes, unless `PLUTOSAT_GOLDEN_REQUIRED=1`.
 
 use plutosat_dsp::bbframe::{BbDeframer, BbFramer};
-use plutosat_dsp::dvbs2::rx::{self, BerMeter, RxParams, RxStatus, StatusRegs};
+use plutosat_dsp::dvbs2::rx::{self, AdcRate, BerMeter, RxParams, RxStatus, StatusRegs};
 use plutosat_dsp::dvbs2::{gold_init, tx};
 use plutosat_dsp::modcod::{Modcod, RATES};
 use plutosat_dsp::nbiq::{self, DesignOptions, NbiqLimits};
@@ -264,43 +264,168 @@ fn rx_tool() -> Option<PathBuf> {
     build("dvbs2-rx", &[sw.join("dvbs2_rx.c"), sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[])
 }
 
+/// dvbs2-rx with args (exit code, stdout, stderr) vs RxParams::setup.
+fn rx_compare(exe: &Path, args: &[String], p: &RxParams) -> bool {
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let o = Command::new(exe).args(&a).output().unwrap();
+    let (out, err) = (String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap());
+    match p.setup() {
+        Ok(s) => {
+            assert!(o.status.success(), "{args:?}: C refuses ({}) but we accept", err.trim());
+            assert_eq!(s.dump_coefs(), out, "{args:?}");
+            true
+        }
+        Err(e) => {
+            assert_eq!(o.status.code(), Some(2), "{args:?}: we refuse ({}) but C says {}", e.0, out.len());
+            assert_eq!(err.trim(), e.0, "{args:?}");
+            false
+        }
+    }
+}
+
+fn rx_args(sr: f64, extra: &[&str]) -> Vec<String> {
+    let mut v = vec!["--dump-coefs".to_string(), "-s".into(), format!("{sr:?}")];
+    v.extend(extra.iter().map(|s| s.to_string()));
+    v
+}
+
 #[test]
 fn rx_dump_coefs_vs_dvbs2_rx_c() {
     let Some(exe) = rx_tool() else { return skip("dvbs2-rx") };
+    // every total decimation 1..=1030 at the 12 MS/s ADC (-d), supported or not
+    let mut ok = 0;
+    for dec in 1..=1030u32 {
+        let sr = 6e6 / dec as f64;
+        let p = RxParams { sym_rate: sr, decim: Some(dec), ..Default::default() };
+        ok += rx_compare(&exe, &rx_args(sr, &["-d", &dec.to_string()]), &p) as u32;
+    }
+    eprintln!("dvbs2-rx --dump-coefs -d 1..1030: identical, {ok} supported");
+    // the ADC-rate rules: default (12 MS/s), -F HZ, -F auto, -d, both
     let mut n = 0;
-    for sr in [125e3, 250e3, 333e3, 500e3, 1e6, 1.5e6, 2e6] {
-        for dec in [0u32, 1, 2, 3, 5, 9, 16, 32] {
-            for (ro, gold) in [("0.35", 0u32), ("0.25", 7), ("0.20", 1000), ("0.2", 262142)] {
-                if 2.0 * sr * dec.max(1) as f64 > rx::FS_MAX {
-                    continue;
+    for sr in [20e3, 25e3, 33333.0, 33333.33, 50e3, 66666.67, 100e3, 125e3, 187.5e3, 250e3, 333e3, 333333.0, 500e3, 1e6, 1.5e6, 2e6, 3e6, 4e6, 6e6, 7e6, 10e6] {
+        let opts: [(&[&str], AdcRate, Option<u32>, u32); 13] = [
+            (&[], AdcRate::System, None, 4),
+            (&["-F", "auto"], AdcRate::Auto, None, 4),
+            (&["-F", "12e6"], AdcRate::Hz(12e6), None, 4),
+            (&["-F", "30.72e6"], AdcRate::Hz(30.72e6), None, 4),
+            (&["-F", "61.44e6"], AdcRate::Hz(61.44e6), None, 4),
+            (&["-d", "3"], AdcRate::System, Some(3), 4),
+            (&["-d", "180"], AdcRate::System, Some(180), 4),
+            (&["-d", "3", "-F", "3e6"], AdcRate::Hz(3e6), Some(3), 4),
+            (&["-d", "4", "-F", "12e6"], AdcRate::Hz(12e6), Some(4), 4),
+            (&["-F", "auto", "-d", "5"], AdcRate::Auto, Some(5), 4),
+            (&["-d", "0"], AdcRate::System, Some(0), 4),
+            (&["-S", "0"], AdcRate::System, None, 0),
+            (&["-S", "8", "-r", "0.2", "-g", "77"], AdcRate::System, None, 8),
+        ];
+        for (args, adc_rate, decim, g) in opts {
+            let mut p = RxParams { sym_rate: sr, adc_rate, decim, ddc_gain: g, ..Default::default() };
+            if args.contains(&"-r") {
+                p.rolloff = 0.2;
+                p.gold = 77;
+            }
+            rx_compare(&exe, &rx_args(sr, args), &p);
+            n += 1;
+        }
+    }
+    // roll-offs / Gold codes on a few rates
+    for (sr, ro, gold) in [(500e3, "0.25", 7u32), (33333.0, "0.20", 262142), (125e3, "0.35", 1000)] {
+        let p = RxParams { sym_rate: sr, rolloff: ro.parse().unwrap(), gold, ..Default::default() };
+        rx_compare(&exe, &rx_args(sr, &["-r", ro, "-g", &gold.to_string()]), &p);
+        n += 1;
+    }
+    eprintln!("dvbs2-rx --dump-coefs: {n} option sets identical (output or error message)");
+}
+
+/// dvbs2-rx built with `printf` hooked in its --dump-coefs branch: before
+/// the dump it prints fs, sr (main's own variables, after the ADC-rate
+/// rules), DDC_FINC and the RF bandwidth decision as main computes them.
+fn rx_rates_tool() -> Option<PathBuf> {
+    let r = fw_root()?;
+    let sw = r.join("dvbs2/sw");
+    let src = write_tmp(
+        "rx_rates_harness.c",
+        &format!(
+            r#"#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+static int hooked;
+static int hook(double fs, double sr, double offset, double rolloff, const char *fmt, ...)
+{{
+	if (!hooked) {{
+		hooked = 1;
+		printf("%.17g %.17g %u ", fs, sr, (uint32_t)(int64_t)llround(-offset / fs * 4294967296.0));
+		if (fabs(fs - 12e6) > 1.0)
+			printf("%.0f\n", fmax(sr * (1 + rolloff) * 1.2, 200e3));
+		else
+			printf("none\n");
+	}}
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vprintf(fmt, ap);
+	va_end(ap);
+	return n;
+}}
+#define printf(...) hook(fs, sr, offset, rolloff, __VA_ARGS__)
+#include "{}/dvbs2_rx.c"
+"#,
+            sw.display()
+        ),
+    );
+    build("rx_rates_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[])
+}
+
+#[test]
+fn rx_rates_vs_dvbs2_rx_c() {
+    let Some(exe) = rx_rates_tool() else { return skip("dvbs2-rx rates harness") };
+    let mut n = 0;
+    for sr in [20e3, 33333.0, 33333.33, 66666.67, 100e3, 187.5e3, 250e3, 333333.0, 500e3, 1e6, 1.5e6, 2e6, 3e6, 4e6] {
+        for (args, adc_rate, decim) in [
+            (&[][..], AdcRate::System, None),
+            (&["-F", "auto"][..], AdcRate::Auto, None),
+            (&["-F", "30.72e6"][..], AdcRate::Hz(30.72e6), None),
+            (&["-F", "12000300"][..], AdcRate::Hz(12000300.0), None),
+            (&["-d", "3"][..], AdcRate::System, Some(3)),
+            (&["-d", "180"][..], AdcRate::System, Some(180)),
+            (&["-d", "4", "-F", "12e6"][..], AdcRate::Hz(12e6), Some(4)),
+        ] {
+            for (off, ro) in [(0.0, "0.35"), (-123456.7, "0.25"), (1.5e6, "0.20")] {
+                let mut a = rx_args(sr, args);
+                a.extend(["-o".to_string(), format!("{off:?}"), "-r".into(), ro.into()]);
+                let p = RxParams { sym_rate: sr, adc_rate, decim, offset_hz: off, rolloff: ro.parse().unwrap(), ..Default::default() };
+                let av: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
+                let o = Command::new(&exe).args(&av).output().unwrap();
+                let out = String::from_utf8(o.stdout).unwrap();
+                match p.setup() {
+                    Ok(s) => {
+                        assert!(o.status.success(), "{a:?}");
+                        let (first, rest) = out.split_once('\n').unwrap();
+                        let f: Vec<&str> = first.split_whitespace().collect();
+                        assert_eq!(f[0].parse::<f64>().unwrap(), s.fs, "{a:?}: fs");
+                        assert_eq!(f[1].parse::<f64>().unwrap(), s.sym_rate, "{a:?}: symbol rate");
+                        assert_eq!(f[2].parse::<u32>().unwrap(), s.ddc_finc, "{a:?}: DDC_FINC");
+                        let rf = s.rf_bandwidth.map(|b| plutosat_dsp::cfmt::f(b, 0, false)).unwrap_or("none".into());
+                        assert_eq!(f[3], rf, "{a:?}: RF bandwidth");
+                        assert_eq!(rest, s.dump_coefs(), "{a:?}");
+                        n += 1;
+                    }
+                    Err(_) => assert_eq!(o.status.code(), Some(2), "{a:?}"),
                 }
-                let mut args = vec!["--dump-coefs".to_string(), "-s".into(), sr.to_string(), "-r".into(), ro.into(), "-g".into(), gold.to_string()];
-                if dec > 0 {
-                    args.push("-d".into());
-                    args.push(dec.to_string());
-                }
-                let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                let c = String::from_utf8(run(&exe, &a, b"").stdout).unwrap();
-                let p = RxParams {
-                    sym_rate: sr,
-                    decim: (dec > 0).then_some(dec),
-                    rolloff: ro.parse().unwrap(),
-                    gold,
-                    ..Default::default()
-                };
-                assert_eq!(p.setup().unwrap().dump_coefs(), c, "sr {sr} dec {dec} rolloff {ro}");
-                n += 1;
             }
         }
     }
-    eprintln!("dvbs2-rx --dump-coefs: {n} configurations identical");
+    eprintln!("dvbs2-rx fs / symbol rate / DDC_FINC / RF bandwidth: {n} configurations identical");
 }
 
 #[test]
 fn rx_vs_rxfixed_py() {
     let ros = [0.35, 0.25, 0.2];
     let decs: Vec<u32> = (1..=32).collect();
-    let Some(out) = py(&["rxfixed", &format!("{ros:?}"), &format!("{decs:?}")]) else { return skip("rxfixed.py") };
+    let totals: Vec<u32> = (1..=1030).collect();
+    let Some(out) = py(&["rxfixed", &format!("{ros:?}"), &format!("{decs:?}"), &format!("{totals:?}")]) else {
+        return skip("rxfixed.py");
+    };
     let mut lines = out.lines();
     for ro in ros {
         let v = ints(lines.next().unwrap().strip_prefix("timing ").unwrap());
@@ -313,6 +438,22 @@ fn rx_vs_rxfixed_py() {
         let ours: Vec<i64> = rx::ddc_coefs(d as usize).iter().map(|&c| c as i64).collect();
         assert_eq!(v, ours, "ddc dec {d}");
     }
+    let mut supported = 0;
+    for d in totals {
+        let l = lines.next().unwrap().strip_prefix("cfg ").unwrap();
+        let ours = rx::ddc_config(d, 4);
+        if l == "none" {
+            assert!(ours.is_none(), "ddc_config({d}): the model refuses it");
+            assert!(rx::ddc_split(d).is_none());
+            continue;
+        }
+        let c = ours.unwrap_or_else(|| panic!("ddc_config({d}): the model supports it"));
+        let v = ints(l);
+        assert_eq!(&v[..4], &[c.r as i64, c.d as i64, c.cic_shift as i64, c.shift as i64], "ddc_config({d})");
+        assert_eq!(&v[4..], &c.coefs.iter().map(|&x| x as i64).collect::<Vec<_>>()[..], "ddc_config({d}) coefs");
+        supported += 1;
+    }
+    eprintln!("rxfixed.ddc_config: 1..1030 identical, {supported} supported");
     let g = ints(lines.next().unwrap().strip_prefix("gains ").unwrap());
     let (tk, ti) = rx::timing_gains(0.002);
     let (pk, pi) = rx::pll_gains(0.002);

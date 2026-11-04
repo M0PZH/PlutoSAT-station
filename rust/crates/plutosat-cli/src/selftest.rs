@@ -28,7 +28,8 @@ pub struct SelftestArgs {
     /// loopback: digital (AD9363 BIST) or rf (external cable)
     #[arg(short = 'L', default_value = "digital", value_parser = ["digital", "rf"])]
     pub lb: String,
-    /// symbol rate (12 MS/s / (2 x symbol rate) must be 1..32)
+    /// symbol rate, 12 MS/s / (2 x 1..32): the transmitter interpolates by
+    /// at most 64, the receiver supports all of these
     #[arg(short = 's', default_value = "1000000", value_parser = parse_hz)]
     pub sym_rate: f64,
     #[arg(short = 'm', default_value = "qpsk1/4")]
@@ -70,11 +71,20 @@ const FS: f64 = 12e6;
 static TX_QUIT: AtomicBool = AtomicBool::new(false);
 
 pub fn main(a: SelftestArgs) -> Res<i32> {
+    // the transmitter interpolates by FS / SR = 2..64; the receiver's DDC
+    // decimation FS / (2 SR) must be one `plutosat rx` supports (the same
+    // rules as for -d; dvbs2-selftest asks dvbs2-rx --dump-coefs)
     let dec = (FS / (2.0 * a.sym_rate)).floor();
-    if dec * 2.0 * a.sym_rate != FS || !(1.0..=32.0).contains(&dec) {
-        return fail(format!("plutosat selftest: symbol rate must divide {FS:.0} / 2 (2 x symbol rate x 1..32)"));
+    if dec * 2.0 * a.sym_rate != FS || !(2.0..=64.0).contains(&(2.0 * dec)) {
+        return fail(format!("plutosat selftest: symbol rate must be {FS:.0} / (2 x 1..32) (transmitter: {FS:.0} / SR = 2..64)"));
     }
     let dec = dec as u32;
+    if (RxParams { sym_rate: a.sym_rate, decim: Some(dec), ..Default::default() }).setup().is_err() {
+        return fail(format!(
+            "plutosat selftest: the receiver does not support decimation {dec} (symbol rate {:.0} at {FS:.0})",
+            a.sym_rate
+        ));
+    }
     let rf = a.lb == "rf";
     if rf && a.atten < 30.0 {
         eprintln!("warning: TX attenuation {} dB < 30 dB", a.atten);

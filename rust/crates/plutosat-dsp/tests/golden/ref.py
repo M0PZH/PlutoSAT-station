@@ -6,8 +6,9 @@ one line of space-separated values per item (or writes files).
        '<json list of [fouts, npairs]>'
       nbiq.design() for each entry, finc_for() for each offset, the LUT,
       fir_check() for each channel set, the model's limits
-  rxfixed '<json list of rolloffs>' '<json list of decimations>'
-      rxfixed.timing_coefs, ddc_coefs, timing_gains, pll_gains, fs_threshold
+  rxfixed '<json list of rolloffs>' '<json list of decimations>' ['<json list of total decimations>']
+      rxfixed.timing_coefs, ddc_coefs, ddc_config (R D cic_shift shift coefs, or none),
+      timing_gains, pll_gains, fs_threshold
   txmodel '<json list of [sps, rolloff]>' '<json list of gold codes>'
       txmodel.rrc_coefs(sps, rolloff, 16), gold_init
   grframes RATE_IDX ROLLOFF NPKT SEED TS_OUT FRAMES_OUT
@@ -57,6 +58,12 @@ elif cmd == "rxfixed":
         line("timing", *fx.timing_coefs(ro).ravel().tolist())
     for d in json.loads(args[1]):
         line("ddc", *fx.ddc_coefs(d).tolist())
+    for d in json.loads(args[2]) if len(args) > 2 else []:
+        try:
+            c = fx.ddc_config(d)
+            line("cfg", c["R"], c["D"], c["cic_shift"], c["shift"], *c["coefs"].tolist())
+        except ValueError:
+            line("cfg", "none")
     line("gains", *fx.timing_gains(), *fx.pll_gains(), fx.fs_threshold())
 elif cmd == "txmodel":
     import txmodel as m
