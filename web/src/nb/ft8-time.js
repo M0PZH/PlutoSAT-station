@@ -89,10 +89,11 @@ export class Ft8Clock {
  * flushes the worker's slot first.
  *
  * Times go to the worker relative to `base` (midnight UTC of the first
- * block; slots stay aligned): at Unix-epoch magnitudes (1.7e9 s) a double
- * resolves only 0.24 µs, less than the worker's boundary tolerance
- * (1e-9 of a slot index), so a slot boundary could come out a hair early.
- * Add `base` to the slot times the worker reports.
+ * block; slots stay aligned). The worker cuts slots in integer sample
+ * numbers (ft8-slots.js) and takes absolute Unix times as well; the
+ * relative times were the work-around for an older worker that compared
+ * float slot indices (at 1.7e9 s a boundary could come out one ulp
+ * early). Add `base` to the slot times the worker reports.
  */
 export class Ft8Feed {
   constructor({ rate = 12000, period = 15, tolerance = 0.005, maxBack = 2 } = {}) {

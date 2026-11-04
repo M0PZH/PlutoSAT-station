@@ -195,3 +195,35 @@ test('FT8 decode path: synthesized 12 kHz slot -> NbFt8 (clock, feed) -> plutosa
   assert.equal(worker.terminated, true);
   assert.equal(nb.store.state.ft8State, 'off');
 });
+
+test('plutosat-ft8 worker with absolute Unix times: one decodes per slot, the slot cut at its boundary', { skip: !existsSync(wasmPath) && 'no plutosat_ft8.wasm (npm run wasm)' }, async () => {
+  const bytes = readFileSync(wasmPath);
+  const { loadFt8 } = await import(resolve(crateJs, 'ft8.js'));
+  const enc = (await loadFt8(bytes)).decoder('FT4');
+  // FT4 at 48 kHz from 2.3 s before slot T0 + 7.5 to 1 s after slot T0 + 15: the block
+  // times summed up in floating point at 1.76e9 s (they land a few ulp off the boundaries)
+  const rate = 48000, t0 = T0 + 7.5 - 2.3, total = Math.round((2.3 + 7.5 + 1) * rate);
+  const audio = new Float32Array(total);
+  let seed = 3;
+  const rnd = () => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 4294967296);
+  for (let i = 0; i < total; i++) audio[i] = 0.02 * Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+  const tx = enc.encode('CQ DL2SIM JO31', 1800);   // 12 kHz: repeat each sample 4 times
+  const start = Math.round((2.3 + 0.5) * rate), amp = 0.02 * Math.sqrt(2 * 2500 / 24000 * 10 ** (-6 / 10));
+  for (let i = 0; i < tx.length * 4; i++) audio[start + i] += amp * tx[i >> 2];
+  const worker = await inlineWorker();
+  const got = [];
+  worker.onmessage = (e) => got.push(e.data);
+  worker.postMessage({ type: 'init', wasm: bytes, mode: 'FT4' });
+  let t = t0;
+  for (let k = 0; k * 1024 < total; k++) {
+    worker.postMessage({ type: 'audio', samples: audio.slice(k * 1024, (k + 1) * 1024), sampleRate: rate, time: t });
+    t += 1024 / rate;
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  const slots = got.filter((m) => m.type === 'decodes').map((m) => m.slot);
+  assert.deepEqual(slots, [T0, T0 + 7.5], `${JSON.stringify(got.filter((m) => m.type !== 'decodes'))}`);
+  const d = got.find((m) => m.type === 'decodes' && m.slot === T0 + 7.5).results.find((r) => r.text === 'CQ DL2SIM JO31');
+  assert.ok(d, 'decoded');
+  assert.equal(d.slot, T0 + 7.5);
+  assert.ok(Math.abs(d.dt) < 0.05, `dt ${d.dt}`);
+});

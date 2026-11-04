@@ -128,7 +128,10 @@ const pcm = dec.encode('CQ M0ABC IO91', 1500);     // 12 kHz Float32Array
 
 [`js/ft8-worker.js`](js/ft8-worker.js) is a module Worker that collects
 audio blocks (`{type:'audio', samples, sampleRate, time}` with `time` the
-UTC of the first sample), cuts them into slots and posts
+UTC of the first sample), cuts them into slots by their time stamps
+([`js/ft8-slots.js`](js/ft8-slots.js): integer sample arithmetic, exact at
+Unix-epoch times; jitter, gaps and clock steps handled; tests:
+`node --test js/ft8-slots.test.mjs`) and posts
 `{type:'decodes', slot, mode, results, ms}` at the end of every slot;
 [`js/ft8-capture-worklet.js`](js/ft8-capture-worklet.js) is an
 AudioWorklet that feeds it, and [`js/example.html`](js/example.html) a
