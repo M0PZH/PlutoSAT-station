@@ -1,0 +1,155 @@
+// Settings of the selected receive slot: frequency, symbol rate, MODCOD,
+// pilots, roll-off, start / stop. Fields are edited locally and sent with
+// Apply (the daemon restarts a running slot with the new configuration).
+import { Segmented } from 'hamui';
+import { SYM_RATE_PRESETS, checkSymRate, formatSymRate, offsetFor, downlinkOfSlot, modcodLabel, formatMHz, formatOffset } from '../../freq.js';
+import { el, showError } from '../util.js';
+
+const field = (label, control, help) => el('div', { class: 'ham-field' }, [el('label', { text: label }), control, help]);
+
+export default {
+  type: 'datv-control',
+  title: 'Receiver settings',
+  description: 'Frequency, symbol rate, MODCOD, pilots, roll-off; start and stop the receive slot.',
+  sizes: ['M', 'L'],
+  size: 'L',
+  mount(ctx) {
+    const { store } = ctx;
+    const station = store.station;
+    const n = store.state.slot;
+    const info = store.state.info || {};
+    const form = el('form', { class: 'ps-form', novalidate: true });
+    ctx.el.append(form);
+
+    // frequency (downlink MHz)
+    const freq = el('input', { class: 'ham-input ham-mono', type: 'text', inputmode: 'decimal', 'aria-label': 'Downlink frequency in MHz' });
+    const freqHelp = el('div', { class: 'ham-field-help' });
+    // symbol rate
+    const srSel = el('select', { class: 'ham-select', 'aria-label': 'Symbol rate' });
+    for (const sr of SYM_RATE_PRESETS) {
+      const chk = checkSymRate(sr, info);
+      srSel.append(el('option', { value: String(sr), text: `${formatSymRate(sr)}${chk.ok ? '' : ' (not supported)'}` }));
+    }
+    srSel.append(el('option', { value: 'custom', text: 'Custom…' }));
+    const srCustom = el('input', { class: 'ham-input ham-mono', type: 'text', inputmode: 'decimal', placeholder: 'kS/s', 'aria-label': 'Custom symbol rate in kS/s', hidden: true });
+    const srHelp = el('div', { class: 'ham-field-help' });
+    // MODCOD
+    const mcSel = el('select', { class: 'ham-select', 'aria-label': 'MODCOD' });
+    mcSel.append(el('option', { value: 'auto', text: 'Auto (scan)' }));
+    for (const m of info.modcods || []) mcSel.append(el('option', { value: m, text: modcodLabel(m) }));
+    const pilots = el('input', { type: 'checkbox' });
+    const pilotsLbl = el('label', { class: 'ham-switch' }, [pilots, ' Pilots']);
+    const rollEl = el('div', { class: 'ham-seg ham-seg-sm ham-seg-mono' });
+    const roll = new Segmented(rollEl, { items: (info.rolloffs || [0.35, 0.25, 0.2]).map((r) => ({ value: String(r), label: r.toFixed(2) })), label: 'Roll-off' });
+    // advanced
+    const gold = el('input', { class: 'ham-input ham-input-sm ham-mono', type: 'number', min: 0, max: 262142, 'aria-label': 'Gold code' });
+    const iters = el('input', { class: 'ham-input ham-input-sm ham-mono', type: 'number', min: 1, max: 63, 'aria-label': 'LDPC iterations' });
+    const ddc = el('input', { class: 'ham-input ham-input-sm ham-mono', type: 'number', min: 0, max: 8, 'aria-label': 'DDC gain' });
+    const adv = el('details', { class: 'ps-adv' }, [el('summary', { text: 'Advanced' }),
+      el('div', { class: 'ps-form-row' }, [field('Gold code', gold), field('LDPC iterations', iters), field('DDC gain 2^N', ddc)])]);
+
+    const apply = el('button', { class: 'ham-btn ham-btn-primary', type: 'submit', text: 'Apply' });
+    const startBtn = el('button', { class: 'ham-btn', type: 'button', text: 'Start' });
+    const msg = el('div', { class: 'ham-field-error', role: 'alert' });
+
+    form.append(
+      el('div', { class: 'ps-form-row' }, [field('Downlink MHz', freq, freqHelp), field('Symbol rate', el('div', { class: 'ps-stack' }, [srSel, srCustom]), srHelp)]),
+      el('div', { class: 'ps-form-row' }, [field('MODCOD', mcSel), field('Roll-off', rollEl), el('div', { class: 'ham-field ps-pilots' }, [el('label', { text: ' ' }), pilotsLbl])]),
+      adv,
+      el('div', { class: 'ps-form-actions' }, [startBtn, el('span', { class: 'ham-spacer' }), apply]),
+      msg,
+    );
+
+    let dirty = false;
+    const markDirty = () => { dirty = true; validate(); };
+    for (const x of [freq, srCustom, gold, iters, ddc]) x.addEventListener('input', markDirty);
+    for (const x of [srSel, mcSel, pilots]) x.addEventListener('change', markDirty);
+    roll.on('change', markDirty);
+    srSel.addEventListener('change', () => { srCustom.hidden = srSel.value !== 'custom'; if (!srCustom.hidden) srCustom.focus(); });
+
+    const symRate = () => (srSel.value === 'custom' ? parseFloat(srCustom.value) * 1e3 : +srSel.value);
+    const downlink = () => parseFloat(String(freq.value).replace(',', '.')) * 1e6;
+
+    function validate() {
+      const r = store.state.radio;
+      const sr = symRate();
+      const chk = checkSymRate(sr, info);
+      srHelp.textContent = chk.ok ? `decimation ${chk.decimation}` : chk.reason;
+      srHelp.className = chk.ok ? 'ham-field-help' : 'ham-field-error';
+      let ok = chk.ok;
+      const dl = downlink();
+      if (!Number.isFinite(dl)) { freqHelp.textContent = 'MHz, e.g. 10494.750'; freqHelp.className = 'ham-field-error'; ok = false; }
+      else if (r) {
+        const off = offsetFor(dl, r.rx_lo_hz, store.state.lnbLo);
+        const lim = (info.adc_rate_hz ?? 12e6) / 2;
+        const inside = Math.abs(off) < lim;
+        freqHelp.textContent = inside ? `IF offset ${formatOffset(off)}` : `outside the received span (±${lim / 1e6} MHz around ${formatMHz(r.rx_lo_hz + store.state.lnbLo)})`;
+        freqHelp.className = inside ? 'ham-field-help' : 'ham-field-error';
+        ok &&= inside;
+      }
+      pilots.disabled = mcSel.value === 'auto';
+      pilotsLbl.title = pilots.disabled ? 'The MODCOD scan tries both' : '';
+      apply.disabled = !ok || !dirty || !store.state[`rx${n}`]?.available;
+      return ok;
+    }
+
+    function load() {
+      const s = store.state[`rx${n}`], r = store.state.radio;
+      const avail = !!s?.available;
+      form.classList.toggle('is-unavailable', !avail);
+      for (const x of form.querySelectorAll('input, select, button')) x.disabled = !avail;
+      if (!avail) { msg.textContent = s ? `Receive slot ${n} is not available in this bitstream.` : ''; startBtn.textContent = 'Start'; return; }
+      startBtn.textContent = s.running ? 'Stop' : 'Start';
+      startBtn.className = `ham-btn ${s.running ? 'ham-btn-danger' : ''}`;
+      if (dirty) { validate(); return; }
+      const c = s.config || {};
+      if (r) freq.value = formatMHz(downlinkOfSlot(c.offset_hz ?? 0, r.rx_lo_hz, store.state.lnbLo), 4);
+      const preset = SYM_RATE_PRESETS.find((p) => Math.abs(p - c.sym_rate) < 1);
+      srSel.value = preset ? String(preset) : 'custom';
+      srCustom.hidden = !!preset;
+      srCustom.value = c.sym_rate ? String(+(c.sym_rate / 1e3).toFixed(3)) : '';
+      mcSel.value = c.modcod ?? 'auto';
+      pilots.checked = !!c.pilots;
+      roll.select(String(c.rolloff ?? 0.35), { silent: true });
+      gold.value = c.gold ?? 0; iters.value = c.iterations ?? 30; ddc.value = c.ddc_gain ?? 4;
+      msg.textContent = '';
+      validate();
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!validate()) return;
+      const r = store.state.radio;
+      const patch = {
+        offset_hz: Math.round(offsetFor(downlink(), r.rx_lo_hz, store.state.lnbLo)),
+        sym_rate: symRate(),
+        modcod: mcSel.value,
+        pilots: pilots.checked,
+        rolloff: +roll.value,
+        gold: +gold.value, iterations: +iters.value, ddc_gain: +ddc.value,
+      };
+      apply.disabled = true;
+      try {
+        await station.configureSlot(n, patch);
+        dirty = false;
+        msg.textContent = '';
+        load();
+      } catch (err) {
+        msg.textContent = err.message;
+        apply.disabled = false;
+      }
+    });
+    startBtn.addEventListener('click', async () => {
+      const s = store.state[`rx${n}`];
+      startBtn.disabled = true;
+      try { await (s?.running ? station.stopSlot(n) : station.startSlot(n)); } catch (err) { showError(err, s?.running ? 'Stop failed' : 'Start failed'); }
+      startBtn.disabled = false;
+      load();
+    });
+
+    const off = store.watch([`rx${n}`, 'radio', 'lnbLo'], load);
+    load();
+    ctx.setStatus(`slot ${n}`);
+    return () => { off(); roll.destroy(); };
+  },
+};

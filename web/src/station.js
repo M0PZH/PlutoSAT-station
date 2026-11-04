@@ -1,0 +1,186 @@
+// The station model: REST state, the /ws connection and the shared store the
+// dashboard widgets read. Widgets subscribe to streams through
+// station.want(), which keeps the socket's subscription set in step.
+//
+// Store keys:
+//   role, session, info, radio, spectrumCfg, conn {state, retryIn, reason}
+//   slot (selected receive slot), rx0 / rx1 (slot objects: available, running, config),
+//   status0 / status1 (rx.status), media0 / media1 (rx.media), events (newest first)
+//   lnbLo (Hz), audioTarget (s)
+// Store events: 'spectrum', 'constellation', 'video', 'audio' (parsed binary messages)
+import { createStore } from 'hamui-dashboard';
+import { api, ServerClock, setUnauthorizedHandler } from './api/rest.js';
+import { Socket } from './api/socket.js';
+import { KIND } from './api/frames.js';
+import { DEFAULT_LNB_LO } from './freq.js';
+
+const SETTINGS_KEY = 'plutosat-settings';
+
+function loadSettings() {
+  try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch { return {}; }
+}
+
+export class Station {
+  constructor({ onLoggedOut } = {}) {
+    const s = loadSettings();
+    this.store = createStore({
+      role: 'none', session: null, info: null, radio: null, spectrumCfg: null,
+      conn: { state: 'idle' }, slot: s.slot ?? 0,
+      rx0: null, rx1: null, status0: null, status1: null, media0: null, media1: null,
+      events: [], lnbLo: s.lnbLo ?? DEFAULT_LNB_LO, audioTarget: s.audioTarget ?? 0.12,
+    });
+    this.store.station = this;
+    this.players = new Map();     // slot -> Player (registered by the video widget)
+    this.serverClock = new ServerClock();
+    this.socket = new Socket({ url: '/ws' });
+    this.onLoggedOut = onLoggedOut;
+    setUnauthorizedHandler(() => this._checkSession());
+    this._bind();
+  }
+
+  get state() { return this.store.state; }
+
+  saveSettings(patch) {
+    this.store.set(patch);
+    const { slot, lnbLo, audioTarget } = this.store.state;
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify({ slot, lnbLo, audioTarget })); } catch { /* private mode */ }
+  }
+
+  async start(session) {
+    this.store.set({ session, role: session.role });
+    const info = await this.serverClock.measure();
+    this.store.set({ info });
+    const [radio, slots] = await Promise.all([api.radio().catch(() => null), api.slots().catch(() => [])]);
+    const patch = { radio };
+    for (const sl of slots || []) {
+      patch[`rx${sl.slot}`] = sl;
+      if (sl.status) patch[`status${sl.slot}`] = sl.status;
+    }
+    if (patch.rx1 && !patch.rx1.available && this.state.slot === 1) patch.slot = 0;
+    this.store.set(patch);
+    api.spectrum().then((c) => this.store.set({ spectrumCfg: c })).catch(() => {});
+    this.socket.connect();
+    // keep the daemon clock offset fresh (latency figures)
+    this._clockTimer = setInterval(() => this.serverClock.measure().catch(() => {}), 30000);
+    for (let i = 1; i <= 4; i++) setTimeout(() => this.serverClock.measure().catch(() => {}), i * 700);
+  }
+
+  stop() {
+    clearInterval(this._clockTimer);
+    this.socket.close();
+  }
+
+  /** Subscribe to streams while a widget needs them. Returns the release function. */
+  want(streams, options) { return this.socket.want(streams, options); }
+
+  async _checkSession() {
+    try {
+      const s = await api.session();
+      if (s.role === 'none' && s.login_required) { this.stop(); this.onLoggedOut?.(); return true; }
+      if (s.role !== this.state.role) this.store.set({ role: s.role, session: s });
+    } catch { /* offline: the socket shows it */ }
+    return false;
+  }
+
+  _bind() {
+    const sock = this.socket, store = this.store;
+    let failures = 0;
+    sock.addEventListener('state', (e) => {
+      store.set({ conn: e.detail });
+      if (e.detail.state === 'open') failures = 0;
+    });
+    sock.addEventListener('disconnect', async (e) => {
+      // an upgrade refused before opening is often an expired session (401)
+      if (!e.detail.opened && ++failures >= 2) {
+        if (await this._checkSession()) return;
+      }
+      if (e.detail.opened) {
+        // refresh the REST state on reconnect (the daemon may have restarted)
+        api.slots().then((slots) => {
+          const patch = {};
+          for (const sl of slots || []) patch[`rx${sl.slot}`] = sl;
+          store.set(patch);
+        }).catch(() => {});
+      }
+    });
+    sock.addEventListener('message', (e) => this._onJson(e.detail));
+    sock.addEventListener('frame', (e) => {
+      const f = e.detail;
+      switch (f.kind) {
+        case KIND.VIDEO: store.emit('video', f); break;
+        case KIND.AUDIO: store.emit('audio', f); break;
+        case KIND.CONSTELLATION: store.emit('constellation', f); break;
+        case KIND.SPECTRUM: store.emit('spectrum', f); break;
+        default: break;
+      }
+    });
+  }
+
+  _onJson(m) {
+    const store = this.store;
+    switch (m.type) {
+      case 'hello':
+        if (m.role && m.role !== store.state.role) store.set({ role: m.role });
+        break;
+      case 'rx.status':
+        store.set({ [`status${m.slot}`]: m });
+        break;
+      case 'rx.config': {
+        const prev = store.state[`rx${m.slot}`] || { slot: m.slot, available: true };
+        store.set({ [`rx${m.slot}`]: { ...prev, running: m.running, config: m.config } });
+        break;
+      }
+      case 'rx.media':
+        store.set({ [`media${m.slot}`]: m });
+        break;
+      case 'radio': {
+        const { type, ...r } = m;
+        store.set({ radio: r });
+        break;
+      }
+      case 'spectrum.config': {
+        const { type, ...c } = m;
+        store.set({ spectrumCfg: c });
+        break;
+      }
+      case 'event':
+        store.set({ events: [m, ...store.state.events].slice(0, 200) });
+        break;
+      case 'pong':
+        if (m.sentAt != null && m.mono_us != null) this.serverClock.sample(m.sentAt, performance.now() / 1000, m.mono_us);
+        break;
+      case 'error':
+        console.warn('plutosatd:', m.message);
+        break;
+      default:
+        break;   // unknown types are ignored (api.md)
+    }
+  }
+
+  // ---- actions (errors propagate to the caller, which shows them) ----
+
+  async configureSlot(n, patch, { start = false } = {}) {
+    const sl = await api.setSlot(n, patch);
+    this.store.set({ [`rx${n}`]: sl, ...(sl.status ? { [`status${n}`]: sl.status } : {}) });
+    if (start && !sl.running) return this.startSlot(n);
+    return sl;
+  }
+
+  async startSlot(n) {
+    const sl = await api.start(n);
+    this.store.set({ [`rx${n}`]: sl });
+    return sl;
+  }
+
+  async stopSlot(n) {
+    const sl = await api.stop(n);
+    this.store.set({ [`rx${n}`]: sl });
+    return sl;
+  }
+
+  async setRadio(patch) {
+    const r = await api.setRadio(patch);
+    this.store.set({ radio: r });
+    return r;
+  }
+}

@@ -1,0 +1,108 @@
+/* PlutoSAT front end: page layout and the widgets' own bits. Everything else
+   comes from HamUI (tokens, components) and HamUI-Dashboard (grid, cards).
+   No web fonts are loaded (the station may have no internet): HamUI's font
+   stacks fall back to the system fonts. */
+
+html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(--ham-fg); }
+.ps-page { padding-block: var(--ham-space-4) var(--ham-space-6); }
+.ps-dash.hd { --hd-row: 170px; }
+.ps-toolbar-right { display: flex; align-items: center; gap: var(--ham-space-2); flex-wrap: wrap; }
+.ps-conn { min-width: 0; }
+.hd-toolbar-extra { flex-wrap: wrap; }
+
+/* phones: one column, every card full width (HamUI-Dashboard has 2 columns down to 0) */
+@media (max-width: 600px) {
+  .ps-dash.hd { --hd-cols: 1; --hd-row: 140px; }
+  .ps-dash .hd-board > [data-size] { grid-column: 1 / -1; }
+  .ps-page { padding-block: var(--ham-space-3); }
+  .ps-dash .hd-title span { display: none; }
+}
+
+.ps-banner { margin-bottom: var(--ham-space-3); padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--ham-warn) 50%, transparent);
+  border-radius: var(--ham-radius-md); background: color-mix(in srgb, var(--ham-warn) 10%, var(--ham-surface)); font-size: var(--ham-text-sm); }
+.ps-banner p { margin: 0; }
+.ps-banner p + p { margin-top: 6px; }
+
+/* login */
+.ps-login { min-height: 100vh; display: grid; place-items: center; padding: var(--ham-space-4); box-sizing: border-box; }
+.ps-login-box { width: min(380px, 100%); padding: var(--ham-space-5); box-sizing: border-box; display: flex; flex-direction: column; gap: var(--ham-space-4); }
+.ps-login-form { display: flex; flex-direction: column; gap: var(--ham-space-3); }
+.ps-login-form p { margin: 0; }
+.ps-brand { display: flex; align-items: baseline; gap: 10px; font-size: 20px; }
+.ps-brand .ham-faint { font-size: var(--ham-text-sm); }
+.ps-logo { width: 14px; height: 14px; border-radius: 50%; border: 3px solid var(--ham-accent); align-self: center; box-sizing: border-box; }
+.ps-login-dialog { width: min(360px, calc(100vw - 32px)); }
+.ps-settings { width: min(520px, calc(100vw - 32px)); }
+.ps-settings h4 { margin: var(--ham-space-2) 0 0; font-size: var(--ham-text-sm); color: var(--ham-fg-muted); font-weight: 500; }
+
+/* key/value grids */
+.ps-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: var(--ham-text-sm); }
+.ps-kv dt { color: var(--ham-fg-muted); }
+.ps-kv dd { margin: 0; font-family: var(--ham-font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ps-kv-2 { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); }
+.ps-kv-small { font-size: 12px; }
+.ps-kv dd[data-tone="warn"], [data-tone="warn"].ps-scan { color: var(--ham-warn); }
+.ps-kv dd[data-tone="tx"], [data-tone="tx"].ps-scan { color: var(--ham-tx); }
+.ps-kv dd[data-tone="rx"] { color: var(--ham-rx); }
+@container (max-width: 520px) { .ps-kv-2 { grid-template-columns: max-content minmax(0, 1fr); } }
+.hd-card-body { container-type: inline-size; }
+
+/* spectrum */
+.ps-pan { flex: 1; min-height: 0; }
+.ps-pan.ham-panadapter > .ham-spectrum { height: auto; flex: 0 0 var(--ps-split, 55%); min-height: 0; }
+.ps-pan.ham-panadapter > .ham-waterfall { height: auto; flex: 1 1 0; min-height: 0; }
+
+/* receiver status */
+.ps-status { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; flex: 1; }
+.ps-status-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ps-scan { min-height: 1.2em; color: var(--ham-fg-muted); font-family: var(--ham-font-mono); font-size: 12px; }
+.ps-trend { height: 64px; }
+.ps-trend.ham-trend { height: 64px; }
+
+/* constellation: as large a square as the card allows */
+.ps-const { flex: 1; min-height: 0; display: flex; justify-content: center; align-items: stretch; padding: 0 8px 8px; }
+.ps-const > .ham-constellation { height: 100%; width: auto; max-width: 100%; aspect-ratio: 1; border-radius: var(--ham-radius-md); }
+
+/* forms */
+.ps-form { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; overflow: auto; }
+.ps-form-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.ps-form-row > .ham-field { flex: 1 1 140px; }
+.ps-form-actions { display: flex; align-items: center; gap: 8px; margin-top: auto; }
+.ps-stack { display: flex; flex-direction: column; gap: 6px; }
+.ps-pilots { flex: 0 0 auto !important; justify-content: flex-end; }
+.ps-adv summary { cursor: pointer; color: var(--ham-fg-muted); font-size: var(--ham-text-sm); margin-bottom: 8px; }
+.ps-form.is-unavailable { opacity: 0.6; }
+
+/* events */
+.ps-events { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; min-height: 0; font-size: 12px; }
+.ps-events li { display: flex; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--ham-border); }
+.ps-events time, .ps-ev-src { color: var(--ham-fg-faint); font-family: var(--ham-font-mono); white-space: nowrap; }
+.ps-events li[data-level="warn"] { color: var(--ham-warn); }
+.ps-events li[data-level="error"] { color: var(--ham-tx); }
+.ps-events .ps-empty { color: var(--ham-fg-faint); border: 0; }
+
+/* video card */
+.ps-video { flex: 1; min-height: 0; display: flex; }
+.ps-volume { width: 90px; }
+
+/* VideoPanel (generic, components/video-panel.js) */
+.ham-video { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; background: #000; }
+.ham-video-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.ham-video-canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+.ham-video-title { position: absolute; left: 10px; top: 8px; right: 10px; display: flex; gap: 10px; align-items: baseline; pointer-events: none;
+  color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9); font-size: var(--ham-text-sm); }
+.ham-video-title span { color: rgba(255, 255, 255, 0.75); font-family: var(--ham-font-mono); font-size: 11px; }
+.ham-video-msg { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; text-align: center; color: rgba(255, 255, 255, 0.85);
+  font-size: var(--ham-text-sm); pointer-events: none; }
+.ham-video-msg[data-tone="error"] { color: #ff8a80; }
+.ham-video-msg[data-tone="warn"] { color: #ffd180; }
+.ham-video-stats { position: absolute; right: 8px; bottom: 8px; max-width: calc(100% - 16px); max-height: calc(100% - 40px); overflow: auto; margin: 0;
+  display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; padding: 8px 10px; border-radius: var(--ham-radius-md);
+  background: rgba(0, 0, 0, 0.72); color: #eee; font: 11px var(--ham-font-mono); font-variant-numeric: tabular-nums; }
+.ham-video-stats dt { color: rgba(255, 255, 255, 0.6); }
+.ham-video-stats dd { margin: 0; overflow-wrap: anywhere; }
+.ham-video-stats dd[data-tone="warn"] { color: #ffd180; }
+.ham-video-bar { display: flex; align-items: center; gap: 4px; padding: 4px 6px; background: var(--ham-surface); border-top: 1px solid var(--ham-border); }
+.ham-video-bar-group { display: flex; align-items: center; gap: 4px; }
+.ham-video:fullscreen .ham-video-stage, .ham-video:-webkit-full-screen .ham-video-stage { flex: 1; }
+.ham-video-bar .ham-btn[aria-pressed="true"] { color: var(--ham-accent); }

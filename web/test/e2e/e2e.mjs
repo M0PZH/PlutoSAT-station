@@ -1,0 +1,231 @@
+// End-to-end check in headless Chromium (playwright-core) against a running
+// plutosatd --sim that serves this build (http.web_root = station/web/dist).
+//
+//   npm run build
+//   plutosatd -c sim.toml --sim          # see README: sim_ts, passwords, web_root
+//   node test/e2e/e2e.mjs --url http://127.0.0.1:18080 --user user --admin admin --shots DIR
+// or let the test start its own daemon (recommended: a fresh daemon per run):
+//   node test/e2e/e2e.mjs --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots DIR
+//
+// Steps: login page, login, connection, tune away by the settings form (no
+// signal), tune back by clicking the spectrum (lock), sound on, video frames
+// decoded and shown, A/V offset and audio buffer, a slot restart (new
+// timeline) resyncs, admin login shows the radio panel, phone layout puts the
+// video first. Headless Chromium has no H.264 / H.265 / AAC decoders: use an
+// AV1 + Opus sim_ts (tools/make-test-ts.mjs) for the decode checks; with
+// another codec the test checks that the page says the codec is unsupported.
+import { chromium } from 'playwright-core';
+import { mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+
+const args = Object.fromEntries(process.argv.slice(2).reduce((a, v, i, all) => (v.startsWith('--') ? [...a, [v.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : true]] : a), []));
+const URL0 = args.url ?? 'http://127.0.0.1:18080';
+const USER = args.user ?? 'user', ADMIN = args.admin ?? 'admin';
+const SHOTS = args.shots ?? null;
+const EXPECT_DECODE = args['expect-decode'] !== 'false';
+if (SHOTS) mkdirSync(SHOTS, { recursive: true });
+
+let daemon = null;
+if (args.daemon) {
+  const dir = mkdtempSync(join(tmpdir(), 'plutosat-e2e-'));
+  const port = new globalThis.URL(URL0).port || '18080';
+  const cfg = join(dir, 'sim.toml');
+  writeFileSync(cfg, [
+    '[http]', `listen = "127.0.0.1:${port}"`, `web_root = "${resolve('dist')}"`,
+    '[auth]', `user_password = "${USER}"`, `admin_password = "${ADMIN}"`,
+    '[hardware]', 'mode = "sim"', args.ts ? `sim_ts = "${resolve(args.ts)}"` : '',
+    '[rx0]', 'sym_rate = 333000', 'offset_hz = 0', 'modcod = "auto"', 'auto_start = true', '',
+  ].join('\n'));
+  daemon = spawn(resolve(args.daemon), ['-c', cfg, '--sim'], { stdio: ['ignore', 'ignore', 'inherit'] });
+  process.on('exit', () => daemon.kill());
+  for (let i = 0; i < 50; i++) {
+    try { await fetch(`${URL0}/api/info`); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
+  }
+}
+
+const results = [];
+const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`); };
+const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`) }); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(page, fn, arg, timeout = 15000) {
+  try { await page.waitForFunction(fn, arg, { timeout, polling: 200 }); return true; } catch { return false; }
+}
+
+async function smallScreens() {
+  // ------------------------------------------------------------ phone
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, colorScheme: 'dark' });
+  const p2 = await phone.newPage();
+  await p2.goto(URL0);
+  await waitFor(p2, () => !!document.querySelector('.ps-login input[type=password]'));
+  await p2.fill('.ps-login input[type=password]', USER);
+  await p2.click('.ps-login button[type=submit]');
+  await waitFor(p2, () => !!document.querySelector('.hd-card'));
+  const first = await p2.evaluate(() => document.querySelector('.hd-board .hd-card')?.dataset.type);
+  check('phone: video first', first === 'datv-video', first);
+  const cols = await p2.evaluate(() => getComputedStyle(document.querySelector('.hd-board')).gridTemplateColumns.split(' ').length);
+  check('phone: one column', cols === 1, `${cols}`);
+  const overflow = await p2.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+  check('phone: no horizontal scroll', !overflow);
+  await waitFor(p2, () => !!window.plutosat.state.media0?.video?.codec_string, null, 15000);
+  if (await p2.evaluate(() => window.plutosat.state.media0?.video?.codec === 'av1')) {
+    check('phone: video plays', await waitFor(p2, () => (window.plutosat.players.get(0)?.stats().video.shown ?? 0) > 10, null, 20000));
+  }
+  await sleep(1500);
+  await shot(p2, 'phone-top');
+  await p2.evaluate(() => window.scrollTo(0, 900));
+  await sleep(800);
+  await shot(p2, 'phone-scrolled');
+  await phone.close();
+
+  // ------------------------------------------------------------ tablet
+  const tab = await browser.newContext({ viewport: { width: 820, height: 1180 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const p3 = await tab.newPage();
+  await p3.goto(URL0);
+  await waitFor(p3, () => !!document.querySelector('.ps-login input[type=password]'));
+  await p3.fill('.ps-login input[type=password]', USER);
+  await p3.click('.ps-login button[type=submit]');
+  await waitFor(p3, () => !!document.querySelector('.hd-card'));
+  await waitFor(p3, () => (window.plutosat.players.get(0)?.stats().video.shown ?? 0) > 10, null, 20000);
+  await sleep(1500);
+  await shot(p3, 'tablet');
+  await tab.close();
+}
+
+const browser = await chromium.launch({
+  headless: true,
+  args: ['--disable-gpu', '--autoplay-policy=no-user-gesture-required'],
+});
+
+try {
+  // phone and tablet first, while the auto-started slot plays (before any retune)
+  await smallScreens();
+
+  // ------------------------------------------------------------ desktop
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1, colorScheme: 'dark' });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    const url = m.location()?.url ?? '';
+    if (m.type() === 'error' && !url.endsWith('/api/login')) errors.push(`${m.text()} [${url}]`);   // the wrong-password attempt is a 401
+  });
+  page.on('response', (r) => { if (r.status() >= 400 && !r.url().endsWith('/api/login')) errors.push(`HTTP ${r.status()} ${r.url()}`); });
+  await page.goto(URL0);
+
+  const loginShown = await waitFor(page, () => !!document.querySelector('.ps-login input[type=password]'));
+  check('login page shown', loginShown);
+  await shot(page, 'desktop-login');
+  await page.fill('.ps-login input[type=password]', 'wrong');
+  await page.click('.ps-login button[type=submit]');
+  check('wrong password rejected', await waitFor(page, () => /Wrong password/.test(document.querySelector('.ps-login .ham-field-error')?.textContent || ''), null, 5000));
+  await page.fill('.ps-login input[type=password]', USER);
+  await page.click('.ps-login button[type=submit]');
+  check('dashboard after login', await waitFor(page, () => !!document.querySelector('.hd-card[data-type="datv-video"]')));
+  check('websocket live', await waitFor(page, () => document.querySelector('.ps-conn')?.textContent === 'Live'));
+  check('no radio panel for a user', !(await page.$('.hd-card[data-type="radio"]')));
+
+  // 1. the auto-started slot: lock, programme, sound on (a user gesture), video
+  check('receiver locked (auto start)', await waitFor(page, () => window.plutosat.state.status0?.locked === true, null, 20000));
+  await waitFor(page, () => !!window.plutosat.state.media0?.video?.codec_string, null, 15000);
+  await page.waitForSelector('.ps-sound:not([disabled])', { timeout: 10000 }).catch(() => {});
+  if (await page.$('.ps-sound:not([disabled])')) await page.click('.ps-sound');
+  const media = await page.evaluate(() => window.plutosat.state.media0);
+  const vcodec = media?.video?.codec, acodec = media?.audio?.codec;
+  console.log(`programme: ${media?.service?.name} video ${vcodec} (${media?.video?.codec_string}) audio ${acodec}`);
+  const decodes = EXPECT_DECODE && vcodec === 'av1';
+  if (decodes) {
+    check('video frames decoded and shown', await waitFor(page, () => (window.plutosat.players.get(0)?.stats().video.shown ?? 0) > 50, null, 20000));
+    if (acodec === 'opus') {
+      check('audio playing', await waitFor(page, () => window.plutosat.players.get(0)?.stats().audio.state === 'playing', null, 10000));
+      await sleep(5000);
+      const st = await page.evaluate(() => window.plutosat.players.get(0).stats());
+      console.log(JSON.stringify(st));
+      check('clock is the audio', st.sync.clock === 'audio', st.sync.clock);
+      check('A/V offset within one frame', st.sync.avOffsetMs != null && Math.abs(st.sync.avOffsetMs) <= 45, `${st.sync.avOffsetMs?.toFixed(1)} ms`);
+      await sleep(10000);
+      const st2 = await page.evaluate(() => window.plutosat.players.get(0).stats());
+      const ev = st2.audio.underruns + st2.audio.drops - st.audio.underruns - st.audio.drops;
+      check('audio buffer steady (no underruns / drops over 10 s after start-up)', ev === 0 && st2.audio.fill != null && st2.audio.fill > 0.02,
+        `fill ${((st2.audio.fill ?? NaN) * 1000).toFixed(0)} ms, target ${(st2.audio.target * 1000).toFixed(0)} ms (jitter ${(st2.audio.jitter * 1000).toFixed(0)} ms), ${st2.audio.ppm?.toFixed(0)} ppm, start-up underruns ${st.audio.underruns} drops ${st.audio.drops}`);
+      check('A/V offset still within one frame', st2.sync.avOffsetMs != null && Math.abs(st2.sync.avOffsetMs) <= 45, `${st2.sync.avOffsetMs?.toFixed(1)} ms`);
+      check('net→screen latency bounded', st.latency.video != null && st.latency.video < 800, `${st.latency.video?.toFixed(0)} ms`);
+    }
+    await page.click('.hd-card[data-type="datv-video"] .ham-video-bar button:has-text("Stats")');
+    await sleep(1200);
+    await shot(page, 'desktop-locked');
+
+    // 2. the sim plays its TS file in a loop: at the wrap the PTS jumps back
+    //    (discontinuity flag): a new timeline; playback must continue
+    const before = await page.evaluate(() => window.plutosat.players.get(0).stats());
+    const resumed = await waitFor(page, (b) => {
+      const s = window.plutosat.players.get(0)?.stats();
+      return s && s.sync.timelines > b.sync.timelines && s.video.shown > b.video.shown + 50 && s.audio.state !== 'unsupported';
+    }, before, 40000);
+    const after = await page.evaluate(() => window.plutosat.players.get(0).stats());
+    check('resync at a PTS jump / discontinuity (TS loop): new timeline, frames again', resumed,
+      `timelines ${before.sync.timelines}→${after.sync.timelines}, shown ${before.video.shown}→${after.video.shown}, A/V ${after.sync.avOffsetMs?.toFixed(1)} ms`);
+  } else {
+    const msg = await page.waitForFunction(() => document.querySelector('.ham-video-msg:not([hidden])')?.textContent, null, { timeout: 15000 }).then((h) => h.jsonValue(), () => null);
+    check('unsupported codec explained', !!msg && /cannot decode|not supported|secure/i.test(msg), msg ?? '');
+    await sleep(4000);
+    const st = await page.evaluate(() => window.plutosat.players.get(0)?.stats());
+    console.log(`audio without video: state ${st?.audio.state} (${st?.audio.message}) clock ${st?.sync.clock} fill ${st?.audio.fill} underruns ${st?.audio.underruns}`);
+    await sleep(1500);
+    await shot(page, 'desktop-unsupported');
+  }
+
+  // 3. tune away with the settings form: 10491.0 MHz (no simulated carrier there)
+  const freq = '.hd-card[data-type="datv-control"] input[aria-label="Downlink frequency in MHz"]';
+  await page.fill(freq, '10491.0');
+  await page.click('.hd-card[data-type="datv-control"] button[type=submit]');
+  check('form tune applied', await waitFor(page, () => Math.abs((window.plutosat.state.rx0?.config?.offset_hz ?? 0) - 1.25e6) < 1));
+  check('no lock away from the carrier', await waitFor(page, () => !window.plutosat.state.status0?.locked, null, 8000));
+  await sleep(1500);
+
+  // 4. tune back by clicking the spectrum where the simulated carrier is (offset 0 = the RX LO)
+  const target = await page.evaluate(() => { const st = window.plutosat.state; return st.radio.rx_lo_hz + st.lnbLo; });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const specEl = await page.$('.ham-spectrum');
+  await specEl.scrollIntoViewIfNeeded();
+  const box = await specEl.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height * 0.3);   // the view is the received span
+  const tuned = await waitFor(page, (t) => {
+    const st = window.plutosat.state; const c = st.rx0?.config;
+    return c && Math.abs(st.radio.rx_lo_hz + c.offset_hz + st.lnbLo - t) < 20e3;
+  }, target);
+  const got = await page.evaluate(() => { const st = window.plutosat.state; return st.radio.rx_lo_hz + st.rx0.config.offset_hz + st.lnbLo; });
+  check('spectrum click tunes the slot', tuned, `target ${(target / 1e6).toFixed(4)} MHz, tuned ${(got / 1e6).toFixed(4)} MHz`);
+  check('receiver locks again', await waitFor(page, () => window.plutosat.state.status0?.locked === true, null, 20000),
+    await page.evaluate(() => `${window.plutosat.state.status0?.state} ${window.plutosat.state.status0?.modcod}`));
+  if (decodes) {
+    const b2 = await page.evaluate(() => window.plutosat.players.get(0).stats());
+    const back = await waitFor(page, (b) => (window.plutosat.players.get(0)?.stats().video.shown ?? 0) > b.video.shown + 25, b2, 20000);
+    check('video again after retuning (needs the daemon to find the programme again)', back, back ? '' : `media ${JSON.stringify(await page.evaluate(() => window.plutosat.state.media0))}`);
+  }
+  await shot(page, 'desktop-retuned');
+
+  const errorsBeforeLogout = errors.slice();
+  // admin
+  await page.click('.ps-toolbar-right button:has-text("Log out")').catch(() => {});
+  // log out returns to the login page (user password set): log in as admin
+  check('logout returns to the login page', await waitFor(page, () => !!document.querySelector('.ps-login input[type=password]')));
+  await page.fill('.ps-login input[type=password]', ADMIN);
+  await page.click('.ps-login button[type=submit]');
+  check('admin sees the radio panel', await waitFor(page, () => !!document.querySelector('.hd-card[data-type="radio"]')));
+  await sleep(2500);
+  await shot(page, 'desktop-admin');
+  // (401s right after logging out are expected: requests still in flight)
+  const real = [...errorsBeforeLogout, ...errors.slice(errorsBeforeLogout.length).filter((e) => !/401/.test(e))];
+  check('no page errors', real.length === 0, real.join(' | '));
+  await ctx.close();
+
+} finally {
+  await browser.close();
+}
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+process.exit(failed.length ? 1 : 0);

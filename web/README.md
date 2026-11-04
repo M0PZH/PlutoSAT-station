@@ -1,0 +1,174 @@
+# PlutoSAT web front end
+
+The browser UI of the PlutoSAT station (milestone M3: DATV receive). Plain
+JavaScript (ES modules), built with Vite, served by `plutosatd`
+(`http.web_root`). It talks to the daemon only through the protocol in
+[`../docs/api.md`](../docs/api.md): REST under `/api/` and the multiplexed
+WebSocket `/ws`.
+
+UI framework: [HamUI](https://github.com/M0PZH/HamUI) (spectrum, waterfall,
+channel strip, constellation, MER meter, lock steps, forms, dark theme) and
+[HamUI-Dashboard](https://github.com/M0PZH/HamUI-Dashboard) (the card
+layout: users can rearrange, resize, add and remove cards; the layout is kept
+per browser, separately for wide and narrow screens).
+
+## Requirements
+
+* Node.js 20 or newer (developed with Node.js 24.21.0) and npm.
+* For video and sound the browser needs WebCodecs (`VideoDecoder`,
+  `AudioDecoder`) and `AudioWorklet`. Browsers only offer these on a
+  **secure context**: HTTPS, or `http://localhost`. Plain HTTP to the
+  board's LAN address works for everything except video and sound (the page
+  says so). Until the daemon serves HTTPS, use an SSH tunnel:
+  `ssh -L 8080:localhost:8080 root@<board>` and open `http://localhost:8080`.
+* Codecs: whatever the browser's WebCodecs offers. Chrome / Edge on desktop:
+  H.264, H.265 (with hardware support), AV1; AAC, Opus, MP3/MP2. Safari:
+  H.264, H.265, AV1 on recent hardware; `AudioDecoder` only in recent
+  versions (without it the page plays video only and says so). The page
+  checks `isConfigSupported` and names what is missing.
+
+## Develop
+
+```sh
+npm install
+# a simulated station on this PC (see "Simulated daemon" below), then:
+PLUTOSATD=http://127.0.0.1:18080 npm run dev     # default target http://127.0.0.1:8080
+```
+
+`npm run dev` serves the page on http://127.0.0.1:5173 and proxies `/api` and
+`/ws` to the daemon. Set `HOST=0.0.0.0` to reach it from a phone (remember
+the secure-context rule above: use a tunnel or a browser flag for video).
+
+`HAMUI_DIR=../../../HamUI` and `HAMUI_DASHBOARD_DIR=...` build against local
+checkouts instead of the pinned git dependencies.
+
+## Build
+
+```sh
+npm run build        # -> dist/ (about 165 kB JS / 56 kB gzipped, 48 kB CSS; no web fonts, no CDN)
+```
+
+Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
+(on the board the default is `/usr/share/plutosat/web`).
+
+## Test
+
+```sh
+npm test             # unit tests (node:test): frames, A/V sync, audio clock control, reconnect, frequency helpers
+npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
+npm run build
+npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
+```
+
+The end-to-end test starts a fresh `plutosatd --sim` (its own config with
+passwords `user` / `admin`, serving `dist/`), drives headless Chromium
+(`playwright-core`; it uses the Chromium that Playwright has cached in
+`~/.cache/ms-playwright`, run `npx playwright-core install chromium` if there
+is none) through login, tuning (settings form and a click on the spectrum),
+lock, sound on, decoded video, audio clock and A/V offset, the resync at the
+discontinuity when the simulated TS file loops, admin login, and the phone and
+tablet layouts, and saves screenshots. Headless Chromium has no H.264, H.265
+or AAC decoders: use the AV1 + Opus file for the decode checks; with the other
+files the test checks that the page explains the missing codec.
+`--url http://host:port` runs against an already running daemon instead.
+
+### Simulated daemon
+
+```toml
+# sim.toml
+[http]
+listen = "127.0.0.1:18080"
+web_root = "/path/to/station/web/dist"
+[auth]
+user_password = "user"
+admin_password = "admin"
+[hardware]
+mode = "sim"
+sim_ts = "/path/to/station/web/test-ts/av1_opus.ts"
+[rx0]
+sym_rate = 333000
+modcod = "auto"
+auto_start = true
+```
+
+`cargo build -p plutosatd` in `../rust`, then `plutosatd -c sim.toml --sim`.
+The simulated channel carries about 440 kbit/s (333 kS/s QPSK 2/3), so test
+streams must stay below that (the generator uses a 400 kbit/s mux rate).
+`tools/ws-probe.mjs` logs in, subscribes and prints what the daemon sends.
+
+## Structure
+
+```
+index.html, vite.config.js
+src/main.js              boot: theme, session, login page or the station
+src/station.js           REST state + /ws connection -> the dashboard store; actions (tune, start, radio)
+src/freq.js              downlink <-> IF <-> slot offset, symbol rate rules, formatting
+src/api/
+  rest.js                REST client, ServerClock (daemon monotonic clock -> performance.now())
+  socket.js              /ws: reconnect with backoff, resubscribe, ping, sequence gaps
+  frames.js              binary message parser (api.md 3.4)
+src/media/
+  player.js              one Player per slot: VideoDecoder, AudioDecoder, AudioWorklet, canvas
+  sync.js                timeline rules, audio clock, arrival clock (video only), video queue, jitter
+  audio-core.js          AudioRing + FillController: the worklet's buffer, resampler and PI loop
+  audio-worklet.js       the AudioWorkletProcessor (loaded together with audio-core.js)
+  codecs.js              codec ids, codec strings from SPS / sequence headers, ADTS, MPEG audio, Opus
+  pts.js                 33-bit PTS unwrap
+src/components/
+  video-panel.js         VideoPanel: canvas + title, message, stats overlay, control bar (generic)
+src/ui/
+  app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
+  login.js               login page and admin dialog
+  widgets/               dashboard cards: spectrum, video, status, constellation, control, radio, events
+src/css/app.css          page layout and card internals
+test/unit/               node:test unit tests
+test/e2e/e2e.mjs         headless browser test against plutosatd --sim
+tools/                   make-test-ts.mjs, ws-probe.mjs
+```
+
+## How playback works
+
+One `Player` per receive slot owns both decoders and one clock.
+
+* **Audio is the master clock.** Decoded audio goes to an AudioWorklet that
+  reads it from a queue of PTS-stamped buffers through a linear-interpolation
+  resampler. The playback position (the PTS of the sample being played,
+  reported with the AudioContext time and mapped through
+  `getOutputTimestamp()`, so the output latency is included) is the clock.
+* **Drift and jitter.** A slow PI controller on the buffer fill sets the
+  resampling ratio (within ±0.5 %), so a transmitter clock some hundred ppm
+  off neither grows the latency nor runs the buffer dry. On an underrun the
+  worklet outputs silence and restarts at the target fill; above 3x the target
+  (a burst after a stall) it drops the oldest audio back to the target in one
+  step. The target is the user's setting (default 120 ms, 40-500 ms in the
+  video card's options), raised automatically to cover the measured arrival
+  jitter of the last 10 s.
+* **Video** frames are shown when their PTS comes due on the audio clock;
+  frames later than one frame interval are dropped; every `VideoFrame` is
+  closed. AUs are held encoded and given to the decoder (`optimizeForLatency`)
+  shortly before they are due, so the decoder never holds more than a few
+  frames; if its queue still grows, non-reference frames and then everything
+  up to the next key frame are skipped.
+* **Without audio** (video-only service, audio codec not decodable, sound not
+  switched on) the clock follows the arrival times: a PI-controlled delay that
+  keeps a small jitter margin, with the same anti-growth rules.
+* **Timelines.** PTS are unwrapped (33 bit). A video discontinuity flag or a
+  PTS jump over 1 s starts a new timeline: decoder reset, old frames and
+  buffered audio dropped, both streams restart together at the key frame
+  (audio from the key frame's stream time). An audio discontinuity with a
+  continuous PTS is only a gap. Video starts at the first key frame and audio
+  at the same stream time.
+* **Stats** (the video card's Stats button): bit rates, frames shown / late /
+  skipped, audio buffer fill and target, resampling ratio in ppm, underruns and
+  drops, A/V offset, arrival jitter, latency from arrival in the browser to
+  screen and speaker, and from the daemon's receive time stamp (`recv_us`,
+  mapped with `/api/info` `clock` and `pong.mono_us`), PTS minus PCR, server
+  queue drops and sequence gaps.
+
+## Notes
+
+* The LNB LO (downlink = IF + LNB LO, default 9750 MHz) is a per-browser
+  setting under Settings: the daemon does not know it.
+* Admin-only controls (the Radio card) are offered only to admins; the daemon
+  enforces the roles anyway.
+* Receive slot 1 is shown as unavailable while `/api/info` / `/api/rx` say so.
