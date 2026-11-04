@@ -884,6 +884,16 @@ pub struct HwCfg {
     pub sim_sym_rate: f64,
     pub sim_offset_hz: f64,
     pub sim_esn0_db: f64,
+    /// sim: a second DATV signal on the air (for rx1).
+    pub sim2_enabled: bool,
+    pub sim2_modcod: String,
+    pub sim2_pilots: bool,
+    pub sim2_sym_rate: f64,
+    pub sim2_offset_hz: f64,
+    pub sim2_esn0_db: f64,
+    /// sim: the RX core's version, "2.0" (two receive slots) or "1.4" (slot
+    /// 0 only).
+    pub sim_rx_core: String,
     /// sim: the FFT core's version, "1.1" (512..4096 points) or "1.0"
     /// (4096 only).
     pub sim_fft: String,
@@ -899,6 +909,13 @@ impl Default for HwCfg {
             sim_sym_rate: 333e3,
             sim_offset_hz: 0.0,
             sim_esn0_db: 8.0,
+            sim2_enabled: true,
+            sim2_modcod: "qpsk3/4".into(),
+            sim2_pilots: true,
+            sim2_sym_rate: 333e3,
+            sim2_offset_hz: 1.25e6,
+            sim2_esn0_db: 7.0,
+            sim_rx_core: "2.0".into(),
             sim_fft: "1.1".into(),
         }
     }

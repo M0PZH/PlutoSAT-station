@@ -2,7 +2,7 @@
 //! radio and the spectrum; and the choice of hardware (board or simulated).
 
 use crate::auth::Sessions;
-use crate::config::{Config, RadioCfg};
+use crate::config::{Config, RadioCfg, RxConfig};
 use crate::hub::{Hub, SLOTS};
 use crate::nb::band::Band;
 use crate::nb::fake::FakeNbiq;
@@ -10,7 +10,7 @@ use crate::nb::hw::{BoardNbiq, NbFactory, NbiqHw};
 use crate::nb::Nb;
 use crate::queue::Limits;
 use crate::radio::{BoardRadio, Radio, SimRadio};
-use crate::rx::driver::{BoardRx, RxHw};
+use crate::rx::driver::{probe_board_version, BoardDevice};
 use crate::rx::fake::{FakeRxDevice, FakeSignal, Synth, TsSource};
 use crate::rx::slot::{HwFactory, Slot};
 use crate::spectrum::{BoardFft, SimFft, Spectrum, SpectrumSource};
@@ -23,7 +23,10 @@ use std::sync::{Arc, Mutex};
 /// The hardware the daemon drives.
 pub struct Hardware {
     pub kind: &'static str,
+    /// The receive slots' factories (None: the slot is not available).
     pub rx: Vec<Option<HwFactory>>,
+    /// The DVB-S2 receiver core's VERSION when known (two slots from 2.0).
+    pub rx_version: Option<u32>,
     pub spectrum: Box<dyn SpectrumSource>,
     pub radio: Arc<dyn Radio>,
     /// The simulated receiver (sim mode, tests).
@@ -40,15 +43,22 @@ pub struct Hardware {
 }
 
 impl Hardware {
-    /// The board: the cores the bitstream has (rx1 does not exist yet; the
-    /// spectrum falls back to the simulation without the FFT core).
+    /// The board: the cores the bitstream has (rx1 with RX core 2.0, whose
+    /// version is read at start-up; the spectrum falls back to the
+    /// simulation without the FFT core).
     pub fn board(cfg: &Config) -> Hardware {
         let root = plutosat_hw::SysRoot::default();
-        let rx0: Option<HwFactory> = if plutosat_hw::Uio::find(&root, "dvbs2-rx").is_some() {
-            Some(Arc::new(|| BoardRx::open().map(|r| Box::new(r) as Box<dyn RxHw>)))
+        let (rx, rx_version) = if plutosat_hw::Uio::find(&root, "dvbs2-rx").is_some() {
+            let v = probe_board_version();
+            let slots = rx_slots(v);
+            match v {
+                Some(v) => tracing::info!("dvbs2-rx core version {v:08x}: {slots} receive slot(s)"),
+                None => tracing::warn!("dvbs2-rx: no core version read; rx0 only"),
+            }
+            (slot_factories(&BoardDevice::board(), slots), v)
         } else {
             tracing::warn!("no dvbs2-rx UIO device: rx0 not available");
-            None
+            (vec![None, None], None)
         };
         let spectrum: Box<dyn SpectrumSource> = match BoardFft::open(cfg.spectrum.dma) {
             Ok(f) => Box::new(f),
@@ -71,7 +81,8 @@ impl Hardware {
         };
         Hardware {
             kind: "board",
-            rx: vec![rx0, None],
+            rx,
+            rx_version,
             spectrum,
             radio: Arc::new(BoardRadio { manage: cfg.radio.manage }),
             fake: None,
@@ -110,8 +121,30 @@ impl Hardware {
             }
             t
         };
+        let fake = FakeRxDevice::new(sig);
+        match h.sim_rx_core.as_str() {
+            "2.0" => {}
+            "1.4" => fake.set_version(0x0001_0402),
+            v => return Err(format!("hardware.sim_rx_core '{v}' (\"2.0\" or \"1.4\")")),
+        }
+        if h.sim2_enabled {
+            // a second signal on the air (for rx1)
+            let modcod: Modcod = h.sim2_modcod.parse().map_err(|e| format!("hardware.sim2_modcod: {e}"))?;
+            let mut s2 = FakeSignal {
+                modcod,
+                pilots: h.sim2_pilots,
+                sym_rate: h.sim2_sym_rate,
+                gold: 0,
+                offset_hz: h.sim2_offset_hz,
+                esn0_db: h.sim2_esn0_db,
+                adc_rate: cfg.radio.adc_rate_hz,
+                ts: TsSource::Null,
+            };
+            s2.ts = TsSource::Synth(Box::new(Synth::new(s2.useful_rate())));
+            fake.add_signal(s2);
+        }
         let nb = FakeNbiq::new(Band::qo100(cfg.radio.lnb_lo_hz), cfg.radio.rx_lo_hz, cfg.radio.adc_rate_hz);
-        let mut hw = Self::with_fakes(FakeRxDevice::new(sig), nb.clone());
+        let mut hw = Self::with_fakes(fake, nb.clone());
         match h.sim_fft.as_str() {
             "1.1" => {}
             "1.0" => {
@@ -131,10 +164,11 @@ impl Hardware {
         Self::with_fakes(fake, FakeNbiq::new(Band::qo100(r.lnb_lo_hz), r.rx_lo_hz, r.adc_rate_hz))
     }
 
-    /// Simulated hardware around a given fake receiver and nbiq core.
+    /// Simulated hardware around a given fake receiver (its version as set
+    /// now: two slots from 2.0) and nbiq core.
     pub fn with_fakes(fake: FakeRxDevice, nb: FakeNbiq) -> Hardware {
-        let f = fake.clone();
-        let rx0: HwFactory = Arc::new(move || f.open().map(|r| Box::new(r) as Box<dyn RxHw>));
+        let v = fake.version();
+        let rx = slot_factories(&fake.device(), rx_slots(Some(v)));
         let n = nb.clone();
         let nbiq: NbFactory = Arc::new(move || n.open().map(|r| Box::new(r) as Box<dyn NbiqHw>));
         let ftx = FakeTxDevice::new(crate::config::FS_SYSTEM, Some(fake.clone()));
@@ -144,7 +178,8 @@ impl Hardware {
             tx: Some(tx),
             fake_tx: Some(ftx),
             kind: "sim",
-            rx: vec![Some(rx0), None],
+            rx,
+            rx_version: Some(v),
             spectrum: Box::new(SimFft::new(Some(nb.clone()))),
             radio: Arc::new(SimRadio::default()),
             fake: Some(fake),
@@ -152,6 +187,23 @@ impl Hardware {
             fake_nbiq: Some(nb),
         }
     }
+}
+
+/// Receive slots available with a receiver core of this version (rx0 also
+/// when unknown: its start reports what is wrong).
+fn rx_slots(version: Option<u32>) -> usize {
+    version.map(plutosat_dsp::dvbs2::rx::core_slots).unwrap_or(1).clamp(1, SLOTS as usize)
+}
+
+/// The slot factories of a shared receiver device: the first `n`
+/// available, the rest not.
+fn slot_factories<R, D, B>(dev: &Arc<crate::rx::driver::RxDevice<R, D, B>>, n: usize) -> Vec<Option<HwFactory>>
+where
+    R: plutosat_hw::RegIo + Send + 'static,
+    D: plutosat_hw::RegIo + Send + 'static,
+    B: plutosat_hw::RegIo + Send + 'static,
+{
+    (0..SLOTS as usize).map(|s| (s < n).then(|| dev.factory(s))).collect()
 }
 
 /// End-to-end latency of the media messages: from reading the DMA packet
@@ -211,6 +263,8 @@ pub struct App {
     pub radio: Arc<dyn Radio>,
     pub spectrum: Spectrum,
     pub hardware: &'static str,
+    /// The DVB-S2 receiver core's VERSION when known.
+    pub rx_version: Option<u32>,
     pub fake: Option<FakeRxDevice>,
     pub fake_nbiq: Option<FakeNbiq>,
     pub nb: Nb,
@@ -258,6 +312,7 @@ impl App {
             radio: hw.radio,
             spectrum,
             hardware: hw.kind,
+            rx_version: hw.rx_version,
             fake: hw.fake,
             fake_nbiq: hw.fake_nbiq,
             nb,
@@ -280,6 +335,24 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Slot `n` with configuration `cfg` and the other slot as it runs:
+    /// both symbol rates together within what the shared receiver takes
+    /// (RX core 2.0, [`plutosat_dsp::dvbs2::rx::SYM_RATE_TOTAL_MAX`]).
+    pub fn check_sym_rate_total(&self, n: usize, cfg: &RxConfig) -> Result<(), String> {
+        let adc = self.slots[n].shared.adc_rate;
+        let (_, _, sr) = cfg.decimation(adc)?;
+        for (o, s) in self.slots.iter().enumerate() {
+            if o == n || !s.shared.running.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
+            let other = s.shared.cfg.lock().unwrap().decimation(adc)?.2;
+            if sr + other > plutosat_dsp::dvbs2::rx::SYM_RATE_TOTAL_MAX {
+                return Err(crate::rx::driver::sym_rate_total_error(n, sr, other));
+            }
+        }
+        Ok(())
     }
 
     pub fn radio_cfg(&self) -> RadioCfg {

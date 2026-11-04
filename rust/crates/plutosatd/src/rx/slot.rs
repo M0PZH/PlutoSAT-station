@@ -1,5 +1,7 @@
-//! A DATV receive slot: one std thread that owns the RX core while the slot
-//! runs (opened on start, closed on stop so the CLI can use it again), polls
+//! A DATV receive slot: one std thread that holds its slot of the RX core
+//! while the slot runs (the shared receiver device, `driver.rs`, is opened
+//! with the first slot started and closed with the last one stopped, so the
+//! CLI can use it again), polls
 //! the DMA packets at a rate that follows the frame duration, decodes the
 //! status at 5 Hz, reads constellation snapshots, runs the MODCOD scan and
 //! feeds the TS path. With the PLS decoder (core >= 1.2) it reads PLS_DATA
@@ -265,6 +267,7 @@ struct Acc {
     false_lock: u64,
     retype: u64,
     overflows: u64,
+    llrq_dropped: u64,
 }
 
 impl Acc {
@@ -283,6 +286,7 @@ impl Acc {
             false_lock: s.false_lock as u64,
             retype: s.carrier_retype as u64,
             overflows: s.overflows as u64,
+            llrq_dropped: s.llrq.map(|q| q.dropped as u64).unwrap_or(0),
         }
     }
 
@@ -301,6 +305,7 @@ impl Acc {
             false_lock: self.false_lock + o.false_lock,
             retype: self.retype + o.retype,
             overflows: self.overflows + o.overflows,
+            llrq_dropped: self.llrq_dropped + o.llrq_dropped,
         }
     }
 }
@@ -416,7 +421,7 @@ impl Run {
             sr,
             hyp,
             scanner,
-            tracker: FrameTracker::new(hyp.modcod),
+            tracker: FrameTracker::new(),
             ts,
             pkt: vec![0u8; PKT_BYTES],
             t0: now,
@@ -528,7 +533,7 @@ impl Run {
             _ => None,
         };
         self.hyp = h;
-        self.tracker = FrameTracker::new(h.modcod);
+        self.tracker = FrameTracker::new();
         self.ber = BerMeter::default();
         self.ber_t = Instant::now();
         self.ts.discontinuity();
@@ -911,7 +916,15 @@ impl Run {
                 "discontinuities": self.ts.discontinuities,
                 "udp_datagrams": udp.map(|u| u.datagrams).unwrap_or(0),
                 "udp_errors": udp.map(|u| u.errors).unwrap_or(0),
+                "stale": self.hw.stale(),
             },
+            "llrq": st.llrq.map(|q| {
+                let cfg = self.hw.llrq_cfg().unwrap_or(0);
+                json!({
+                    "frames": q.frames, "depth": q.depth, "depth_max": q.depth_max, "dropped": c.llrq_dropped,
+                    "axi_errors": q.axi_errors, "qhi": (cfg >> 8) & 0x3F, "max_it_lo": (cfg >> 16) & 0x3F,
+                })
+            }),
             "service": self.ts.service().map(|(n, p)| json!({"name": n, "provider": p})),
             "error": null,
         })

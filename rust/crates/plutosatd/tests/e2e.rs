@@ -117,7 +117,11 @@ async fn daemon_end_to_end() {
     let (c, info, _) = http(addr, "GET", "/api/info", None, None).await;
     assert_eq!(c, 200);
     assert_eq!(info["hardware"], "sim");
-    assert_eq!(info["rx_slots"][1]["available"], false);
+    // RX core 2.0 (the simulated core's default): two receive slots
+    assert_eq!(info["rx_slots"][1]["available"], true);
+    assert_eq!(info["rx_core"]["slots"], 2);
+    assert_eq!(info["rx_core"]["version"], "2.0.0");
+    assert_eq!(info["sym_rate"]["total_max"], 2.28e6);
     assert!(info["clock"]["mono_us"].as_i64().unwrap() > 0);
     let (c, s, _) = http(addr, "GET", "/api/session", None, None).await;
     assert_eq!((c, s["role"].as_str()), (200, Some("user")));
@@ -138,8 +142,6 @@ async fn daemon_end_to_end() {
     assert!(e["error"].as_str().unwrap().contains("sym_rate"), "{e}");
     let (c, e, _) = http(addr, "GET", "/api/info", None, None).await;
     assert!(c == 200 && e["sym_rate"]["min"].as_f64().unwrap() < 33334.0, "the DDC's CIC: low rates: {e}");
-    let (c, _, _) = http(addr, "POST", "/api/rx/1/start", t, None).await;
-    assert_eq!(c, 409, "slot 1 not available");
     let (c, _, _) = http(addr, "GET", "/api/rx/7", t, None).await;
     assert_eq!(c, 404);
 
@@ -274,6 +276,22 @@ async fn daemon_end_to_end() {
         assert_eq!(media["service"]["name"], "SIM");
     }
     assert_eq!(last["state"], "locked");
+    assert!(last["llrq"]["frames"].as_u64().unwrap() > 0, "{}", last["llrq"]);
+    assert_eq!(last["llrq"]["qhi"], 2, "{}", last["llrq"]);
+    // rx0 runs at 2 MS/s: rx1 at 333 kS/s would exceed what the two slots
+    // take together (2.28 MS/s); 250 kS/s fits
+    let (c, e, _) = http(addr, "PUT", "/api/rx/1/config", t, Some(json!({"sym_rate": 333000}))).await;
+    assert_eq!(c, 400, "{e}");
+    assert!(e["error"].as_str().unwrap().contains("together"), "{e}");
+    let (c, e, _) = http(addr, "POST", "/api/rx/1/start", t, None).await;
+    assert_eq!(c, 409, "{e}");
+    let (c, e, _) = http(addr, "PUT", "/api/rx/1/config", t, Some(json!({"sym_rate": 250000}))).await;
+    assert_eq!(c, 200, "{e}");
+    let (c, e, _) = http(addr, "POST", "/api/rx/1/start", t, None).await;
+    assert_eq!((c, e["running"].as_bool()), (200, Some(true)), "{e}");
+    let (c, e, _) = http(addr, "POST", "/api/rx/1/stop", t, None).await;
+    assert_eq!(c, 200, "{e}");
+    assert!(fake.slot_enabled(0) && !fake.slot_enabled(1), "rx0 runs on");
     assert!((last["freq_hz"].as_f64().unwrap()).abs() < 1.0, "offset compensated: {}", last["freq_hz"]);
     assert!((last["esn0_db"].as_f64().unwrap() - 9.0).abs() < 0.5);
     assert!(last["mer_db"].as_f64().unwrap() > 7.0);
@@ -489,7 +507,7 @@ async fn modcod_auto_with_and_without_pls() {
     let sr = 1e6;
     let rate = ts_bitrate(m, pilots, sr);
     let mut times = Vec::new();
-    for version in [0x0001_0200u32, 0x0001_0100] {
+    for version in [0x0002_0000u32, 0x0001_0200, 0x0001_0100] {
         let fake = FakeRxDevice::new(FakeSignal {
             modcod: m,
             pilots,
@@ -576,7 +594,7 @@ async fn modcod_auto_with_and_without_pls() {
         let a = app.clone();
         tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
     }
-    assert!(times[0] < times[1], "PLS scan not faster: {times:?}");
+    assert!(times[0] < times[2] && times[1] < times[2], "PLS scan not faster: {times:?}");
 }
 
 /// RX core 1.3's false acquisitions (a TS of null packets: frame sync
@@ -659,4 +677,139 @@ async fn false_lock_watchdog() {
         let a = app.clone();
         tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
     }
+}
+
+/// RX core 2.0: two receive slots on two signals at once (rx0 a fixed
+/// MODCOD, rx1 the scan), each with its own status, video and audio; one
+/// stops, the other runs on. A 1.x core: rx0 only.
+#[tokio::test]
+async fn two_receive_slots() {
+    let synth = |m: Modcod, pilots: bool, sr: f64| TsSource::Synth(Box::new(Synth::new(ts_bitrate(m, pilots, sr))));
+    let (m0, m1) = ("qpsk1/2".parse::<Modcod>().unwrap(), "qpsk3/4".parse::<Modcod>().unwrap());
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: m0, pilots: false, sym_rate: 1e6, gold: 0, offset_hz: -2e6, esn0_db: 9.0, adc_rate: 12e6, ts: synth(m0, false, 1e6),
+    });
+    fake.add_signal(FakeSignal {
+        modcod: m1, pilots: true, sym_rate: 333e3, gold: 0, offset_hz: 1.25e6, esn0_db: 8.0, adc_rate: 12e6, ts: synth(m1, true, 333e3),
+    });
+    let mut cfg = Config::default();
+    cfg.rx0.rx.sym_rate = 1e6;
+    cfg.rx0.rx.offset_hz = -2e6;
+    cfg.rx0.rx.modcod = plutosatd::config::ModcodSel::Fixed(m0);
+    cfg.rx1.rx.sym_rate = 333000.0;
+    cfg.rx1.rx.offset_hz = 1.25e6;
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status", "rx1.status", "rx0.video", "rx1.video", "rx1.audio"]})).await;
+    for n in 0..2 {
+        let (c, v, _) = http(addr, "POST", &format!("/api/rx/{n}/start"), None, None).await;
+        assert_eq!(c, 200, "rx{n}: {v}");
+    }
+    let mut st: [Value; 2] = [Value::Null, Value::Null];
+    let (mut video, mut audio1) = ([0u32; 2], 0u32);
+    let ok = until(&mut ws, 30.0, |m| {
+        match m {
+            WsMsg::Binary(b) => {
+                let h = Header::parse(b).unwrap();
+                match h.kind {
+                    KIND_VIDEO => video[h.source as usize] += 1,
+                    KIND_AUDIO => {
+                        assert_eq!(h.source, 1);
+                        audio1 += 1;
+                    }
+                    _ => {}
+                }
+            }
+            m => {
+                if let Some(v) = json_of(m) {
+                    if v["type"] == "rx.status" {
+                        let k = v["slot"].as_u64().unwrap() as usize;
+                        st[k] = v;
+                    }
+                }
+            }
+        }
+        st.iter().all(|s| s["locked"] == true) && video.iter().all(|&n| n >= 20) && audio1 >= 20
+    })
+    .await;
+    assert!(ok, "both slots: {} | {} video {video:?} audio {audio1}", st[0], st[1]);
+    assert_eq!((st[0]["modcod"].as_str(), st[0]["pilots"].as_bool()), (Some("qpsk1/2"), Some(false)));
+    assert_eq!((st[1]["modcod"].as_str(), st[1]["pilots"].as_bool(), st[1]["modcod_auto"].as_bool()), (Some("qpsk3/4"), Some(true), Some(true)));
+    for (n, s) in st.iter().enumerate() {
+        assert_eq!(s["counters"]["crc_errors"], 0, "rx{n}: {s}");
+        assert_eq!(s["counters"]["lost"], 0, "rx{n}: {s}");
+        // the iteration cap of two slots: QHI 3
+        assert_eq!(s["llrq"]["qhi"], 3, "rx{n}: {s}");
+    }
+    eprintln!("two slots: rx0 {} rx1 {}, video {video:?}", st[0]["ts_rate_pps"], st[1]["ts_rate_pps"]);
+
+    // rx0 stops: rx1 runs on
+    let (c, _, _) = http(addr, "POST", "/api/rx/0/stop", None, None).await;
+    assert_eq!(c, 200);
+    assert!(!fake.slot_enabled(0) && fake.slot_enabled(1));
+    let mut v1 = 0;
+    let mut st1 = Value::Null;
+    let t_stop = Instant::now();
+    let ok = until(&mut ws, 5.0, |m| {
+        if let WsMsg::Binary(b) = m {
+            let h = Header::parse(b).unwrap();
+            // (what was queued for this client before the stop may still come)
+            assert!(h.kind != KIND_VIDEO || h.source == 1 || t_stop.elapsed() < Duration::from_millis(500), "no rx0 video after its stop");
+            v1 += (h.kind == KIND_VIDEO) as u32;
+        } else if let Some(v) = json_of(m) {
+            if v["type"] == "rx.status" && v["slot"] == 1 {
+                st1 = v;
+            }
+        }
+        v1 >= 30 && st1["locked"] == true
+    })
+    .await;
+    assert!(ok, "rx1 after rx0's stop: {v1} {st1}");
+    assert_eq!(st1["llrq"]["qhi"], 2, "{st1}");
+    assert_eq!(st1["counters"]["lost"], 0, "{st1}");
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+    assert!(!fake.enabled());
+
+    // a 1.x core: rx1 not available
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: m0, pilots: false, sym_rate: 1e6, gold: 0, offset_hz: 0.0, esn0_db: 9.0, adc_rate: 12e6, ts: synth(m0, false, 1e6),
+    });
+    fake.set_version(0x0001_0401);
+    fake.set_llrq_region(None);
+    let mut cfg = Config::default();
+    cfg.rx0.rx.sym_rate = 1e6;
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (_, info, _) = http(addr, "GET", "/api/info", None, None).await;
+    assert_eq!((info["rx_slots"][0]["available"].as_bool(), info["rx_slots"][1]["available"].as_bool()), (Some(true), Some(false)));
+    assert_eq!((info["rx_core"]["version"].as_str(), info["rx_core"]["slots"].as_u64()), (Some("1.4.1"), Some(1)));
+    let (c, _, _) = http(addr, "POST", "/api/rx/1/start", None, None).await;
+    assert_eq!(c, 409, "rx1 not available");
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status"]})).await;
+    let (c, _, _) = http(addr, "POST", "/api/rx/0/start", None, None).await;
+    assert_eq!(c, 200);
+    let mut st0 = Value::Null;
+    assert!(until(&mut ws, 20.0, |m| {
+        if let Some(v) = json_of(m) {
+            if v["type"] == "rx.status" {
+                st0 = v;
+            }
+        }
+        st0["locked"] == true
+    })
+    .await, "1.x: rx0 {st0}");
+    assert!(st0["llrq"].is_null(), "no LLR queue on 1.x: {st0}");
+    // nothing beyond slot 0's bank was written (a 1.x core aliases 0x1xx / 0x2xx onto it)
+    assert!(fake.regs().writes().iter().all(|w| w.0 < 0x100));
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
 }

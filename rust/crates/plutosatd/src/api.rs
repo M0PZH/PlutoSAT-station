@@ -117,7 +117,13 @@ async fn info(State(app): State<Arc<App>>) -> ApiResult {
         "modcods": Modcod::all().map(|m| m.name()).collect::<Vec<_>>(),
         "rolloffs": [0.35, 0.25, 0.20],
         "sym_rate": {"min": round(sym_rate_min(fs), 3), "max": SYM_RATE_MAX,
-                     "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports"},
+                     "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports",
+                     "total_max": plutosat_dsp::dvbs2::rx::SYM_RATE_TOTAL_MAX},
+        "rx_core": app.rx_version.map(|v| json!({
+            "version": format!("{}.{}.{}", v >> 16, (v >> 8) & 0xFF, v & 0xFF),
+            "version_reg": format!("0x{v:08x}"),
+            "slots": plutosat_dsp::dvbs2::rx::core_slots(v),
+        })),
         "spectrum": {"source": spec.kind, "bins": spec.bins, "fps_max": 60},
         "tx_slots": app.tx.iter().map(|t| json!({"slot": t.shared.slot, "available": t.shared.available})).collect::<Vec<_>>(),
         "tx_sym_rates": crate::config::TX_SYM_RATES,
@@ -239,7 +245,7 @@ async fn rx_config_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(n):
 }
 
 fn conflict(e: String) -> ApiError {
-    if e.contains("not available") || e.contains("in use") {
+    if e.contains("not available") || e.contains("in use") || e.contains("symbol rates together") {
         ApiError(StatusCode::CONFLICT, e)
     } else {
         ApiError(StatusCode::SERVICE_UNAVAILABLE, e)
@@ -253,6 +259,8 @@ async fn rx_config_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(n):
     let cur = slot.shared.cfg.lock().unwrap().clone();
     let new: RxConfig = patched(&cur, &body).map_err(bad)?;
     new.validate(slot.shared.adc_rate).map_err(bad)?;
+    // the two slots share the receiver's front end (RX core 2.0)
+    app.check_sym_rate_total(n, &new).map_err(bad)?;
     slot.configure(new.clone()).await.map_err(conflict)?;
     if !slot.shared.running.load(Ordering::SeqCst) {
         crate::rx::slot::publish_config(&slot.shared, &app.hub);

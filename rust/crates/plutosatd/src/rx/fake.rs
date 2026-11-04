@@ -1,37 +1,51 @@
 //! A simulated DVB-S2 RX core for host tests and `plutosatd --sim`: the
 //! core registers and the axi_dmac are [`MockRegs`] with device-model
 //! hooks, the DMA buffer is plain memory. The real driver
-//! ([`super::driver::PlRx`]) runs on it unchanged.
+//! ([`super::driver`]: [`RxDevice`], one [`super::driver::SlotRx`] per
+//! slot) runs on it unchanged.
 //!
-//! The model "receives" a [`FakeSignal`] in real time: when the loaded
-//! decimation (symbol rate) and Gold code match, frame sync locks after
-//! [`ACQ_FRAMES`] frames (as on the board, whatever MODCOD / pilots it was
-//! told); if the MODCOD, pilots and the frequency offset match as well, every frame decodes and its BBFRAME (built from the signal's
-//! transport stream with the real [`BbFramer`]) arrives as a DMA packet,
-//! otherwise frames fail (LDPC / BCH) like a wrong code rate does. The
-//! status registers, BER counters and constellation snapshot follow.
+//! By default it is an RX core 2.0 (two receive slots, register map v2:
+//! slot banks at 0x000 / 0x100, shared registers at 0x200, the LLR queue
+//! (nothing is decoded until LLRQ_BASE is set), packet header bit 55 the
+//! slot, per-slot counters); [`FakeRxDevice::set_version`] pretends a 1.x
+//! core (slot 0 only, an 8-bit register address).
 //!
-//! The PLS decoder (core >= 1.2, the default; [`FakeRxDevice::set_version`]
-//! pretends an older core) decodes the signal's PLHEADER on every frame
-//! while frame sync is locked with the right pilot setting (with the wrong
-//! one the board's frame sync predicts the wrong frame length and, without
-//! dummy frames, finds no data headers); [`FakeRxDevice::set_pls_code`]
-//! makes it report another code (e.g. an 8PSK MODCOD).
+//! The model "receives" the [`FakeSignal`]s on the air (one, more with
+//! [`FakeRxDevice::add_signal`]) in real time, each with its own frame
+//! clock: a slot tunes to the signal whose decimation (symbol rate) and
+//! Gold code match its configuration, the nearest one within its passband;
+//! frame sync locks after [`ACQ_FRAMES`] frames (as on the board, whatever
+//! MODCOD / pilots it was told); if the MODCOD, pilots and the frequency
+//! offset match as well, every frame decodes and its BBFRAME (built once
+//! per frame from the signal's transport stream with the real
+//! [`BbFramer`], so two slots on the same signal get the same frames)
+//! arrives as a DMA packet, otherwise frames fail (LDPC / BCH) like a wrong
+//! code rate does. The status registers, BER counters and constellation
+//! snapshot follow.
+//!
+//! The PLS decoder (core >= 1.2) decodes the signal's PLHEADER on every
+//! frame while frame sync is locked with the right pilot setting (with the
+//! wrong one the board's frame sync predicts the wrong frame length and,
+//! without dummy frames, finds no data headers);
+//! [`FakeRxDevice::set_pls_code`] makes it report another code (e.g. an
+//! 8PSK MODCOD).
 //!
 //! [`FakeRxDevice::set_false_locks`] makes the next acquisitions with the
 //! right MODCOD and pilots go wrong like RX core 1.3's on a TS of null
 //! packets: frame sync locked, every frame failing, no PLS decode, until
-//! the core is restarted.
+//! the slot is restarted.
 
-use super::driver::{PlRx, NSLOTS, PKT_BYTES};
+use super::driver::{LlrqRegion, RxDev, RxDevice, PKT_BYTES, RING_PKTS, RX_SLOTS};
 use plutosat_dsp::bbframe::BbFramer;
 use plutosat_dsp::dvbs2::gold_init;
+use plutosat_dsp::dvbs2::rx::{VERSION_PLS, VERSION_SLOTS};
 use plutosat_dsp::modcod::{plframe_symbols, ts_bitrate, Modcod};
 use plutosat_dsp::mpegts::{null_packet, Codec, MuxConfig, Muxer};
 use plutosat_dsp::TS_LEN;
 use plutosat_hw::dma::reg as dr;
 use plutosat_hw::{DmaBuf, MockOp, MockRegs, RegIo};
 use plutosat_regs::dvbs2_rx as reg;
+use plutosat_regs::dvbs2_rx::slot as sl;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -40,6 +54,8 @@ use std::time::Instant;
 pub const ACQ_FRAMES: u64 = 3;
 /// Physical address the fake DMA buffer pretends to be at.
 pub const BUF_PHYS: u64 = 0x3EF0_0000;
+/// ... and the LLR queue's region (map3 of a 2.0 device tree).
+pub const LLRQ_PHYS: u64 = 0x3E80_0000;
 
 /// Plain memory as a [`RegIo`] region (no access log).
 pub struct SimMem {
@@ -94,8 +110,6 @@ impl RegIo for Quiet {
         self.0.size()
     }
 }
-
-pub type FakeRx = PlRx<Quiet, Quiet, Arc<SimMem>>;
 
 /// Transport stream of the simulated signal.
 pub enum TsSource {
@@ -202,13 +216,28 @@ impl TsSource {
         TsSource::File { data, pos: 0, rate_bps: rate, sent: 0, t_last: 0.0, t_off: 0.0 }
     }
 
-    /// A frame went by that the receiver did not decode (not in sync, still
-    /// acquiring, LDPC failed): what the transmitter had on air is gone, it
-    /// does not wait for the receiver (else the loop of `--sim` would delay
-    /// the downlink by everything sent before the receiver locked).
-    fn missed(&mut self) {
-        if let TsSource::Air(q) = self {
-            q.lock().unwrap().clear();
+    /// A frame went by (at media time `t`) that no receiver decoded (not in
+    /// sync, still acquiring, LDPC failed): what the transmitter had on air
+    /// is gone, it does not wait for the receiver (else the loop of `--sim`
+    /// would delay the downlink by everything sent before the receiver
+    /// locked, and a file would play late).
+    fn missed(&mut self, t: f64) {
+        match self {
+            TsSource::Air(q) => q.lock().unwrap().clear(),
+            TsSource::File { data, pos, rate_bps, sent, t_last, t_off } => {
+                if t + *t_off < *t_last {
+                    *t_off = *t_last - t;
+                }
+                let t = t + *t_off;
+                *t_last = t;
+                let allowed = (t * *rate_bps / (8.0 * TS_LEN as f64)) as u64;
+                if !data.is_empty() && *sent < allowed {
+                    let n = data.len() / TS_LEN;
+                    *pos = (*pos + ((allowed - *sent) as usize % n) * TS_LEN) % data.len();
+                    *sent = allowed;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -277,6 +306,36 @@ impl FakeSignal {
     pub fn useful_rate(&self) -> f64 {
         ts_bitrate(self.modcod, self.pilots, self.sym_rate)
     }
+
+    fn frame_s(&self) -> f64 {
+        plframe_symbols(self.pilots) as f64 / self.sym_rate
+    }
+}
+
+/// A signal on the simulated air: its own frame clock (frames go by
+/// whether or not a slot receives them) and BBFRAME builder.
+struct Air {
+    sig: FakeSignal,
+    t0: Instant,
+    /// Frames gone by.
+    k: u64,
+    /// Bumped when the signal is replaced or comes back: slots acquire anew.
+    gen: u64,
+    framer: Option<BbFramer>,
+}
+
+impl Air {
+    fn new(sig: FakeSignal) -> Air {
+        Air { sig, t0: Instant::now(), k: 0, gen: 0, framer: None }
+    }
+
+    /// The signal changes (or comes back): a new frame clock.
+    fn restart(&mut self) {
+        self.t0 = Instant::now();
+        self.k = 0;
+        self.gen += 1;
+        self.framer = None;
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -294,26 +353,78 @@ struct Counters {
     bch_biterr: u32,
 }
 
-struct State {
-    sig: FakeSignal,
-    /// The receiver's own signal while the transmitter's is looped in.
-    base: Option<FakeSignal>,
-    present: bool,
-    // core configuration as written
+/// One receive slot of the simulated core (2.0: two; 1.x: slot 0).
+#[derive(Default)]
+struct SlotSim {
+    // the slot's configuration as written
     enabled: bool,
     modcod_reg: u32,
     gold_xa: u32,
     ddc_cfg: u32,
     ddc_cic: u32,
     ddc_finc: u32,
-    /// Acquisition start (enable or the signal's appearance) and frames since.
-    t0: Instant,
-    k: u64,
+    /// The signal it is tuned to (index, generation) and its frames seen
+    /// since the acquisition started.
+    tuned: Option<(usize, u64)>,
+    acq: u64,
     locked: bool,
     c: Counters,
     count: u16,
-    framer: Option<BbFramer>,
     ber_acc: f64,
+    // PLS decoder
+    pls_last: u32,
+    pls_data: u32,
+    pls_n: u16,
+    pls_data_n: u16,
+    pls_seen: u32,
+    /// The current acquisition locked falsely.
+    bad: bool,
+}
+
+impl SlotSim {
+    fn cfg_modcod(&self) -> Option<Modcod> {
+        Modcod::from_modcod(self.modcod_reg & 0x1F)
+    }
+    fn cfg_pilots(&self) -> bool {
+        (self.modcod_reg >> 8) & 1 != 0
+    }
+
+    /// The slot's soft reset: counters and state restart.
+    fn reset(&mut self) {
+        self.c = Counters::default();
+        (self.pls_last, self.pls_data, self.pls_n, self.pls_data_n, self.pls_seen) = (0, 0, 0, 0, 0);
+        self.enabled = false;
+        self.locked = false;
+        self.bad = false;
+        self.tuned = None;
+        self.acq = 0;
+    }
+
+    fn enable(&mut self, en: bool) {
+        if en && !self.enabled {
+            self.tuned = None;
+            self.acq = 0;
+        }
+        if !en {
+            self.locked = false;
+        }
+        self.enabled = en;
+    }
+}
+
+struct State {
+    /// The signals on the air: the receiver's own (0), more with
+    /// [`FakeRxDevice::add_signal`].
+    air: Vec<Air>,
+    /// Signal 0 of its own while the transmitter's is looped in.
+    base: Option<FakeSignal>,
+    present: bool,
+    slots: [SlotSim; RX_SLOTS],
+    version: u32,
+    // the LLR queue (2.0)
+    llrq_base: u32,
+    llrq_cfg: u32,
+    llrq_frames: u32,
     // DMA
     dmac_on: bool,
     next_id: u32,
@@ -322,21 +433,15 @@ struct State {
     buf: DmaBuf<Arc<SimMem>>,
     // constellation
     snap_at: Option<Instant>,
+    snap_slot: usize,
     snap_addr: u32,
     rng: u64,
     pkt: Vec<u8>,
-    // PLS decoder
-    version: u32,
+    /// The BBFRAME of the signal's current frame.
+    bb: Vec<u8>,
     pls_code: Option<u32>,
-    pls_last: u32,
-    pls_data: u32,
-    pls_n: u16,
-    pls_data_n: u16,
-    pls_seen: u32,
-    /// Acquisitions of the right code still to go wrong, and whether the
-    /// current one did.
+    /// Acquisitions of the right code still to go wrong.
     false_locks: u32,
-    bad: bool,
 }
 
 fn erfc(x: f64) -> f64 {
@@ -352,6 +457,18 @@ fn erfc(x: f64) -> f64 {
 }
 
 impl State {
+    fn v2(&self) -> bool {
+        self.version >= VERSION_SLOTS
+    }
+
+    fn nslots(&self) -> usize {
+        if self.v2() {
+            RX_SLOTS
+        } else {
+            1
+        }
+    }
+
     fn rand(&mut self) -> f64 {
         // xorshift64*, uniform in [0, 1)
         self.rng ^= self.rng >> 12;
@@ -365,254 +482,388 @@ impl State {
         (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
     }
 
-    fn cfg_modcod(&self) -> Option<Modcod> {
-        Modcod::from_modcod(self.modcod_reg & 0x1F)
-    }
-    fn cfg_pilots(&self) -> bool {
-        (self.modcod_reg >> 8) & 1 != 0
+    /// The offset the slot's DDC removes, Hz.
+    fn slot_offset(&self, s: usize, adc_rate: f64) -> f64 {
+        -(self.slots[s].ddc_finc as i32 as f64) / 4294967296.0 * adc_rate
     }
 
-    /// Frame sync can lock: rate and Gold code match (like the PL core, whose
-    /// coherent frame-type decision follows the received frames, it locks
-    /// whatever MODCOD and pilot setting it was told).
-    fn sync_ok(&self) -> bool {
+    fn freq_err_hz(&self, s: usize, j: usize) -> f64 {
+        let a = &self.air[j].sig;
+        a.offset_hz - self.slot_offset(s, a.adc_rate)
+    }
+
+    /// The signal slot `s` can lock to: its decimation (symbol rate) and
+    /// Gold code match, and it is within the slot's passband (the nearest
+    /// one). Like the PL core, whose coherent frame-type decision follows
+    /// the received frames, it locks whatever MODCOD and pilot setting it
+    /// was told.
+    fn tune(&self, s: usize) -> Option<usize> {
+        let x = &self.slots[s];
+        if !(self.present && x.enabled) {
+            return None;
+        }
         // total decimation R x D: DDC_CFG[5:0] = D, DDC_CIC[5:0] = R (0 / 1: no CIC)
-        let want = (self.sig.adc_rate / (2.0 * self.sig.sym_rate)).round() as u32;
-        let r = (self.ddc_cic & 0x3F).max(1);
-        self.present && self.enabled && r * (self.ddc_cfg & 0x3F) == want && self.gold_xa == gold_init(self.sig.gold).0
+        let dec = (x.ddc_cic & 0x3F).max(1) * (x.ddc_cfg & 0x3F);
+        (0..self.air.len())
+            .filter(|&j| {
+                let a = &self.air[j].sig;
+                dec == (a.adc_rate / (2.0 * a.sym_rate)).round() as u32
+                    && x.gold_xa == gold_init(a.gold).0
+                    && self.freq_err_hz(s, j).abs() < 0.5 * a.sym_rate
+            })
+            .min_by(|&a, &b| self.freq_err_hz(s, a).abs().total_cmp(&self.freq_err_hz(s, b).abs()))
     }
 
-    fn freq_err_hz(&self) -> f64 {
-        let off = -(self.ddc_finc as i32 as f64) / 4294967296.0 * self.sig.adc_rate;
-        self.sig.offset_hz - off
+    /// Frames of signal `j` decode in slot `s`: everything matches.
+    fn decode_ok(&self, s: usize, j: usize) -> bool {
+        let (x, a) = (&self.slots[s], &self.air[j].sig);
+        x.cfg_modcod() == Some(a.modcod) && x.cfg_pilots() == a.pilots && self.freq_err_hz(s, j).abs() < 0.05 * a.sym_rate
     }
 
-    /// Frames decode: everything matches.
-    fn decode_ok(&self) -> bool {
-        self.sync_ok()
-            && self.cfg_modcod() == Some(self.sig.modcod)
-            && self.cfg_pilots() == self.sig.pilots
-            && self.freq_err_hz().abs() < 0.05 * self.sig.sym_rate
-    }
-
-    fn frame_s(&self) -> f64 {
-        plframe_symbols(self.sig.pilots) as f64 / self.sig.sym_rate
-    }
-
-    /// Produce the frames due by now.
+    /// Produce the frames due by now, of every signal, for every slot
+    /// tuned to it.
     fn advance(&mut self) {
-        if !self.enabled {
-            return;
-        }
-        let due = (self.t0.elapsed().as_secs_f64() / self.frame_s()) as u64;
-        // at most 64 frames per call (after a long pause the rest is skipped)
-        if due > self.k + 64 {
-            self.k = due - 64;
-        }
-        while self.k < due {
-            self.k += 1;
-            if !self.sync_ok() {
-                if self.locked {
-                    self.locked = false;
-                    self.c.fs_lost += 1;
+        // slots that lost their signal (retuned, gone, replaced)
+        for s in 0..self.nslots() {
+            let t = self.tune(s).map(|j| (j, self.air[j].gen));
+            let x = &mut self.slots[s];
+            if x.tuned != t {
+                if x.locked {
+                    x.locked = false;
+                    x.c.fs_lost += 1;
                 }
-                self.sig.ts.missed();
-                continue;
+                x.tuned = t;
+                x.acq = 0;
             }
-            if self.k <= ACQ_FRAMES {
-                self.sig.ts.missed();
-                continue;
+        }
+        for j in 0..self.air.len() {
+            let a = &mut self.air[j];
+            let due = (a.t0.elapsed().as_secs_f64() / a.sig.frame_s()) as u64;
+            // at most 64 frames per call (after a long pause the rest is skipped)
+            if due > a.k + 64 {
+                a.k = due - 64;
+                let t = a.k as f64 * a.sig.frame_s();
+                a.sig.ts.missed(t);
             }
-            if !self.locked {
-                self.locked = true;
-                self.c.fs_found += 1;
-                let right = self.cfg_modcod() == Some(self.sig.modcod) && self.cfg_pilots() == self.sig.pilots;
-                self.bad = right && self.false_locks > 0;
-                self.false_locks -= self.bad as u32;
+            while self.air[j].k < due {
+                self.air[j].k += 1;
+                self.air_frame(j);
             }
-            self.frame();
-            self.pls_decode();
         }
     }
 
-    /// The PLS decoder sees this frame's header (frame sync locked).
-    fn pls_decode(&mut self) {
-        if self.version < plutosat_dsp::dvbs2::rx::VERSION_PLS || self.cfg_pilots() != self.sig.pilots || self.bad {
+    /// One frame of signal `j` goes by.
+    fn air_frame(&mut self, j: usize) {
+        let mut rx = [None; RX_SLOTS];
+        #[allow(clippy::needless_range_loop)]
+        for s in 0..self.nslots() {
+            if self.slots[s].tuned.map(|t| t.0) != Some(j) {
+                continue;
+            }
+            let right = self.decode_ok(s, j);
+            let x = &mut self.slots[s];
+            x.acq += 1;
+            if x.acq <= ACQ_FRAMES {
+                continue;
+            }
+            if !x.locked {
+                x.locked = true;
+                x.c.fs_found += 1;
+                x.bad = right && self.false_locks > 0;
+                self.false_locks -= x.bad as u32;
+            }
+            rx[s] = Some(right && !x.bad);
+        }
+        // the BBFRAME, if a slot decodes it: else what was on air is gone
+        // (the transmitter does not wait for the receiver: else the loop of
+        // `--sim` would delay the downlink by everything sent before the
+        // receiver locked)
+        let decoded = rx.contains(&Some(true)) && !(self.v2() && self.llrq_base == 0);
+        let a = &mut self.air[j];
+        let t = a.k as f64 * a.sig.frame_s();
+        if decoded {
+            let m = a.sig.modcod;
+            let framer = a.framer.get_or_insert_with(|| BbFramer::new(m, 0.35));
+            let mut bb = std::mem::take(&mut self.bb);
+            bb.clear();
+            bb.resize(m.kbch_bytes(), 0);
+            let sig = &mut a.sig;
+            framer.build(|p| { sig.ts.next(t, p); true }, &mut bb);
+            self.bb = bb;
+        } else {
+            a.sig.ts.missed(t);
+        }
+        for (s, r) in rx.iter().enumerate() {
+            if let Some(ok) = *r {
+                self.frame(s, j, ok);
+                self.pls_decode(s, j);
+            }
+        }
+    }
+
+    /// The PLS decoder of slot `s` sees this frame's header (frame sync
+    /// locked; with the wrong pilot setting the board's frame sync predicts
+    /// the wrong frame length and, without dummy frames, finds no data
+    /// headers).
+    fn pls_decode(&mut self, s: usize, j: usize) {
+        let sig = &self.air[j].sig;
+        let x = &self.slots[s];
+        if self.version < VERSION_PLS || x.cfg_pilots() != sig.pilots || x.bad {
             return;
         }
-        use plutosat_dsp::dvbs2::rx::{PLS_CARRIER, PLS_CONF, PLS_VALID};
-        let code = self.pls_code.unwrap_or(self.sig.modcod.modcod() | (self.sig.pilots as u32) << 8);
-        let car = if self.decode_ok() { PLS_CARRIER } else { 0 };
-        self.pls_n = self.pls_n.wrapping_add(1);
-        self.pls_last = code | PLS_CONF | car | PLS_VALID | (self.pls_n as u32) << 16;
-        if code & plutosat_dsp::dvbs2::rx::PLS_SHORT == 0 {
-            self.pls_seen |= 1 << (code & 31);
+        use plutosat_dsp::dvbs2::rx::{PLS_CARRIER, PLS_CONF, PLS_SHORT, PLS_VALID};
+        let code = self.pls_code.unwrap_or(sig.modcod.modcod() | (sig.pilots as u32) << 8);
+        let car = if self.decode_ok(s, j) { PLS_CARRIER } else { 0 };
+        let x = &mut self.slots[s];
+        x.pls_n = x.pls_n.wrapping_add(1);
+        x.pls_last = code | PLS_CONF | car | PLS_VALID | (x.pls_n as u32) << 16;
+        if code & PLS_SHORT == 0 {
+            x.pls_seen |= 1 << (code & 31);
         }
         if code & 31 != 0 {
-            self.pls_data_n = self.pls_data_n.wrapping_add(1);
-            self.pls_data = code | PLS_CONF | car | PLS_VALID | (self.pls_data_n as u32) << 16;
+            x.pls_data_n = x.pls_data_n.wrapping_add(1);
+            x.pls_data = code | PLS_CONF | car | PLS_VALID | (x.pls_data_n as u32) << 16;
         }
     }
 
-    fn frame(&mut self) {
-        let Some(m) = self.cfg_modcod() else { return };
-        self.c.frames += 1;
-        let ok = self.decode_ok() && !self.bad;
+    /// A frame demodulated by slot `s`: decoded (`ok`: the BBFRAME in
+    /// `self.bb`) or failed, to the DMA.
+    fn frame(&mut self, s: usize, j: usize, ok: bool) {
+        let Some(m) = self.slots[s].cfg_modcod() else { return };
+        self.slots[s].c.frames += 1;
+        // core 2.0 without LLRQ_BASE: the queue is off, nothing is decoded
+        if self.v2() && self.llrq_base == 0 {
+            return;
+        }
+        let esn0 = self.air[j].sig.esn0_db;
+        let pilots = self.slots[s].cfg_pilots();
+        let v2 = self.v2();
         let kb = m.kbch_bytes();
         self.pkt.clear();
         self.pkt.resize(8 + kb, 0);
+        let x = &mut self.slots[s];
         if ok {
-            self.c.ldpc_frames += 1;
-            let ber = 0.5 * erfc((10f64.powf(self.sig.esn0_db / 10.0) / 2.0).sqrt());
-            self.ber_acc += ber * m.kldpc() as f64;
-            let e = self.ber_acc.floor();
-            self.ber_acc -= e;
-            self.c.raw_err = self.c.raw_err.wrapping_add(e as u32);
-            self.c.raw_bits = self.c.raw_bits.wrapping_add(m.kldpc());
-            let t = self.k as f64 * self.frame_s();
-            let framer = self.framer.get_or_insert_with(|| BbFramer::new(m, 0.35));
-            let sig = &mut self.sig;
-            let mut out = std::mem::take(&mut self.pkt);
-            framer.build(|p| { sig.ts.next(t, p); true }, &mut out[8..]);
-            self.pkt = out;
+            x.c.ldpc_frames += 1;
+            let ber = 0.5 * erfc((10f64.powf(esn0 / 10.0) / 2.0).sqrt());
+            x.ber_acc += ber * m.kldpc() as f64;
+            let e = x.ber_acc.floor();
+            x.ber_acc -= e;
+            x.c.raw_err = x.c.raw_err.wrapping_add(e as u32);
+            x.c.raw_bits = x.c.raw_bits.wrapping_add(m.kldpc());
+            self.pkt[8..].copy_from_slice(&self.bb[..kb]);
         } else {
-            self.c.ldpc_failed += 1;
-            self.c.bch_failed += 1;
-            self.sig.ts.missed();
+            x.c.ldpc_failed += 1;
+            x.c.bch_failed += 1;
         }
+        let slot_bit = if v2 { s as u64 } else { 0 };
         let h: u64 = kb as u64
-            | (self.count as u64) << 16
+            | (x.count as u64) << 16
             | (m.modcod() as u64) << 32
-            | (self.cfg_pilots() as u64) << 37
+            | (pilots as u64) << 37
             | (if ok { 5 } else { 50 }) << 40
             | (ok as u64) << 48
             | (ok as u64) << 49
+            | slot_bit << 55
             | 0xB5 << 56;
+        x.count = x.count.wrapping_add(1);
+        if v2 {
+            self.llrq_frames = self.llrq_frames.wrapping_add(1);
+        }
         self.pkt[..8].copy_from_slice(&h.to_le_bytes());
-        self.count = self.count.wrapping_add(1);
-        if let (true, Some((id, dest))) = (self.dmac_on, self.pending.pop_front()) {
-            let off = (dest - BUF_PHYS) as usize;
-            let n = self.pkt.len().div_ceil(8) * 8;
-            self.pkt.resize(n, 0);
-            if off + n <= self.buf.len() {
-                self.buf.copy_in(off, &self.pkt);
-            }
-            self.done_mask |= 1 << id;
-        } else {
-            self.c.pkt_dropped += 1;
+        if !self.dma() {
+            self.slots[s].c.pkt_dropped += 1;
         }
     }
 
-    fn reg_read(&mut self, off: usize) -> Option<u32> {
-        self.advance();
+    /// `self.pkt` to the next queued DMA transfer; false: none queued.
+    fn dma(&mut self) -> bool {
+        let (true, Some((id, dest))) = (self.dmac_on, self.pending.pop_front()) else { return false };
+        let off = (dest - BUF_PHYS) as usize;
+        let n = self.pkt.len().div_ceil(8) * 8;
+        self.pkt.resize(n, 0);
+        if off + n <= self.buf.len() {
+            self.buf.copy_in(off, &self.pkt);
+        }
+        self.done_mask |= 1 << id;
+        true
+    }
+
+    fn snap_status(&self) -> u32 {
+        let sr = self.slots[self.snap_slot].tuned.map(|t| self.air[t.0].sig.sym_rate).unwrap_or(1e6);
+        match self.snap_at {
+            None => 0,
+            Some(t) if t.elapsed().as_secs_f64() < 1024.0 / sr => 1,
+            Some(_) => 2,
+        }
+    }
+
+    fn snap_point(&mut self) -> u32 {
+        self.snap_addr = (self.snap_addr + 1) % 1024;
+        let a = 4096.0;
+        let s = self.snap_slot;
+        let esn0 = self.slots[s].tuned.map(|t| self.air[t.0].sig.esn0_db).unwrap_or(-3.0);
+        let (i, q) = if self.slots[s].locked {
+            let n = a / 10f64.powf(esn0 / 20.0);
+            let (si, sq) = (if self.rand() < 0.5 { a } else { -a }, if self.rand() < 0.5 { a } else { -a });
+            (si + n * self.gauss(), sq + n * self.gauss())
+        } else {
+            let ph = self.rand() * std::f64::consts::TAU;
+            let r = a * 1.41 * (0.7 + 0.6 * self.rand());
+            (r * ph.cos(), r * ph.sin())
+        };
+        let c = |x: f64| x.round().clamp(-32768.0, 32767.0) as i16 as u16 as u32;
+        c(i) | c(q) << 16
+    }
+
+    /// Bank register `rel` of slot `s`.
+    fn slot_read(&mut self, s: usize, rel: usize) -> Option<u32> {
         let r = |x: plutosat_regs::Reg| x.offset;
-        Some(match off {
-            o if o == r(reg::FS_STATE) => {
-                if self.locked {
+        let t = self.slots[s].tuned.map(|t| t.0);
+        let x = &self.slots[s];
+        Some(match rel {
+            o if o == r(sl::VERSION) => self.version,
+            o if o == r(sl::ID) => reg::CORE.id_value,
+            o if o == r(sl::CTRL) => x.enabled as u32,
+            o if o == r(sl::FS_STATE) => {
+                if x.locked {
                     2
-                } else if self.sync_ok() {
+                } else if t.is_some() {
                     1
                 } else {
                     0
                 }
             }
-            o if o == r(reg::FS_FOUND) => self.c.fs_found,
-            o if o == r(reg::FS_LOST) => self.c.fs_lost,
-            o if o == r(reg::FS_FLYWHEEL) => 0,
-            o if o == r(reg::FREQ) => {
-                if self.locked {
-                    (self.freq_err_hz() / self.sig.sym_rate * 4294967296.0) as i64 as u32
-                } else {
-                    0
-                }
-            }
-            o if o == r(reg::AMP) || o == r(reg::ENERGY) => {
+            o if o == r(sl::FS_FOUND) => x.c.fs_found,
+            o if o == r(sl::FS_LOST) => x.c.fs_lost,
+            o if o == r(sl::FS_FLYWHEEL) => 0,
+            o if o == r(sl::FREQ) => match (x.locked, t) {
+                (true, Some(j)) => (self.freq_err_hz(s, j) / self.air[j].sig.sym_rate * 4294967296.0) as i64 as u32,
+                _ => 0,
+            },
+            o if o == r(sl::AMP) || o == r(sl::ENERGY) => {
                 let amp = 5793.0f64;
-                let snr = if self.locked { self.sig.esn0_db } else { -3.0 };
-                if o == r(reg::AMP) {
+                let snr = match (x.locked, t) {
+                    (true, Some(j)) => self.air[j].sig.esn0_db,
+                    _ => -3.0,
+                };
+                if o == r(sl::AMP) {
                     amp as u32
                 } else {
                     (amp * amp * (1.0 + 10f64.powf(-snr / 10.0)) / 16.0) as u32
                 }
             }
-            o if o == r(reg::AGC_GAIN) => 5324,
-            o if o == r(reg::FRAMES) => self.c.frames,
-            o if o == r(reg::LDPC_FRAMES) => self.c.ldpc_frames,
-            o if o == r(reg::LDPC_FAILED) => self.c.ldpc_failed,
-            o if o == r(reg::PKT_DROPPED) => self.c.pkt_dropped,
-            o if o == r(reg::PKT_SENT) => self.c.frames - self.c.pkt_dropped,
-            o if o == r(reg::BCH) => self.c.bch_corrected | self.c.bch_failed << 16,
-            o if o == r(reg::RAW_ERR) => self.c.raw_err,
-            o if o == r(reg::RAW_BITS) => self.c.raw_bits,
-            o if o == r(reg::BCH_BITERR) => self.c.bch_biterr,
-            o if o == r(reg::CARRIER_ACQ) => self.c.fs_found,
-            o if o == r(reg::PLS_LAST) && self.version >= plutosat_dsp::dvbs2::rx::VERSION_PLS => self.pls_last,
-            o if o == r(reg::PLS_DATA) && self.version >= plutosat_dsp::dvbs2::rx::VERSION_PLS => self.pls_data,
-            o if o == r(reg::PLS_FREQ) => 0,
-            o if o == r(reg::PLS_SEEN) && self.version >= plutosat_dsp::dvbs2::rx::VERSION_PLS => self.pls_seen,
-            o if o == r(reg::SNAP_CTRL) => match self.snap_at {
-                None => 0,
-                Some(t) if t.elapsed().as_secs_f64() < 1024.0 / self.sig.sym_rate => 1,
-                Some(_) => 2,
-            },
-            o if o == r(reg::SNAP_DATA) => {
-                self.snap_addr = (self.snap_addr + 1) % 1024;
-                let a = 4096.0;
-                let (i, q) = if self.locked {
-                    let s = a / 10f64.powf(self.sig.esn0_db / 20.0);
-                    let (si, sq) = (if self.rand() < 0.5 { a } else { -a }, if self.rand() < 0.5 { a } else { -a });
-                    (si + s * self.gauss(), sq + s * self.gauss())
-                } else {
-                    let ph = self.rand() * std::f64::consts::TAU;
-                    let r = a * 1.41 * (0.7 + 0.6 * self.rand());
-                    (r * ph.cos(), r * ph.sin())
-                };
-                let c = |x: f64| x.round().clamp(-32768.0, 32767.0) as i16 as u16 as u32;
-                c(i) | c(q) << 16
-            }
+            o if o == r(sl::AGC_GAIN) => 5324,
+            o if o == r(sl::FRAMES) => x.c.frames,
+            o if o == r(sl::LDPC_FRAMES) => x.c.ldpc_frames,
+            o if o == r(sl::LDPC_FAILED) => x.c.ldpc_failed,
+            o if o == r(sl::PKT_DROPPED) => x.c.pkt_dropped,
+            o if o == r(sl::PKT_SENT) => x.c.frames - x.c.pkt_dropped,
+            o if o == r(sl::BCH) => x.c.bch_corrected | x.c.bch_failed << 16,
+            o if o == r(sl::RAW_ERR) => x.c.raw_err,
+            o if o == r(sl::RAW_BITS) => x.c.raw_bits,
+            o if o == r(sl::BCH_BITERR) => x.c.bch_biterr,
+            o if o == r(sl::CARRIER_ACQ) => x.c.fs_found,
+            o if o == r(sl::PLS_LAST) && self.version >= VERSION_PLS => x.pls_last,
+            o if o == r(sl::PLS_DATA) && self.version >= VERSION_PLS => x.pls_data,
+            o if o == r(sl::PLS_FREQ) => 0,
+            o if o == r(sl::PLS_SEEN) && self.version >= VERSION_PLS => x.pls_seen,
+            o if o == r(sl::LLRQ_DROPPED) && self.v2() => 0,
+            o if o == r(sl::SNAP_CTRL) => self.snap_status() | (self.snap_slot as u32) << 3,
+            o if o == r(sl::SNAP_DATA) => self.snap_point(),
             _ => return None,
         })
     }
 
-    fn reg_write(&mut self, off: usize, v: u32) {
+    fn reg_read(&mut self, off: usize) -> Option<u32> {
+        self.advance();
+        if !self.v2() {
+            // 1.x: an 8-bit register address (0x1xx, 0x2xx alias slot 0)
+            return self.slot_read(0, off & 0xFF);
+        }
+        match off >> 8 {
+            s @ 0..=1 => self.slot_read(s, off & 0xFF),
+            2 => Some(match off {
+                o if o == reg::VERSION.offset => self.version,
+                o if o == reg::ID.offset => reg::CORE.id_value,
+                o if o == reg::CTRL.offset => (0..RX_SLOTS).map(|s| (self.slots[s].enabled as u32) << (8 + s)).sum(),
+                o if o == reg::SNAP_CTRL.offset => self.snap_status() | (self.snap_slot as u32) << 3,
+                o if o == reg::SNAP_DATA.offset => self.snap_point(),
+                o if o == reg::LLRQ_BASE.offset => self.llrq_base,
+                o if o == reg::LLRQ_CFG.offset => self.llrq_cfg,
+                o if o == reg::LLRQ_STAT.offset => (self.llrq_frames << 16) | (((self.llrq_frames > 0) as u32) << 8),
+                o if o == reg::LLRQ_DROPPED.offset || o == reg::LLRQ_AXI_ERR.offset => 0,
+                _ => return None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn slot_write(&mut self, s: usize, rel: usize, v: u32) {
         let r = |x: plutosat_regs::Reg| x.offset;
-        match off {
-            o if o == r(reg::CTRL) => {
-                if v & 2 != 0 {
-                    // soft reset: counters and state restart
-                    self.c = Counters::default();
-                    (self.pls_last, self.pls_data, self.pls_n, self.pls_data_n, self.pls_seen) = (0, 0, 0, 0, 0);
-                    self.enabled = false;
-                    self.locked = false;
-                    self.bad = false;
-                    self.framer = None;
+        let x = &mut self.slots[s];
+        match rel {
+            o if o == r(sl::CTRL) => {
+                if v & sl::ctrl::RESET.mask() != 0 {
+                    x.reset();
                 }
-                let en = v & 1 != 0;
-                if en && !self.enabled {
-                    self.t0 = Instant::now();
-                    self.k = 0;
-                }
-                if !en {
-                    self.locked = false;
-                }
-                self.enabled = en;
+                x.enable(v & sl::ctrl::ENABLE.mask() != 0);
             }
-            o if o == r(reg::MODCOD) => self.modcod_reg = v,
-            o if o == r(reg::GOLD_XA) => self.gold_xa = v,
-            o if o == r(reg::DDC_CFG) => self.ddc_cfg = v,
-            o if o == r(reg::DDC_CIC) => self.ddc_cic = v,
-            o if o == r(reg::DDC_FINC) => self.ddc_finc = v,
-            o if o == r(reg::SNAP_CTRL) => {
+            o if o == r(sl::MODCOD) => x.modcod_reg = v,
+            o if o == r(sl::GOLD_XA) => x.gold_xa = v,
+            o if o == r(sl::DDC_CFG) => x.ddc_cfg = v,
+            o if o == r(sl::DDC_CIC) => x.ddc_cic = v,
+            o if o == r(sl::DDC_FINC) => x.ddc_finc = v,
+            o if o == r(sl::PLS_SEEN) => x.pls_seen &= !v,
+            o if o == r(sl::SNAP_CTRL) => {
                 if v & 1 != 0 {
                     self.snap_at = Some(Instant::now());
+                    self.snap_slot = s;
                 }
             }
-            o if o == r(reg::SNAP_ADDR) => self.snap_addr = v,
-            o if o == r(reg::PLS_SEEN) => self.pls_seen &= !v,
+            o if o == r(sl::SNAP_ADDR) => self.snap_addr = v,
+            _ => {}
+        }
+    }
+
+    fn reg_write(&mut self, off: usize, v: u32) {
+        self.advance();
+        if !self.v2() {
+            return self.slot_write(0, off & 0xFF, v);
+        }
+        match off >> 8 {
+            s @ 0..=1 => self.slot_write(s, off & 0xFF, v),
+            2 => match off {
+                o if o == reg::CTRL.offset => {
+                    if v & reg::ctrl::RESET.mask() != 0 {
+                        // the whole receiver
+                        for x in &mut self.slots {
+                            x.reset();
+                        }
+                        self.llrq_frames = 0;
+                    }
+                    let en = reg::ctrl::SLOT_EN.get(v);
+                    for (s, x) in self.slots.iter_mut().enumerate() {
+                        x.enable(en >> s & 1 != 0);
+                    }
+                }
+                o if o == reg::SNAP_CTRL.offset => {
+                    if v & 1 != 0 {
+                        self.snap_at = Some(Instant::now());
+                        self.snap_slot = reg::snap_ctrl::SLOT.get(v) as usize;
+                    }
+                }
+                o if o == reg::SNAP_ADDR.offset => self.snap_addr = v,
+                o if o == reg::LLRQ_BASE.offset => self.llrq_base = v & reg::llrq_base::BASE.mask(),
+                o if o == reg::LLRQ_CFG.offset => self.llrq_cfg = v,
+                _ => {}
+            },
             _ => {}
         }
     }
 }
+
+pub type FakeDev = RxDev<Quiet, Quiet, Arc<SimMem>>;
+pub type FakeDevice = RxDevice<Quiet, Quiet, Arc<SimMem>>;
 
 /// The simulated device: open it like the board's `dvbs2-rx`.
 #[derive(Clone)]
@@ -621,48 +872,62 @@ pub struct FakeRxDevice {
     regs: Arc<MockRegs>,
     dmac: Arc<MockRegs>,
     buf: Arc<SimMem>,
+    /// The LLR queue's region the device tree gives (map3; None: a 1.x
+    /// device tree).
+    llrq: Arc<Mutex<Option<LlrqRegion>>>,
+    /// The shared device of the slots ([`FakeRxDevice::device`]).
+    device: Arc<Mutex<Option<Arc<FakeDevice>>>>,
     /// Pretend another process holds the core.
     pub busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// What opening the simulated core needs (no reference back to the
+/// [`FakeDevice`], which holds this).
+#[derive(Clone)]
+struct FakeOpener {
+    regs: Arc<MockRegs>,
+    dmac: Arc<MockRegs>,
+    buf: Arc<SimMem>,
+    llrq: Arc<Mutex<Option<LlrqRegion>>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FakeOpener {
+    fn open(&self) -> Result<FakeDev, String> {
+        if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("dvbs2-rx is in use by another process (simulated)".into());
+        }
+        let q = *self.llrq.lock().unwrap();
+        RxDev::new(Quiet::new(self.regs.clone()), Quiet::new(self.dmac.clone()), self.buf.clone(), BUF_PHYS, q, None)
+    }
+}
+
 impl FakeRxDevice {
+    /// A core of [`reg::CORE`]'s version (2.0: two slots) receiving `sig`.
     pub fn new(sig: FakeSignal) -> FakeRxDevice {
-        let buf = Arc::new(SimMem::new(NSLOTS * PKT_BYTES));
+        let buf = Arc::new(SimMem::new(RING_PKTS * PKT_BYTES));
         let state = Arc::new(Mutex::new(State {
-            sig,
+            air: vec![Air::new(sig)],
             base: None,
             present: true,
-            enabled: false,
-            modcod_reg: 0,
-            gold_xa: 0,
-            ddc_cfg: 0,
-            ddc_cic: 0,
-            ddc_finc: 0,
-            t0: Instant::now(),
-            k: 0,
-            locked: false,
-            c: Counters::default(),
-            count: 0,
-            framer: None,
-            ber_acc: 0.0,
+            slots: Default::default(),
+            version: reg::CORE.version_value,
+            llrq_base: 0,
+            llrq_cfg: reg::LLRQ_CFG.reset.unwrap_or(0),
+            llrq_frames: 0,
             dmac_on: false,
             next_id: 0,
             pending: VecDeque::new(),
             done_mask: 0,
             buf: DmaBuf::new(buf.clone(), BUF_PHYS),
             snap_at: None,
+            snap_slot: 0,
             snap_addr: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
             pkt: Vec::with_capacity(PKT_BYTES),
-            version: reg::CORE.version_value,
+            bb: Vec::with_capacity(PKT_BYTES),
             pls_code: None,
-            pls_last: 0,
-            pls_data: 0,
-            pls_n: 0,
-            pls_data_n: 0,
-            pls_seen: 0,
             false_locks: 0,
-            bad: false,
         }));
         let st = state.clone();
         let regs = Arc::new(MockRegs::with_hook(reg::CORE.size, move |w, op| {
@@ -676,8 +941,6 @@ impl FakeRxDevice {
                 MockOp::Write(off, v) => s.reg_write(off, v),
             }
         }));
-        regs.poke(reg::CORE.id_offset, reg::CORE.id_value);
-        regs.poke(reg::CORE.version_offset, reg::CORE.version_value);
         let st = state.clone();
         let dmac = Arc::new(MockRegs::with_hook(0x1000, move |w, op| {
             let mut s = st.lock().unwrap();
@@ -705,50 +968,71 @@ impl FakeRxDevice {
             }
         }));
         dmac.poke(dr::IDENTIFICATION, dr::IDENT);
-        FakeRxDevice { state, regs, dmac, buf, busy: Arc::new(false.into()) }
-    }
-
-    /// Open the core (as `BoardRx::open`).
-    pub fn open(&self) -> Result<FakeRx, String> {
-        if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("dvbs2-rx is in use by another process (simulated)".into());
+        FakeRxDevice {
+            state,
+            regs,
+            dmac,
+            buf,
+            llrq: Arc::new(Mutex::new(Some(LlrqRegion { addr: LLRQ_PHYS, size: reg::LLRQ_BYTES as usize }))),
+            device: Arc::new(Mutex::new(None)),
+            busy: Arc::new(false.into()),
         }
-        PlRx::new(Quiet::new(self.regs.clone()), Quiet::new(self.dmac.clone()), self.buf.clone(), BUF_PHYS, None)
     }
 
-    /// Switch the signal on / off (it is re-acquired when it comes back).
+    fn opener(&self) -> FakeOpener {
+        FakeOpener { regs: self.regs.clone(), dmac: self.dmac.clone(), buf: self.buf.clone(), llrq: self.llrq.clone(), busy: self.busy.clone() }
+    }
+
+    /// Open the core (as the board's [`super::driver::open_board`]).
+    pub fn open(&self) -> Result<FakeDev, String> {
+        self.opener().open()
+    }
+
+    /// The device the slots share (one per simulated core).
+    pub fn device(&self) -> Arc<FakeDevice> {
+        let mut d = self.device.lock().unwrap();
+        d.get_or_insert_with(|| {
+            let o = self.opener();
+            RxDevice::new(move || o.open())
+        })
+        .clone()
+    }
+
+    /// Another signal on the air (e.g. for slot 1); returns its index.
+    pub fn add_signal(&self, sig: FakeSignal) -> usize {
+        let mut s = self.state.lock().unwrap();
+        s.air.push(Air::new(sig));
+        s.air.len() - 1
+    }
+
+    /// Switch the signals on / off (they are re-acquired when they come back).
     pub fn set_present(&self, on: bool) {
         let mut s = self.state.lock().unwrap();
         if on && !s.present {
-            s.t0 = Instant::now();
-            s.k = 0;
+            for a in &mut s.air {
+                a.gen += 1;
+            }
         }
         s.present = on;
     }
 
-    /// The simulated transmitter's signal replaces the receiver's own (or
-    /// changes); it is acquired anew.
+    /// The simulated transmitter's signal replaces the receiver's own
+    /// (signal 0; or changes); it is acquired anew.
     pub fn loop_on(&self, sig: FakeSignal) {
         let mut s = self.state.lock().unwrap();
-        let old = std::mem::replace(&mut s.sig, sig);
+        let old = std::mem::replace(&mut s.air[0].sig, sig);
         if s.base.is_none() {
             s.base = Some(old);
         }
-        s.t0 = Instant::now();
-        s.k = 0;
-        s.locked = false;
-        s.framer = None;
+        s.air[0].restart();
     }
 
     /// The transmitter stopped: the receiver's own signal again.
     pub fn loop_off(&self) {
         let mut s = self.state.lock().unwrap();
         if let Some(b) = s.base.take() {
-            s.sig = b;
-            s.t0 = Instant::now();
-            s.k = 0;
-            s.locked = false;
-            s.framer = None;
+            s.air[0].sig = b;
+            s.air[0].restart();
         }
     }
 
@@ -760,15 +1044,25 @@ impl FakeRxDevice {
     /// Change the simulated signal's MODCOD / pilots.
     pub fn set_modcod(&self, m: Modcod, pilots: bool) {
         let mut s = self.state.lock().unwrap();
-        s.sig.modcod = m;
-        s.sig.pilots = pilots;
+        s.air[0].sig.modcod = m;
+        s.air[0].sig.pilots = pilots;
+        s.air[0].framer = None;
     }
 
     /// Pretend a core of this VERSION (before [`FakeRxDevice::open`]); below
-    /// 1.2 it has no PLS decoder (its registers read 0).
+    /// 1.2 it has no PLS decoder (its registers read 0), below 2.0 one slot.
     pub fn set_version(&self, v: u32) {
         self.state.lock().unwrap().version = v;
-        self.regs.poke(reg::CORE.version_offset, v);
+    }
+
+    pub fn version(&self) -> u32 {
+        self.state.lock().unwrap().version
+    }
+
+    /// The LLR queue region the device tree gives (None: a 1.x device tree
+    /// without map3).
+    pub fn set_llrq_region(&self, r: Option<LlrqRegion>) {
+        *self.llrq.lock().unwrap() = r;
     }
 
     /// The PLS decoder reports this code (MODCOD | pilots << 8 | short <<
@@ -779,14 +1073,19 @@ impl FakeRxDevice {
 
     /// The next `n` acquisitions of the right MODCOD and pilots lock falsely
     /// (frame sync locked, every frame failing, no PLS decode) until the
-    /// core is restarted.
+    /// slot is restarted.
     pub fn set_false_locks(&self, n: u32) {
         self.state.lock().unwrap().false_locks = n;
     }
 
-    /// Whether the simulated core is enabled.
+    /// Whether a slot of the simulated core is enabled.
     pub fn enabled(&self) -> bool {
-        self.state.lock().unwrap().enabled
+        self.state.lock().unwrap().slots.iter().any(|x| x.enabled)
+    }
+
+    /// Whether slot `s` is enabled.
+    pub fn slot_enabled(&self, s: usize) -> bool {
+        self.state.lock().unwrap().slots[s].enabled
     }
 
     /// The register mock (tests inspect the writes).
