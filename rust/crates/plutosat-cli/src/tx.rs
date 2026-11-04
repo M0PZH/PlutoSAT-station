@@ -16,10 +16,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const SLOT_BYTES: usize = 8192;
 const NSLOTS: usize = 16;
+/// Air time of BBFRAMEs that have not started on air beyond which the next
+/// one waits (at least 2 frames), as dvbs2-tx: at low symbol rates a frame
+/// lasts up to ~1 s and the DMA and core buffers alone would hold seconds.
+pub const QUEUE_S: f64 = 0.5;
+
+/// PLFRAME duration, s.
+pub fn frame_s(p: &TxParams, s: &TxSetup) -> f64 {
+    plutosat_dsp::modcod::plframe_symbols(p.pilots) as f64 / s.sym_rate
+}
+
+/// BBFRAMEs queued ahead of the one on air (dvbs2-tx's max_queued).
+pub fn max_queued(p: &TxParams, s: &TxSetup) -> u32 {
+    ((QUEUE_S / frame_s(p, s)).ceil() as u32).max(2)
+}
+
+/// UDP receive buffer: about 1 s of channel capacity, 8 kB .. 4 MB (data
+/// arriving faster than the channel carries is dropped by the kernel
+/// instead of piling up latency).
+pub fn udp_rcvbuf(p: &TxParams, s: &TxSetup) -> usize {
+    let cap = plutosat_dsp::modcod::ts_bitrate(p.modcod, p.pilots, s.sym_rate) / 8.0;
+    cap.clamp(8192.0, (4 << 20) as f64) as usize
+}
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct TxArgs {
-    /// symbol rate in S/s (fs/SR must be an integer)
+    /// symbol rate in S/s: fs/SR an integer (to 100 ppm), 2..64, or P x R with
+    /// P <= 64, R 2..32 (the TX CIC: e.g. 96, 182, 360)
     #[arg(short = 's', long = "sym-rate", default_value = "500000", value_parser = parse_hz)]
     pub sym_rate: f64,
     /// AD9363 sample rate
@@ -62,6 +85,10 @@ pub struct TxArgs {
     /// given (needs a non-zero offset; no TS input, no DMA)
     #[arg(short = 'T', long, num_args = 0..=1, value_name = "OFFSET_HZ", value_parser = parse_hz)]
     pub tone: Option<Option<f64>>,
+    /// print the shaping setup and exit (no hardware access): 'P R CIC_SHIFT',
+    /// the P x 16 taps in COEF_DATA order, 'GOLD_XA GOLD_XB', NCO_FINC
+    #[arg(long = "dump-coefs")]
+    pub dump_coefs: bool,
 }
 
 /// TS input: a file descriptor (file, stdin, UDP socket) or the generator.
@@ -155,8 +182,8 @@ impl TsIn {
     }
 }
 
-/// Open the input of `-i` / `-u`.
-pub fn open_input(input: Option<&str>, port: u16) -> Res<TsIn> {
+/// Open the input of `-i` / `-u` (`rcvbuf`: the UDP receive buffer).
+pub fn open_input(input: Option<&str>, port: u16, rcvbuf: usize) -> Res<TsIn> {
     let src = match input {
         Some("prbs") => TsSource::Gen(Generator::new(None)),
         Some("-") => TsSource::Fd { fd: 0, udp: false, _keep: None },
@@ -167,7 +194,7 @@ pub fn open_input(input: Option<&str>, port: u16) -> Res<TsIn> {
         None => {
             let s = std::net::UdpSocket::bind(("0.0.0.0", port))
                 .map_err(|e| CliError { code: 1, msg: format!("udp: {e}") })?;
-            let rcvbuf: libc::c_int = 4 << 20;
+            let rcvbuf = rcvbuf as libc::c_int;
             // SAFETY: setsockopt with a live int
             unsafe {
                 libc::setsockopt(
@@ -232,9 +259,11 @@ pub fn setup_iio(fs: f64, freq: Option<f64>, atten: Option<f64>) -> Res<()> {
 }
 
 impl Tx {
-    /// Open (and lock) the core and its DMA.
+    /// Open (and lock) the core and its DMA; refuses a symbol rate that
+    /// needs the CIC on a core without it.
     pub fn open(p: TxParams, s: TxSetup) -> Res<Tx> {
         let dev = CoreDev::open(&reg::CORE)?;
+        s.check_version(dev.version(), p.fs).map_err(|e| CliError { code: 1, msg: e.0 })?;
         let dmac = dev.map("dmac")?;
         let bufmap = dev.map("buffer")?;
         if bufmap.size() < NSLOTS * SLOT_BYTES {
@@ -255,7 +284,10 @@ impl Tx {
         let (dev, s, p) = (&self.dev, &self.setup, &self.params);
         dev.wr(reg::CTRL, reg::ctrl::RESET.val(1));
         sleep_s(10e-6);
-        dev.wr(reg::SPS, reg::sps::SPS.val(s.sps));
+        dev.wr(reg::SPS, reg::sps::SPS.val(s.rrc_p));
+        if TxSetup::has_cic_register(dev.version()) {
+            dev.wr(reg::CIC, s.cic_word);
+        }
         dev.wr(reg::GOLD_XA, s.gold_xa);
         dev.wr(reg::GOLD_XB, s.gold_xb);
         dev.wr(reg::NCO_FINC, s.nco_finc);
@@ -284,6 +316,8 @@ impl Tx {
         let df_bytes = bf.data_field_bytes();
         let mut frame = vec![0u8; bf.frame_bytes()];
         let mut frames = 0u64;
+        let max_q = max_queued(&self.params, &self.setup);
+        let base = self.dev.rd(reg::DATA_FRAMES);
         let mut last_data = now();
         while !quit() {
             if input.fill(20) {
@@ -297,6 +331,10 @@ impl Tx {
                     break;
                 }
                 let pkt = dma_frame(self.params.modcod, self.params.pilots, &frame);
+                // frames not yet on air = submitted - DATA_FRAMES (counted at each frame start)
+                while !quit() && (frames as u32).wrapping_sub(self.dev.rd(reg::DATA_FRAMES).wrapping_sub(base)) >= max_q {
+                    sleep_s(1e-3);
+                }
                 let sent = self.ring.send(&pkt, || {
                     if quit() {
                         return false;
@@ -347,11 +385,13 @@ impl Drop for Tx {
 
 pub fn banner(p: &TxParams, s: &TxSetup) -> String {
     format!(
-        "{}{}, {:.0} S/s (sps {}), roll-off {:.2}, Gold {}, offset {:.0} Hz",
+        "{}{}, {:.2} S/s (sps {} = RRC {} x CIC {}), roll-off {:.2}, Gold {}, offset {:.0} Hz",
         p.modcod,
         if p.pilots { " pilots" } else { "" },
-        p.sym_rate,
+        s.sym_rate,
         s.sps,
+        s.rrc_p,
+        s.cic_r,
         p.rolloff,
         p.gold,
         p.offset_hz
@@ -360,6 +400,10 @@ pub fn banner(p: &TxParams, s: &TxSetup) -> String {
 
 pub fn main(a: TxArgs) -> Res<()> {
     let (p, s) = params(&a)?;
+    if a.dump_coefs {
+        print!("{}", s.dump_coefs());
+        return Ok(());
+    }
     let tone = a.tone.is_some();
     if tone && p.offset_hz == 0.0 {
         return usage("--tone needs a non-zero --offset");
@@ -380,7 +424,7 @@ pub fn main(a: TxArgs) -> Res<()> {
         tx.stop();
         return Ok(());
     }
-    let mut input = open_input(a.input.as_deref(), a.udp)?;
+    let mut input = open_input(a.input.as_deref(), a.udp, udp_rcvbuf(&p, &s))?;
     eprintln!("plutosat tx: {}", banner(&p, &s));
     let frames = tx.run(&mut input, a.flush_ms, &stop::stopped)?;
     if input.eof {
@@ -472,9 +516,45 @@ mod tests {
             flush_ms: 100,
             no_iio: true,
             tone: Some(Some(-1e6)),
+            dump_coefs: false,
         };
         let (p, s) = params(&a).unwrap();
         assert_eq!(p.offset_hz, -1e6);
         assert_eq!(s.nco_finc, (-(1i64 << 32) / 12) as u32);
+    }
+
+    #[test]
+    fn cic_rates_and_pacing() {
+        let mk = |sr: f64| TxParams { sym_rate: sr, ..Default::default() };
+        let p = mk(33333.0);
+        let s = p.setup().unwrap();
+        assert_eq!((s.rrc_p, s.cic_r, s.cic_word), (60, 6, 6 | 5 << 8));
+        assert!(banner(&p, &s).contains("33333.33 S/s (sps 360 = RRC 60 x CIC 6)"), "{}", banner(&p, &s));
+        // ~1 s frames: 2 queued; 2 MS/s (16 ms): 31 = 0.5 s
+        assert_eq!(max_queued(&p, &s), 2);
+        let p2 = mk(2e6);
+        assert_eq!(max_queued(&p2, &p2.setup().unwrap()), 31);
+        assert_eq!(udp_rcvbuf(&p, &s), 8192);
+        assert!(params(&TxArgs { sym_rate: 12e6 / 67.0, ..args() }).is_err());
+    }
+
+    fn args() -> TxArgs {
+        TxArgs {
+            sym_rate: 500e3,
+            fs: 12e6,
+            modcod: Modcod::DEFAULT,
+            pilots: false,
+            rolloff: 0.35,
+            gold: 0,
+            offset: 0.0,
+            freq: None,
+            atten: None,
+            udp: 1234,
+            input: None,
+            flush_ms: 100,
+            no_iio: true,
+            tone: None,
+            dump_coefs: false,
+        }
     }
 }

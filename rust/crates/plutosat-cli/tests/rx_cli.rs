@@ -1,6 +1,7 @@
-//! `plutosat rx --dump-coefs` and `plutosat selftest`'s decimation check
-//! against the C tools of the main repository (dvbs2/sw/dvbs2_rx.c built
-//! with gcc on the host, the rule of awgn/sw/dvbs2-selftest). Runs on the
+//! `plutosat rx --dump-coefs`, `plutosat tx --dump-coefs` and `plutosat
+//! selftest`'s symbol-rate check against the C tools of the main
+//! repository (dvbs2/sw/dvbs2_rx.c, dvbs2_tx.c built with gcc on the host,
+//! the rule of awgn/sw/dvbs2-selftest). Runs on the
 //! host, no hardware: both stop before touching a device. Skipped when the
 //! repository or gcc is missing.
 
@@ -17,19 +18,24 @@ fn fw_root() -> Option<PathBuf> {
 /// Built once per test process (the tests run in parallel threads).
 fn dvbs2_rx() -> Option<PathBuf> {
     static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    EXE.get_or_init(build).clone()
+    EXE.get_or_init(|| build("dvbs2-rx", &["dvbs2_rx.c", "bbdeframe.c", "bbframe.c"])).clone()
 }
 
-fn build() -> Option<PathBuf> {
+fn dvbs2_tx() -> Option<PathBuf> {
+    static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| build("dvbs2-tx", &["dvbs2_tx.c", "bbframe.c"])).clone()
+}
+
+fn build(name: &str, srcs: &[&str]) -> Option<PathBuf> {
     let root = fw_root()?;
     let sw = root.join("dvbs2/sw");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("plutosat-cli-rx");
     std::fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join("dvbs2-rx");
+    let exe = dir.join(name);
     let ok = Command::new(std::env::var("CC").unwrap_or_else(|_| "gcc".into()))
-        .args(["-O2", "-std=gnu11", "-o"])
+        .args(["-O2", "-std=gnu11", "-w", "-o"])
         .arg(&exe)
-        .args([sw.join("dvbs2_rx.c"), sw.join("bbdeframe.c"), sw.join("bbframe.c")])
+        .args(srcs.iter().map(|s| sw.join(s)))
         .arg("-lm")
         .status()
         .ok()?
@@ -88,20 +94,48 @@ fn rx_dump_coefs_like_dvbs2_rx() {
 }
 
 #[test]
+fn tx_dump_coefs_like_dvbs2_tx() {
+    let Some(c) = dvbs2_tx() else {
+        eprintln!("SKIP: no repository / gcc");
+        return;
+    };
+    let mut n = 0;
+    for sr in ["33000", "33333", "65934", "66000", "125000", "250000", "333000", "333333", "500000", "1000000", "1500000", "2000000", "7000000", "179104"] {
+        for extra in [&[][..], &["-r", "0.2", "-g", "77", "-o", "-1500000"], &["-F", "30.72e6"], &["-g", "262143"], &["-T", "-o", "1e6"]] {
+            let mut a = vec!["--dump-coefs", "-s", sr];
+            a.extend(extra);
+            let want = run(&c, &a);
+            let mut b = vec!["tx"];
+            b.extend(&a);
+            let got = run(Path::new(PLUTOSAT), &b);
+            assert_eq!(got.code, want.code, "{a:?}: exit code ({})", got.err);
+            assert_eq!(got.out, want.out, "{a:?}");
+            if want.code != 0 {
+                assert_eq!(got.err.strip_prefix("plutosat: ").unwrap_or(&got.err), want.err, "{a:?}");
+            }
+            n += 1;
+        }
+    }
+    eprintln!("plutosat tx --dump-coefs = dvbs2-tx --dump-coefs for {n} option sets");
+}
+
+#[test]
 fn selftest_accepts_what_dvbs2_selftest_accepts() {
-    let Some(c) = dvbs2_rx() else {
+    let (Some(c), Some(t)) = (dvbs2_rx(), dvbs2_tx()) else {
         eprintln!("SKIP: no repository / gcc");
         return;
     };
     const FS: u64 = 12_000_000;
     let mut srs: Vec<u64> = (1..=40).map(|d| FS / (2 * d)).collect();
-    srs.extend([333_000, 250_001, 7_000_000, 6_000_000, 100_000, 66_666, 33_333, 150_000, 12_000_000]);
+    srs.extend([333_000, 250_001, 7_000_000, 6_000_000, 100_000, 66_666, 66_667, 33_333, 33_000, 32_967, 65_934, 150_000, 12_000_000, 179_104, 857_142]);
     for sr in srs {
         // the rule of awgn/sw/dvbs2-selftest (shell integer arithmetic)
-        let dec = FS / (2 * sr);
-        let shell_ok = dec * 2 * sr == FS
-            && (2..=64).contains(&(2 * dec))
-            && run(&c, &["--dump-coefs", "-s", &sr.to_string(), "-d", &dec.to_string()]).code == 0;
+        let sps = (FS + sr / 2) / sr;
+        let err = (sps * sr).abs_diff(FS);
+        let shell_ok = sps >= 2
+            && err * 10000 <= FS
+            && run(&t, &["-F", &FS.to_string(), "-s", &sr.to_string(), "--dump-coefs"]).code == 0
+            && run(&c, &["--dump-coefs", "-F", &FS.to_string(), "-s", &sr.to_string()]).code == 0;
         let got = run(Path::new(PLUTOSAT), &["selftest", "-s", &sr.to_string(), "-e", "off", "-t", "1", "-w", "0"]);
         // past the check it needs the AD9363, which the host does not have
         let passed = got.err.contains("ad9361") || got.err.contains("IIO") || got.err.contains("loopback");

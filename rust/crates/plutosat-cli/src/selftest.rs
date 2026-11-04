@@ -28,8 +28,9 @@ pub struct SelftestArgs {
     /// loopback: digital (AD9363 BIST) or rf (external cable)
     #[arg(short = 'L', default_value = "digital", value_parser = ["digital", "rf"])]
     pub lb: String,
-    /// symbol rate, 12 MS/s / (2 x 1..32): the transmitter interpolates by
-    /// at most 64, the receiver supports all of these
+    /// symbol rate: 12 MS/s / an integer (to 100 ppm) that both the
+    /// transmitter (RRC x CIC) and the receiver (decimation 12 MS/s / (2 SR))
+    /// support, down to 33.33 kS/s (33333 = 12e6 / 360)
     #[arg(short = 's', default_value = "1000000", value_parser = parse_hz)]
     pub sym_rate: f64,
     #[arg(short = 'm', default_value = "qpsk1/4")]
@@ -40,12 +41,13 @@ pub struct SelftestArgs {
     /// Es/N0 points in dB, "off" for no added noise
     #[arg(short = 'e', default_value = "off 1 0 -1 -2", allow_hyphen_values = true)]
     pub points: String,
-    /// counting time per point, s
-    #[arg(short = 't', default_value = "10")]
-    pub secs: f64,
-    /// warm-up, s
-    #[arg(short = 'w', default_value = "3")]
-    pub warm: f64,
+    /// counting time per point, s (default 10, at least 20 frames)
+    #[arg(short = 't')]
+    pub secs: Option<f64>,
+    /// warm-up, s (default 3, at least 8 frames + 1 s: the receiver needs ~7
+    /// frames to acquire; a frame lasts 33282 / SR s, 1 s at 33.33 kS/s)
+    #[arg(short = 'w')]
+    pub warm: Option<f64>,
     /// transmitter NCO offset (a carrier offset the receiver is not told about), Hz
     #[arg(short = 'o', default_value = "0", allow_hyphen_values = true, value_parser = parse_hz)]
     pub nco: f64,
@@ -71,20 +73,24 @@ const FS: f64 = 12e6;
 static TX_QUIT: AtomicBool = AtomicBool::new(false);
 
 pub fn main(a: SelftestArgs) -> Res<i32> {
-    // the transmitter interpolates by FS / SR = 2..64; the receiver's DDC
-    // decimation FS / (2 SR) must be one `plutosat rx` supports (the same
-    // rules as for -d; dvbs2-selftest asks dvbs2-rx --dump-coefs)
-    let dec = (FS / (2.0 * a.sym_rate)).floor();
-    if dec * 2.0 * a.sym_rate != FS || !(2.0..=64.0).contains(&(2.0 * dec)) {
-        return fail(format!("plutosat selftest: symbol rate must be {FS:.0} / (2 x 1..32) (transmitter: {FS:.0} / SR = 2..64)"));
-    }
-    let dec = dec as u32;
-    if (RxParams { sym_rate: a.sym_rate, decim: Some(dec), ..Default::default() }).setup().is_err() {
+    // the symbol rate must be FS / an integer (to 100 ppm) that the
+    // transmitter (RRC x CIC) and the receiver (DDC decimation FS / (2 SR))
+    // both support (dvbs2-selftest asks both tools' --dump-coefs)
+    let txp0 = TxParams { sym_rate: a.sym_rate, fs: FS, ..Default::default() };
+    let Ok(sps) = txp0.sps() else {
         return fail(format!(
-            "plutosat selftest: the receiver does not support decimation {dec} (symbol rate {:.0} at {FS:.0})",
-            a.sym_rate
+            "plutosat selftest: the transmitter does not support symbol rate {:.0} at {FS:.0} ({})",
+            a.sym_rate,
+            txp0.sps().unwrap_err()
         ));
+    };
+    let sr = FS / sps as f64;
+    let dec = sps / 2;
+    if sps % 2 != 0 || (RxParams { sym_rate: sr, decim: Some(dec), ..Default::default() }).setup().is_err() {
+        return fail(format!("plutosat selftest: the receiver does not support decimation {} (symbol rate {sr:.2} at {FS:.0})", sps as f64 / 2.0));
     }
+    let a = SelftestArgs { sym_rate: sr, ..a };
+    let (warm, secs) = point_times(sr, a.warm, a.secs);
     let rf = a.lb == "rf";
     if rf && a.atten < 30.0 {
         eprintln!("warning: TX attenuation {} dB < 30 dB", a.atten);
@@ -125,13 +131,13 @@ pub fn main(a: SelftestArgs) -> Res<i32> {
         println!("digital loopback (AD9363 data port TX1 -> RX1)");
     }
     println!(
-        "{}{}, {:.0} S/s, roll-off {}, fs {FS:.0}, TX NCO offset {:.0} Hz, {} s per point",
+        "{}{}, {:.2} S/s, roll-off {}, fs {FS:.0}, TX NCO offset {:.0} Hz, {} s per point",
         a.modcod,
         if a.pilots { " pilots" } else { "" },
         a.sym_rate,
         a.rolloff,
         a.nco,
-        a.secs
+        secs
     );
 
     let rxp = RxParams {
@@ -199,7 +205,7 @@ pub fn main(a: SelftestArgs) -> Res<i32> {
             }
         };
         // the receiver starts on the noisy signal: acquisition is part of the test
-        let (res, rxsum) = match point(&rxp, rx_lo, rx_gain, a.secs, a.warm, &loopback) {
+        let (res, rxsum) = match point(&rxp, rx_lo, rx_gain, secs, warm, &loopback) {
             Ok(r) => r,
             Err(err) => (TimedCheck::new(0.0, 0.0).report(), format!("no lock; {}", err.msg)),
         };
@@ -208,6 +214,16 @@ pub fn main(a: SelftestArgs) -> Res<i32> {
     let interrupted = stop::stopped();
     cleanup(Some(txh));
     Ok(if interrupted { 130 } else { 0 })
+}
+
+/// Warm-up and counting time: as given, else scaled with the frame (33282
+/// symbols with pilots): warm-up max(3 s, 8 frames + 1 s), counting
+/// max(10 s, 20 frames), whole seconds (as dvbs2-selftest).
+pub fn point_times(sym_rate: f64, warm: Option<f64>, secs: Option<f64>) -> (f64, f64) {
+    let frame_ms = (33_282_000.0 / sym_rate).floor();
+    let w = warm.unwrap_or_else(|| ((8.0 * frame_ms / 1000.0).ceil() + 1.0).max(3.0));
+    let t = secs.unwrap_or_else(|| (20.0 * frame_ms / 1000.0).ceil().max(10.0));
+    (w, t)
 }
 
 /// One Es/N0 point: start the receiver, count packets for warm + secs.
@@ -241,4 +257,17 @@ fn point(
     };
     r.stop();
     Ok((tc.report(), format!("{}; {}", last_locked.as_deref().unwrap_or("no lock"), sum.line())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_scale_with_the_frame() {
+        assert_eq!(point_times(1e6, None, None), (3.0, 10.0));
+        // 33333.33 S/s: frames of 998 ms
+        assert_eq!(point_times(12e6 / 360.0, None, None), (9.0, 20.0));
+        assert_eq!(point_times(12e6 / 360.0, Some(2.0), Some(4.0)), (2.0, 4.0));
+    }
 }
