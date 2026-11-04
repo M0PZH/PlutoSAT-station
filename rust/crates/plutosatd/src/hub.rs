@@ -148,9 +148,10 @@ impl Client {
         self.spec.lock().unwrap().iter().find(|x| x.0 == s).map(|x| x.1).unwrap_or_default()
     }
 
-    /// Narrowband audio (own limits: real time).
+    /// Narrowband audio: the client's real-time audio queue (own limits,
+    /// sent before DATV media).
     pub fn push_nb_audio(&self, m: Media, max_bytes: usize, max_ms: f64) {
-        self.with_queue(|q| q.push_audio_capped(m, max_bytes, max_ms));
+        self.with_queue(|q| q.push_rt_audio(m, max_bytes, max_ms));
     }
 
     /// Newest-only message under a raw key.

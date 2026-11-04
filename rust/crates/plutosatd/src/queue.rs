@@ -12,7 +12,11 @@
 //! * audio: capped separately (oldest frames removed, flag on the next),
 //! * "latest" streams (status, constellation, spectrum): one queued message
 //!   per stream, replaced by a newer one,
-//! * control (JSON replies, events): FIFO up to `control_max`.
+//! * control (JSON replies, events): FIFO up to `control_max`,
+//! * real-time audio (narrowband audio of the client's session): its own
+//!   bounded queue (oldest blocks dropped beyond its limit), sent before
+//!   the media and "latest" streams so it never waits behind queued DATV
+//!   video.
 //!
 //! Producers never block: a push is a short critical section.
 
@@ -97,6 +101,8 @@ pub struct ClientQueue {
     control: VecDeque<Item>,
     latest: Vec<(u32, Item)>,
     media: VecDeque<Item>,
+    /// Real-time audio (narrowband), sent after control, before the rest.
+    rt: VecDeque<Item>,
     /// Streams waiting for a video key frame.
     need_key: Vec<u32>,
     /// (stream, kind) whose next delivered message gets the discontinuity flag.
@@ -112,6 +118,7 @@ impl ClientQueue {
             control: VecDeque::new(),
             latest: Vec::new(),
             media: VecDeque::new(),
+            rt: VecDeque::new(),
             need_key: Vec::new(),
             gap: Vec::new(),
             stats: QueueStats::default(),
@@ -131,12 +138,13 @@ impl ClientQueue {
     /// Bytes queued (all classes).
     pub fn bytes(&self) -> usize {
         self.media.iter().map(|i| i.bytes).sum::<usize>()
+            + self.rt.iter().map(|i| i.bytes).sum::<usize>()
             + self.control.iter().map(|i| i.bytes).sum::<usize>()
             + self.latest.iter().map(|i| i.1.bytes).sum::<usize>()
     }
 
     pub fn len(&self) -> usize {
-        self.control.len() + self.latest.len() + self.media.len()
+        self.control.len() + self.latest.len() + self.media.len() + self.rt.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -282,11 +290,60 @@ impl ClientQueue {
         }
     }
 
-    /// The next message to send: control first, then the rest in
-    /// production order.
+    /// Real-time audio (narrowband audio of the client's session) in its own
+    /// queue: beyond `max_bytes` / `max_ms` (PTS span) the oldest blocks
+    /// are dropped and the next one gets the discontinuity (gap) flag.
+    pub fn push_rt_audio(&mut self, m: Media, max_bytes: usize, max_ms: f64) {
+        let it = self.item(Message::Binary(m.msg), true, m.pts, m.stream, Kind::Audio);
+        self.rt.push_back(it);
+        let mut dropped = 0;
+        loop {
+            let mine = self.rt.iter().filter(|i| i.stream == m.stream);
+            let (mut n, mut b, mut first, mut last) = (0, 0, None, None);
+            for i in mine {
+                n += 1;
+                b += i.bytes;
+                if let Some(p) = i.pts {
+                    first.get_or_insert(p);
+                    last = Some(p);
+                }
+            }
+            let span = match (first, last) {
+                (Some(a), Some(z)) => pts_diff(a, z).max(0) as f64 / 90.0,
+                _ => 0.0,
+            };
+            if n <= 1 || (b <= max_bytes && span <= max_ms) {
+                break;
+            }
+            let p = self.rt.iter().position(|i| i.stream == m.stream).unwrap();
+            self.rt.remove(p);
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.stats.audio_dropped += dropped;
+            self.stats.gaps += 1;
+            self.mark_gap(m.stream, Kind::Audio);
+        }
+    }
+
+    fn flagged(&mut self, i: Item) -> Message {
+        if let Some(p) = self.gap.iter().position(|g| *g == (i.stream, i.kind)) {
+            self.gap.remove(p);
+            if let Message::Binary(b) = &i.msg {
+                return Message::Binary(Bytes::from(with_flags(b, FLAG_DISCONT)));
+            }
+        }
+        i.msg
+    }
+
+    /// The next message to send: control first, then real-time audio, then
+    /// the rest in production order.
     pub fn pop(&mut self) -> Option<Message> {
         if let Some(i) = self.control.pop_front() {
             return Some(i.msg);
+        }
+        if let Some(i) = self.rt.pop_front() {
+            return Some(self.flagged(i));
         }
         let l = self.latest.iter().enumerate().min_by_key(|(_, e)| e.1.seq).map(|(k, e)| (k, e.1.seq));
         let m = self.media.front().map(|i| i.seq);
@@ -295,13 +352,7 @@ impl ClientQueue {
             (Some((k, ls)), m) if m.is_none_or(|ms| ls < ms) => Some(self.latest.remove(k).1.msg),
             _ => {
                 let i = self.media.pop_front().unwrap();
-                if let Some(p) = self.gap.iter().position(|g| *g == (i.stream, i.kind)) {
-                    self.gap.remove(p);
-                    if let Message::Binary(b) = &i.msg {
-                        return Some(Message::Binary(Bytes::from(with_flags(b, FLAG_DISCONT))));
-                    }
-                }
-                Some(i.msg)
+                Some(self.flagged(i))
             }
         }
     }
@@ -439,7 +490,7 @@ mod tests {
         for n in 0..20u64 {
             let c = n * 360;
             let m = Media { msg: Bytes::from(nb_audio(1, n as u32, c, 3, 12000, 0, n == 0, &[0; 360])), key: true, pts: Some(c * 15 / 2), stream: 0x101 };
-            q.push_audio_capped(m, 1 << 20, 200.0);
+            q.push_rt_audio(m, 1 << 20, 200.0);
         }
         let h = drain(&mut q);
         assert!(h.iter().all(|h| h.kind == KIND_NB_AUDIO));
@@ -450,6 +501,21 @@ mod tests {
         assert_eq!(h[0].ts, 13 * 360, "sample counter shows the gap");
         assert!(h[0].flags & FLAG_DISCONT != 0, "gap flag after the drop");
         assert!(h[1..].iter().all(|h| h.flags & FLAG_DISCONT == 0));
+    }
+
+    #[test]
+    fn nb_audio_does_not_wait_behind_video() {
+        use crate::proto::{nb_audio, KIND_NB_AUDIO};
+        let mut q = ClientQueue::new(Limits { video_max_bytes: 1 << 24, video_max_ms: 1e9, ..lim() });
+        // a slow link: 40 video frames (1.6 s, 400 kB) queued, then NB audio
+        for n in 0..40 {
+            q.push_video(vf(n, 25, 10_000));
+        }
+        let m = Media { msg: Bytes::from(nb_audio(0, 0, 0, 1, 12000, 0, true, &[0; 360])), key: true, pts: Some(0), stream: 0x100 };
+        q.push_rt_audio(m, 1 << 20, 200.0);
+        let h = drain(&mut q);
+        assert_eq!(h[0].kind, KIND_NB_AUDIO, "real-time audio goes first");
+        assert_eq!(h.iter().filter(|h| h.kind == KIND_VIDEO).count(), 40, "the video is untouched");
     }
 
     #[test]
