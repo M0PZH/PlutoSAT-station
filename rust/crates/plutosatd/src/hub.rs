@@ -19,6 +19,12 @@ pub const SLOTS: u8 = 2;
 pub const NB_METER_KEY: u32 = 0x500;
 /// Media stream id of narrowband audio of channel c: NB_AUDIO_STREAM + c.
 pub const NB_AUDIO_STREAM: u32 = 0x100;
+/// TX slots in the API.
+pub const TX_SLOTS: u8 = 1;
+/// Source byte / media stream id of the TX preview of slot n: TX_SOURCE + n.
+pub const TX_SOURCE: u8 = 0x80;
+/// "Latest only" key of `tx.status` on an uplink connection.
+pub const TX_STATUS_KEY: u32 = 0x610;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stream {
@@ -33,6 +39,11 @@ pub enum Stream {
     NbZoom,
     Radio,
     Events,
+    /// The TX slot's status.
+    TxStatus(u8),
+    /// The preview of what the TX slot sends (its TS demultiplexed).
+    TxVideo(u8),
+    TxAudio(u8),
 }
 
 impl Stream {
@@ -47,6 +58,18 @@ impl Stream {
             Stream::NbZoom => "nb.zoom".into(),
             Stream::Radio => "radio".into(),
             Stream::Events => "events".into(),
+            Stream::TxStatus(n) => format!("tx{n}.status"),
+            Stream::TxVideo(n) => format!("tx{n}.video"),
+            Stream::TxAudio(n) => format!("tx{n}.audio"),
+        }
+    }
+
+    /// The media stream id in the client queue (video / audio streams).
+    pub fn media_id(&self) -> u32 {
+        match self {
+            Stream::Video(n) | Stream::Audio(n) => *n as u32,
+            Stream::TxVideo(n) | Stream::TxAudio(n) => (TX_SOURCE + n) as u32,
+            _ => 0xFFFF,
         }
     }
 
@@ -58,6 +81,19 @@ impl Stream {
             "radio" => return Some(Stream::Radio),
             "events" => return Some(Stream::Events),
             _ => {}
+        }
+        if let Some(rest) = s.strip_prefix("tx") {
+            let (n, kind) = rest.split_once('.')?;
+            let n: u8 = n.parse().ok()?;
+            if n >= TX_SLOTS {
+                return None;
+            }
+            return Some(match kind {
+                "status" => Stream::TxStatus(n),
+                "video" => Stream::TxVideo(n),
+                "audio" => Stream::TxAudio(n),
+                _ => return None,
+            });
         }
         let rest = s.strip_prefix("rx")?;
         let (n, kind) = rest.split_once('.')?;
@@ -82,6 +118,7 @@ impl Stream {
             Stream::Spectrum => 0x300,
             Stream::NbSpectrum => 0x301,
             Stream::NbZoom => 0x302,
+            Stream::TxStatus(n) => 0x600 | *n as u32,
             _ => 0x400,
         }
     }
@@ -109,6 +146,8 @@ pub struct Client {
     queue: Mutex<ClientQueue>,
     notify: Notify,
     pub closed: AtomicBool,
+    /// An uplink connection (`/ws/tx`): no broadcasts.
+    pub uplink: bool,
 }
 
 impl Client {
@@ -118,8 +157,8 @@ impl Client {
             v.push(s);
             match s {
                 // start at the next key frame, flagged as a new timeline
-                Stream::Video(n) => self.queue.lock().unwrap().reset_video(n as u32),
-                Stream::Audio(n) => self.queue.lock().unwrap().reset_audio(n as u32),
+                Stream::Video(_) | Stream::TxVideo(_) => self.queue.lock().unwrap().reset_video(s.media_id()),
+                Stream::Audio(_) | Stream::TxAudio(_) => self.queue.lock().unwrap().reset_audio(s.media_id()),
                 _ => {}
             }
         }
@@ -214,6 +253,11 @@ impl Hub {
     }
 
     pub fn add(&self, role: Role, token: Option<String>) -> Arc<Client> {
+        self.add_kind(role, token, false)
+    }
+
+    /// A client; `uplink`: a `/ws/tx` connection (gets no broadcasts).
+    pub fn add_kind(&self, role: Role, token: Option<String>, uplink: bool) -> Arc<Client> {
         let c = Arc::new(Client {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             role,
@@ -223,6 +267,7 @@ impl Hub {
             queue: Mutex::new(ClientQueue::new(self.limits)),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            uplink,
         });
         self.clients.write().unwrap().push(c.clone());
         c
@@ -297,19 +342,27 @@ impl Hub {
         }
     }
 
-    /// A control message to every client.
+    /// A control message to every client (not the uplink connections).
     pub fn broadcast(&self, msg: Message) {
         for c in self.clients.read().unwrap().iter() {
-            c.send_control(msg.clone());
+            if !c.uplink {
+                c.send_control(msg.clone());
+            }
         }
     }
 
     pub fn publish_video(&self, slot: u8, m: Media) {
-        self.each(Stream::Video(slot), |c| c.with_queue(|q| q.push_video(m.clone())));
+        self.publish_media(Stream::Video(slot), m);
     }
 
     pub fn publish_audio(&self, slot: u8, m: Media) {
-        self.each(Stream::Audio(slot), |c| c.with_queue(|q| q.push_audio(m.clone())));
+        self.publish_media(Stream::Audio(slot), m);
+    }
+
+    /// A video / audio message of stream `s` (rxN / txN video or audio).
+    pub fn publish_media(&self, s: Stream, m: Media) {
+        let video = matches!(s, Stream::Video(_) | Stream::TxVideo(_));
+        self.each(s, |c| c.with_queue(|q| if video { q.push_video(m.clone()) } else { q.push_audio(m.clone()) }));
     }
 
     /// A spectrum frame of stream `s`, encoded once per distinct client
@@ -351,10 +404,11 @@ mod tests {
 
     #[test]
     fn names() {
-        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::NbSpectrum, Stream::NbZoom, Stream::Radio, Stream::Events] {
+        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::NbSpectrum, Stream::NbZoom, Stream::Radio, Stream::Events, Stream::TxStatus(0), Stream::TxVideo(0), Stream::TxAudio(0)] {
             assert_eq!(Stream::parse(&s.name()), Some(s));
         }
         assert_eq!(Stream::parse("rx2.video"), None);
         assert_eq!(Stream::parse("rx0.foo"), None);
+        assert_eq!(Stream::parse("tx1.video"), None);
     }
 }

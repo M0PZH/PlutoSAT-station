@@ -14,6 +14,9 @@ use crate::rx::driver::{BoardRx, RxHw};
 use crate::rx::fake::{FakeRxDevice, FakeSignal, Synth, TsSource};
 use crate::rx::slot::{HwFactory, Slot};
 use crate::spectrum::{BoardFft, SimFft, Spectrum, SpectrumSource};
+use crate::tx::driver::{BoardTx, TxHw};
+use crate::tx::fake::FakeTxDevice;
+use crate::tx::slot::{TxFactory, TxSlot};
 use plutosat_dsp::modcod::Modcod;
 use std::sync::{Arc, Mutex};
 
@@ -29,12 +32,17 @@ pub struct Hardware {
     pub nbiq: Option<NbFactory>,
     /// The simulated nbiq core (sim mode, tests).
     pub fake_nbiq: Option<FakeNbiq>,
+    /// The DVB-S2 transmitter (None: not in the bitstream).
+    pub tx: Option<TxFactory>,
+    /// The simulated transmitter (sim mode, tests): loops its signal into
+    /// the simulated receiver.
+    pub fake_tx: Option<FakeTxDevice>,
 }
 
 impl Hardware {
     /// The board: the cores the bitstream has (rx1 does not exist yet; the
     /// spectrum falls back to the simulation without the FFT core).
-    pub fn board() -> Hardware {
+    pub fn board(cfg: &Config) -> Hardware {
         let root = plutosat_hw::SysRoot::default();
         let rx0: Option<HwFactory> = if plutosat_hw::Uio::find(&root, "dvbs2-rx").is_some() {
             Some(Arc::new(|| BoardRx::open().map(|r| Box::new(r) as Box<dyn RxHw>)))
@@ -55,7 +63,23 @@ impl Hardware {
             tracing::warn!("no nbiq UIO device: narrowband receive not available");
             None
         };
-        Hardware { kind: "board", rx: vec![rx0, None], spectrum, radio: Arc::new(BoardRadio), fake: None, nbiq, fake_nbiq: None }
+        let tx: Option<TxFactory> = if plutosat_hw::Uio::find(&root, "dvbs2-tx").is_some() {
+            Some(Arc::new(|| BoardTx::open().map(|r| Box::new(r) as Box<dyn TxHw>)))
+        } else {
+            tracing::warn!("no dvbs2-tx UIO device: no transmit slot");
+            None
+        };
+        Hardware {
+            kind: "board",
+            rx: vec![rx0, None],
+            spectrum,
+            radio: Arc::new(BoardRadio { manage: cfg.radio.manage }),
+            fake: None,
+            nbiq,
+            fake_nbiq: None,
+            tx,
+            fake_tx: None,
+        }
     }
 
     /// Simulated hardware: the fake DVB-S2 receiver with the signal of
@@ -103,7 +127,12 @@ impl Hardware {
         let rx0: HwFactory = Arc::new(move || f.open().map(|r| Box::new(r) as Box<dyn RxHw>));
         let n = nb.clone();
         let nbiq: NbFactory = Arc::new(move || n.open().map(|r| Box::new(r) as Box<dyn NbiqHw>));
+        let ftx = FakeTxDevice::new(crate::config::FS_SYSTEM, Some(fake.clone()));
+        let f2 = ftx.clone();
+        let tx: TxFactory = Arc::new(move || f2.open().map(|r| Box::new(r) as Box<dyn TxHw>));
         Hardware {
+            tx: Some(tx),
+            fake_tx: Some(ftx),
             kind: "sim",
             rx: vec![Some(rx0), None],
             spectrum: Box::new(SimFft::new(Some(nb.clone()))),
@@ -175,6 +204,9 @@ pub struct App {
     pub fake: Option<FakeRxDevice>,
     pub fake_nbiq: Option<FakeNbiq>,
     pub nb: Nb,
+    /// The DATV transmit slot(s) (one).
+    pub tx: Vec<TxSlot>,
+    pub fake_tx: Option<FakeTxDevice>,
     pub latency: Mutex<Latency>,
     /// The same for narrowband audio: ring read -> end of the WebSocket write.
     pub nb_latency: Mutex<Latency>,
@@ -194,6 +226,7 @@ impl App {
             })
             .collect();
         let nb = Nb::new(cfg.nb.clone(), cfg.radio.clone(), hub.clone(), hw.nbiq);
+        let tx = vec![TxSlot::new(0, cfg.tx.clone(), cfg.radio.adc_rate_hz, hub.clone(), hw.radio.clone(), hw.tx)];
         let spectrum = Spectrum::spawn(
             hw.spectrum,
             hub.clone(),
@@ -213,6 +246,8 @@ impl App {
             fake: hw.fake,
             fake_nbiq: hw.fake_nbiq,
             nb,
+            tx,
+            fake_tx: hw.fake_tx,
             latency: Mutex::new(Latency::default()),
             nb_latency: Mutex::new(Latency::default()),
         })
@@ -236,6 +271,10 @@ impl App {
 
     /// Stop everything and leave the hardware idle.
     pub fn shutdown(&self) {
+        // the transmitter first: nothing may stay on air
+        for t in &self.tx {
+            t.shutdown();
+        }
         self.hub.close_all();
         for s in &self.slots {
             s.shutdown();

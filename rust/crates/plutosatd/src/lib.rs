@@ -14,6 +14,7 @@
 //! | [`queue`], [`hub`] | per-client queues and their drop policies, fan-out |
 //! | [`proto`] | binary WebSocket message layout |
 //! | [`spectrum`], [`fftsched`] | spectrum sources (PL FFT, simulation), FFT time-sharing, broadcast |
+//! | [`tx`] | DATV transmit: TX core driver, simulated core, plan, browser uplink, slot thread |
 //! | [`nb`] | narrowband receive: nbiq driver, simulated core, channel allocation, sessions, demodulation |
 //! | [`radio`] | AD9363 settings |
 //! | [`api`], [`ws`] | HTTP routes and the `/ws` protocol |
@@ -33,5 +34,7 @@ pub mod radio;
 pub mod rx;
 pub mod spectrum;
 pub mod tls;
+pub mod tx;
 pub mod util;
 pub mod ws;
+pub mod ws_tx;

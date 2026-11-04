@@ -97,6 +97,9 @@ pub enum TsSource {
     Synth(Box<Synth>),
     /// Only null packets.
     Null,
+    /// What the simulated transmitter puts on air (the TX -> RX loop of
+    /// `--sim`): its decoded TS packets, null packets when none is waiting.
+    Air(Arc<Mutex<VecDeque<[u8; TS_LEN]>>>),
 }
 
 pub struct Synth {
@@ -210,6 +213,7 @@ impl TsSource {
             }
             TsSource::Synth(s) => s.next(out),
             TsSource::Null => *out = null_packet(),
+            TsSource::Air(q) => *out = q.lock().unwrap().pop_front().unwrap_or_else(null_packet),
         }
     }
 }
@@ -270,6 +274,8 @@ struct Counters {
 
 struct State {
     sig: FakeSignal,
+    /// The receiver's own signal while the transmitter's is looped in.
+    base: Option<FakeSignal>,
     present: bool,
     // core configuration as written
     enabled: bool,
@@ -557,6 +563,7 @@ impl FakeRxDevice {
         let buf = Arc::new(SimMem::new(NSLOTS * PKT_BYTES));
         let state = Arc::new(Mutex::new(State {
             sig,
+            base: None,
             present: true,
             enabled: false,
             modcod_reg: 0,
@@ -641,6 +648,37 @@ impl FakeRxDevice {
             s.k = 0;
         }
         s.present = on;
+    }
+
+    /// The simulated transmitter's signal replaces the receiver's own (or
+    /// changes); it is acquired anew.
+    pub fn loop_on(&self, sig: FakeSignal) {
+        let mut s = self.state.lock().unwrap();
+        let old = std::mem::replace(&mut s.sig, sig);
+        if s.base.is_none() {
+            s.base = Some(old);
+        }
+        s.t0 = Instant::now();
+        s.k = 0;
+        s.locked = false;
+        s.framer = None;
+    }
+
+    /// The transmitter stopped: the receiver's own signal again.
+    pub fn loop_off(&self) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(b) = s.base.take() {
+            s.sig = b;
+            s.t0 = Instant::now();
+            s.k = 0;
+            s.locked = false;
+            s.framer = None;
+        }
+    }
+
+    /// Whether the transmitter's signal is looped in.
+    pub fn looped(&self) -> bool {
+        self.state.lock().unwrap().base.is_some()
     }
 
     /// Change the simulated signal's MODCOD / pilots.

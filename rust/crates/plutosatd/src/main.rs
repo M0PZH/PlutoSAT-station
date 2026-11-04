@@ -65,7 +65,7 @@ async fn shutdown_signal() {
 async fn run(cfg: Config, cfg_path: PathBuf) {
     let hw = match cfg.hardware.mode.as_str() {
         "sim" => Hardware::sim(&cfg).unwrap_or_else(|e| die(&e)),
-        "board" => Hardware::board(),
+        "board" => Hardware::board(&cfg),
         m => die(&format!("hardware.mode '{m}' (board or sim)")),
     };
     let listen = cfg.http.listen.clone();

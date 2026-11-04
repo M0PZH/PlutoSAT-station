@@ -6,7 +6,32 @@ use plutosat_hw::{Ad9361, GainMode};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
+/// The AD9363 transmit side for the TX slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TxRf {
+    /// DAC rate (the AD9363 runs TX and RX at the same rate: written only
+    /// when it differs).
+    pub fs: f64,
+    pub lo_hz: f64,
+    pub atten_db: f64,
+    /// DAC channel 0 takes its data from the PL (the DVB-S2 core).
+    pub dac_pl: bool,
+}
+
 pub trait Radio: Send + Sync {
+    /// Apply the transmit settings (TX slot).
+    fn tx_apply(&self, _rf: &TxRf) -> Result<(), String> {
+        Ok(())
+    }
+    /// Only the TX attenuation (on air / idle).
+    fn tx_atten(&self, _db: f64) -> Result<(), String> {
+        Ok(())
+    }
+    /// The transmit side as the device reports it (TX LO, attenuation).
+    fn tx_state(&self) -> Value {
+        Value::Null
+    }
+
     /// Apply `new`; `old` (the settings in force) limits the writes to what
     /// changed (None: write everything that differs from the device).
     fn apply(&self, new: &RadioCfg, old: Option<&RadioCfg>) -> Result<(), String>;
@@ -24,10 +49,47 @@ fn gain_mode(s: &str) -> GainMode {
     }
 }
 
-/// The board's AD9363.
-pub struct BoardRadio;
+/// The board's AD9363 (`manage = false`: never touched).
+pub struct BoardRadio {
+    pub manage: bool,
+}
 
 impl Radio for BoardRadio {
+    fn tx_apply(&self, rf: &TxRf) -> Result<(), String> {
+        if !self.manage {
+            return Ok(());
+        }
+        let ad = Ad9361::open().map_err(|e| e.to_string())?;
+        if ad.tx_sample_rate().ok().is_none_or(|f| (f - rf.fs).abs() > 0.5) {
+            ad.set_tx_sample_rate(rf.fs).map_err(|e| format!("out_voltage_sampling_frequency: {e}"))?;
+        }
+        ad.set_tx_lo(rf.lo_hz).map_err(|e| format!("TX LO: {e}"))?;
+        ad.set_tx_attenuation(0, rf.atten_db).map_err(|e| format!("TX attenuation: {e}"))?;
+        if rf.dac_pl {
+            ad.set_dac_source(0, plutosat_hw::DacSource::Dma)
+                .and_then(|_| ad.set_dac_source(1, plutosat_hw::DacSource::Dma))
+                .map_err(|e| format!("DAC data source (debugfs direct_reg_access): {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn tx_atten(&self, db: f64) -> Result<(), String> {
+        if !self.manage {
+            return Ok(());
+        }
+        let ad = Ad9361::open().map_err(|e| e.to_string())?;
+        ad.set_tx_attenuation(0, db).map_err(|e| format!("TX attenuation: {e}"))
+    }
+
+    fn tx_state(&self) -> Value {
+        let ad = Ad9361::open().ok();
+        json!({
+            "tx_lo_hz": ad.as_ref().and_then(|a| a.tx_lo().ok()),
+            "atten_db": ad.as_ref().and_then(|a| a.tx_attenuation(0).ok()),
+            "dac_rate_hz": ad.as_ref().and_then(|a| a.tx_sample_rate().ok()),
+        })
+    }
+
     fn apply(&self, new: &RadioCfg, old: Option<&RadioCfg>) -> Result<(), String> {
         if !new.manage {
             return Ok(());
@@ -84,9 +146,27 @@ impl Radio for BoardRadio {
 #[derive(Default)]
 pub struct SimRadio {
     last: Mutex<Option<RadioCfg>>,
+    pub tx: Mutex<Option<TxRf>>,
 }
 
 impl Radio for SimRadio {
+    fn tx_apply(&self, rf: &TxRf) -> Result<(), String> {
+        *self.tx.lock().unwrap() = Some(rf.clone());
+        Ok(())
+    }
+
+    fn tx_atten(&self, db: f64) -> Result<(), String> {
+        if let Some(t) = self.tx.lock().unwrap().as_mut() {
+            t.atten_db = db;
+        }
+        Ok(())
+    }
+
+    fn tx_state(&self) -> Value {
+        let t = self.tx.lock().unwrap().clone();
+        json!({"tx_lo_hz": t.as_ref().map(|t| t.lo_hz), "atten_db": t.as_ref().map(|t| t.atten_db), "dac_rate_hz": t.as_ref().map(|t| t.fs)})
+    }
+
     fn apply(&self, new: &RadioCfg, _old: Option<&RadioCfg>) -> Result<(), String> {
         *self.last.lock().unwrap() = Some(new.clone());
         Ok(())

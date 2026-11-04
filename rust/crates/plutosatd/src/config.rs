@@ -17,6 +17,7 @@ pub struct Config {
     pub rx1: SlotCfg,
     pub spectrum: SpectrumCfg,
     pub nb: NbCfg,
+    pub tx: TxCfg,
     pub ws: WsCfg,
     pub hardware: HwCfg,
 }
@@ -41,6 +42,7 @@ impl Config {
         }
         c.spectrum.validate()?;
         c.nb.validate().map_err(|e| format!("nb: {e}"))?;
+        c.tx.validate(c.radio.adc_rate_hz).map_err(|e| format!("tx: {e}"))?;
         Ok(c)
     }
 
@@ -479,6 +481,225 @@ impl NbCfg {
     }
 }
 
+/// The standard QO-100 DATV symbol rates (the front end's list, integer
+/// kS/s as sent): each runs at the nearest rate the TX split supports
+/// (`tx_sym_rate`).
+pub const TX_SYM_RATES: [f64; 9] = [33000.0, 66000.0, 125000.0, 250000.0, 333000.0, 500000.0, 1000000.0, 1500000.0, 2000000.0];
+/// TX symbol rates accepted (the exact rate): 33.33 k (32967 for 33000) .. 2 M.
+pub const TX_SYM_RATE_MIN: f64 = 32_000.0;
+pub const TX_SYM_RATE_MAX: f64 = 2_000_000.0;
+/// AD9363 TX attenuation range, dB.
+pub const TX_ATTEN_MAX: f64 = 89.75;
+
+/// The samples per symbol and exact rate a requested TX symbol rate runs
+/// at: the nearest samples per symbol at `fs` that the TX split (RRC x CIC)
+/// supports, within 0.5 % (the RX rule), else the next nearest (333000 ->
+/// 36 = 333333.3 S/s, 66000 -> 182 = 65934.1, 33000 -> 364 = 32967.0).
+pub fn tx_sym_rate(sym_rate: f64, fs: f64) -> Result<(u32, f64), String> {
+    let sps = plutosat_dsp::dvbs2::tx::snap_sps(sym_rate, fs, SYM_RATE_TOL)
+        .ok_or_else(|| format!("sym_rate {sym_rate:.0}: no samples per symbol at {fs:.0} S/s within 0.5 % that the transmitter supports"))?;
+    let exact = fs / sps as f64;
+    if !(TX_SYM_RATE_MIN..=TX_SYM_RATE_MAX + 0.5).contains(&exact) {
+        return Err(format!("sym_rate {sym_rate:.0} outside {TX_SYM_RATE_MIN:.0} .. {TX_SYM_RATE_MAX:.0}"));
+    }
+    Ok((sps, exact))
+}
+
+/// The DATV transmit slot's settings (REST `config` object of
+/// `/api/tx/0`; api.md section 7).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TxConfig {
+    /// Carrier centre frequency (uplink, RF), Hz.
+    pub freq_hz: f64,
+    /// Digital frequency offset of the core's NCO, Hz: the TX LO is
+    /// `freq_hz - offset_hz` (keeps the LO leakage away from the carrier).
+    pub offset_hz: f64,
+    /// Requested symbol rate (one of [`TX_SYM_RATES`] normally); runs at
+    /// the nearest supported rate ([`tx_sym_rate`]).
+    pub sym_rate: f64,
+    pub modcod: ModcodSel,
+    pub pilots: bool,
+    pub rolloff: f64,
+    pub gold: u32,
+    /// AD9363 TX attenuation while on air, dB (0 .. 89.75).
+    pub atten_db: f64,
+    /// Carrier only: an unmodulated test tone at the carrier frequency
+    /// (CTRL CARRIER_ONLY; needs a non-zero offset).
+    pub carrier_only: bool,
+    /// Station callsign: SDT service name and provider.
+    pub callsign: String,
+    /// Codecs the browser should encode (the plan's recommendation; the
+    /// uplink's `tx.stream` declares what it sends).
+    pub video_codec: String,
+    pub audio_codec: String,
+    /// Audio bit rate, bit/s (0: the plan's recommendation).
+    pub audio_bps: f64,
+    /// Decoder delay: DTS = capture time + delay (raised to what the frame
+    /// duration needs at low rates).
+    pub mux_delay_ms: f64,
+    /// Bound of the mux queue (in channel time) beyond which video is
+    /// dropped up to the next key frame.
+    pub queue_max_ms: f64,
+    /// BBFRAMEs queued ahead of the one on air, in air time (at least 2).
+    pub inflight_ms: f64,
+    /// Safety margin of the target video bit rate.
+    pub rate_margin: f64,
+    /// Hard limit of one transmission (on air), s.
+    pub timeout_s: f64,
+    /// TX stops when the controlling client sent no heartbeat for this long.
+    pub heartbeat_s: f64,
+}
+
+impl Default for TxConfig {
+    fn default() -> Self {
+        TxConfig {
+            freq_hz: 2_405_500_000.0,
+            offset_hz: 1_000_000.0,
+            sym_rate: 333_000.0,
+            modcod: ModcodSel::Fixed(Modcod::from_index(5).unwrap()),
+            pilots: false,
+            rolloff: 0.35,
+            gold: 0,
+            atten_db: 30.0,
+            carrier_only: false,
+            callsign: "N0CALL".into(),
+            video_codec: "h265".into(),
+            audio_codec: "opus".into(),
+            audio_bps: 0.0,
+            mux_delay_ms: 200.0,
+            queue_max_ms: 400.0,
+            inflight_ms: 50.0,
+            rate_margin: 0.05,
+            timeout_s: 900.0,
+            heartbeat_s: 3.0,
+        }
+    }
+}
+
+/// Occupied bandwidth (1 + roll-off) x symbol rate.
+pub fn occupied_bw(sym_rate: f64, rolloff: f64) -> f64 {
+    (1.0 + rolloff) * sym_rate
+}
+
+impl TxConfig {
+    pub fn modcod(&self) -> Modcod {
+        match self.modcod {
+            ModcodSel::Fixed(m) => m,
+            ModcodSel::Auto => Modcod::from_index(5).unwrap(),
+        }
+    }
+
+    pub fn tx_lo_hz(&self) -> f64 {
+        self.freq_hz - self.offset_hz
+    }
+
+    pub fn validate(&self, fs: f64, band: (f64, f64)) -> Result<(), String> {
+        if self.modcod == ModcodSel::Auto {
+            return Err("modcod: the transmitter needs a fixed MODCOD".into());
+        }
+        let (_, sr) = tx_sym_rate(self.sym_rate, fs)?;
+        if ![0.35, 0.25, 0.20].iter().any(|r| (r - self.rolloff).abs() < 1e-6) {
+            return Err(format!("rolloff {} (0.35, 0.25, 0.20)", self.rolloff));
+        }
+        if self.gold >= plutosat_dsp::dvbs2::GOLD_CODES {
+            return Err(format!("gold {} outside 0..{}", self.gold, plutosat_dsp::dvbs2::GOLD_CODES - 1));
+        }
+        let half = occupied_bw(sr, self.rolloff) / 2.0;
+        if self.freq_hz - half < band.0 - 0.5 || self.freq_hz + half > band.1 + 0.5 {
+            return Err(format!(
+                "freq_hz {:.0}: the signal ({:.0} Hz wide) must lie within the uplink band {:.0} .. {:.0}",
+                self.freq_hz,
+                2.0 * half,
+                band.0,
+                band.1
+            ));
+        }
+        if self.offset_hz.abs() + half > fs / 2.0 * 0.9 {
+            return Err(format!("offset_hz {:.0}: the signal must lie within +-{:.0} Hz of the TX LO", self.offset_hz, fs / 2.0 * 0.9));
+        }
+        if self.carrier_only && self.offset_hz == 0.0 {
+            return Err("carrier_only needs a non-zero offset_hz (the tone is the NCO)".into());
+        }
+        if !(325e6..=3.8e9).contains(&self.tx_lo_hz()) {
+            return Err(format!("TX LO {:.0} outside 325 MHz .. 3.8 GHz", self.tx_lo_hz()));
+        }
+        if !(0.0..=TX_ATTEN_MAX).contains(&self.atten_db) {
+            return Err(format!("atten_db {} outside 0 .. {TX_ATTEN_MAX}", self.atten_db));
+        }
+        let cs = self.callsign.trim();
+        if cs.is_empty() || cs.len() > 32 || !cs.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            return Err(format!("callsign '{}': 1..32 printable ASCII characters", self.callsign));
+        }
+        if !["h264", "h265", "av1"].contains(&self.video_codec.as_str()) {
+            return Err(format!("video_codec '{}' (h264, h265, av1)", self.video_codec));
+        }
+        if !["opus", "aac"].contains(&self.audio_codec.as_str()) {
+            return Err(format!("audio_codec '{}' (opus, aac)", self.audio_codec));
+        }
+        if !(self.audio_bps == 0.0 || (6000.0..=256000.0).contains(&self.audio_bps)) {
+            return Err(format!("audio_bps {} (0 = recommended, or 6000 .. 256000)", self.audio_bps));
+        }
+        for (name, v, lo, hi) in [
+            ("mux_delay_ms", self.mux_delay_ms, 50.0, 10000.0),
+            ("queue_max_ms", self.queue_max_ms, 50.0, 5000.0),
+            ("inflight_ms", self.inflight_ms, 10.0, 1000.0),
+            ("rate_margin", self.rate_margin, 0.0, 0.5),
+            ("timeout_s", self.timeout_s, 10.0, 7200.0),
+            ("heartbeat_s", self.heartbeat_s, 1.0, 30.0),
+        ] {
+            if !(lo..=hi).contains(&v) {
+                return Err(format!("{name} {v} outside {lo} .. {hi}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `[tx]` section: the slot settings and the limits only the config
+/// file sets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TxCfg {
+    /// false: no transmit slot (the core is left alone).
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub tx: TxConfig,
+    /// The uplink band the signal must lie in (default: QO-100 wideband
+    /// uplink 2401.5 .. 2409.5 MHz).
+    pub band_min_hz: f64,
+    pub band_max_hz: f64,
+    /// Attenuation while not on air (armed / off), dB.
+    pub idle_atten_db: f64,
+    /// Armed without going on air for this long: off.
+    pub arm_timeout_s: f64,
+}
+
+impl Default for TxCfg {
+    fn default() -> Self {
+        TxCfg { enabled: true, tx: TxConfig::default(), band_min_hz: 2_401_500_000.0, band_max_hz: 2_409_500_000.0, idle_atten_db: TX_ATTEN_MAX, arm_timeout_s: 120.0 }
+    }
+}
+
+impl TxCfg {
+    pub fn band(&self) -> (f64, f64) {
+        (self.band_min_hz, self.band_max_hz)
+    }
+
+    pub fn validate(&self, fs: f64) -> Result<(), String> {
+        if !(self.band_min_hz < self.band_max_hz && self.band_min_hz >= 70e6 && self.band_max_hz <= 6e9) {
+            return Err(format!("band {} .. {}", self.band_min_hz, self.band_max_hz));
+        }
+        if !(0.0..=TX_ATTEN_MAX).contains(&self.idle_atten_db) {
+            return Err(format!("idle_atten_db {}", self.idle_atten_db));
+        }
+        if !(5.0..=3600.0).contains(&self.arm_timeout_s) {
+            return Err(format!("arm_timeout_s {} outside 5 .. 3600", self.arm_timeout_s));
+        }
+        self.tx.validate(fs, self.band())
+    }
+}
+
 /// Per-client WebSocket queue limits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -599,6 +820,35 @@ mod tests {
         r.sym_rate = 700e3; // 8.57
         assert!(r.decimation(12e6).is_err());
         assert!(sym_rate_min(12e6) < 33333.0);
+    }
+
+    #[test]
+    fn tx_rates_and_validation() {
+        for (sr, sps) in [(33000.0, 364), (66000.0, 182), (125e3, 96), (250e3, 48), (333000.0, 36), (500e3, 24), (1e6, 12), (1.5e6, 8), (2e6, 6)] {
+            let (s, exact) = tx_sym_rate(sr, 12e6).unwrap();
+            assert_eq!(s, sps, "{sr}");
+            assert!((exact - 12e6 / sps as f64).abs() < 1e-9);
+            assert!(TX_SYM_RATES.contains(&sr));
+        }
+        assert!(tx_sym_rate(3e6, 12e6).is_err(), "above 2 MS/s");
+        assert!(tx_sym_rate(20e3, 12e6).is_err());
+        let c = TxCfg::default();
+        c.validate(12e6).unwrap();
+        let mut t = c.tx.clone();
+        t.freq_hz = 2400.2e6;
+        assert!(t.validate(12e6, c.band()).is_err(), "outside the uplink band");
+        t.freq_hz = 2401.6e6; // 333k x 1.35 / 2 = 225 kHz: below 2401.5
+        assert!(t.validate(12e6, c.band()).is_err());
+        t.freq_hz = 2401.75e6;
+        t.validate(12e6, c.band()).unwrap();
+        t.modcod = ModcodSel::Auto;
+        assert!(t.validate(12e6, c.band()).is_err());
+        let mut t = c.tx.clone();
+        t.offset_hz = 0.0;
+        t.carrier_only = true;
+        assert!(t.validate(12e6, c.band()).is_err());
+        assert!(Config::parse("[tx]\nsym_rate = 66000\ncallsign = \"M0XYZ\"\n").is_ok());
+        assert!(Config::parse("[tx]\natten_db = 100\n").is_err());
     }
 
     #[test]

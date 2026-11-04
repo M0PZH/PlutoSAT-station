@@ -34,6 +34,11 @@ fn all_streams() -> Vec<String> {
         }
     }
     v.extend(["spectrum", "nb.spectrum", "nb.zoom", "radio", "events"].map(String::from));
+    for n in 0..crate::hub::TX_SLOTS {
+        for s in [Stream::TxStatus(n), Stream::TxVideo(n), Stream::TxAudio(n)] {
+            v.push(s.name());
+        }
+    }
     v
 }
 
@@ -53,7 +58,8 @@ async fn client(app: Arc<App>, sock: WebSocket, role: Role, token: Option<String
     let (mut tx, mut rx) = sock.split();
     let writer = async {
         while let Some(m) = c.next().await {
-            let t = if let Message::Binary(b) = &m { recv_stamp(b) } else { None };
+            // (the TX preview's stamps are not receive times: not counted)
+            let t = if let Message::Binary(b) = &m { recv_stamp(b).filter(|_| b[2] & crate::hub::TX_SOURCE == 0) } else { None };
             match tokio::time::timeout(stall, tx.send(m)).await {
                 Ok(Ok(())) => match t {
                     Some((KIND_NB_AUDIO, t)) => app.nb_latency.lock().unwrap().record(mono_us() - t),
@@ -83,6 +89,9 @@ async fn client(app: Arc<App>, sock: WebSocket, role: Role, token: Option<String
         _ = reader => {}
     }
     app.nb.client_gone(c.id);
+    for t in &app.tx {
+        t.client_gone(c.id);
+    }
     app.hub.remove(c.id);
     tracing::debug!(client = c.id, "disconnected");
 }
@@ -227,6 +236,16 @@ fn initial(app: &App, c: &Client, s: Stream) {
             let mut v = app.nb.shared.config_json();
             v["type"] = "nb.config".into();
             c.send_control(text(v));
+        }
+        Stream::TxStatus(n) => {
+            let st = app.tx[n as usize].shared.status.lock().unwrap().to_string();
+            c.send_latest(s, Message::Text(st.into()));
+        }
+        Stream::TxVideo(n) | Stream::TxAudio(n) => {
+            let m = app.tx[n as usize].shared.media.lock().unwrap().clone();
+            if !m.is_empty() {
+                c.send_control(Message::Text(m.into()));
+            }
         }
         Stream::Radio => {
             let mut v = app.radio.state(&app.radio_cfg());

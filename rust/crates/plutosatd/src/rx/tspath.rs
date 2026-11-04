@@ -95,6 +95,13 @@ const PTS_JUMP: i64 = 2 * 90_000;
 /// The TS sink of a slot.
 pub struct TsPath {
     slot: u8,
+    /// The browser streams and the binary source byte: rxN.video /
+    /// rxN.audio and N for a receive slot, txN.* and 0x80 + N for the TX
+    /// preview.
+    vstream: Stream,
+    astream: Stream,
+    source: u8,
+    media_type: &'static str,
     hub: Arc<Hub>,
     pub udp: Option<UdpOut>,
     demux: Demux,
@@ -142,6 +149,10 @@ impl TsPath {
         TsPath {
             media_store,
             slot,
+            vstream: Stream::Video(slot),
+            astream: Stream::Audio(slot),
+            source: slot,
+            media_type: "rx.media",
             hub,
             udp,
             demux: Demux::new(),
@@ -174,6 +185,21 @@ impl TsPath {
             pts_jumps: 0,
             cc_stream_errors: 0,
         }
+    }
+
+    /// The preview of TX slot `slot`: streams txN.video / txN.audio, source
+    /// 0x80 + N, `tx.media` messages.
+    pub fn for_tx(mut self) -> TsPath {
+        self.vstream = Stream::TxVideo(self.slot);
+        self.astream = Stream::TxAudio(self.slot);
+        self.source = crate::hub::TX_SOURCE + self.slot;
+        self.media_type = "tx.media";
+        self
+    }
+
+    /// Whether anyone watches its video or audio.
+    pub fn watched(&self) -> bool {
+        self.hub.subscribed(self.vstream) || self.hub.subscribed(self.astream)
     }
 
     /// Use the slot's epoch counter (it continues across restarts).
@@ -334,7 +360,7 @@ impl TsPath {
     pub fn media_json(&self) -> serde_json::Value {
         let pmt = self.demux.pmt.as_ref();
         serde_json::json!({
-            "type": "rx.media",
+            "type": self.media_type,
             "slot": self.slot,
             "program": pmt.map(|p| p.program),
             "service": self.service().map(|(n, p)| serde_json::json!({"name": n, "provider": p})),
@@ -357,7 +383,7 @@ impl TsPath {
         if j != self.media_json {
             self.media_json = j.clone();
             *self.media_store.lock().unwrap() = j.clone();
-            self.hub.publish_control(&[Stream::Video(self.slot), Stream::Audio(self.slot)], Message::Text(j.into()));
+            self.hub.publish_control(&[self.vstream, self.astream], Message::Text(j.into()));
         }
     }
 
@@ -406,15 +432,15 @@ impl TsPath {
         let epoch = self.take_epoch();
         self.video_aus += 1;
         self.video_bytes += au.data.len() as u64;
-        if !self.hub.subscribed(Stream::Video(self.slot)) {
+        if !self.hub.subscribed(self.vstream) {
             return;
         }
-        let mut msg = proto::video(self.slot, codec_id(codec), self.vseq, au.pid, au.keyframe, au.pts, au.dts, self.pcr90(), self.rx_us, epoch, &au.data);
+        let mut msg = proto::video(self.source, codec_id(codec), self.vseq, au.pid, au.keyframe, au.pts, au.dts, self.pcr90(), self.rx_us, epoch, &au.data);
         if disc {
             msg[3] |= FLAG_DISCONT;
         }
         self.vseq = self.vseq.wrapping_add(1);
-        self.hub.publish_video(self.slot, Media { msg: Bytes::from(msg), key: au.keyframe, pts: au.pts, stream: self.slot as u32 });
+        self.hub.publish_media(self.vstream, Media { msg: Bytes::from(msg), key: au.keyframe, pts: au.pts, stream: self.vstream.media_id() });
     }
 
     fn audio_au(&mut self, au: AccessUnit) {
@@ -426,7 +452,7 @@ impl TsPath {
             }
             self.publish_media();
         }
-        let sub = self.hub.subscribed(Stream::Audio(self.slot));
+        let sub = self.hub.subscribed(self.astream);
         let sr = self.ainfo.sample_rate;
         let mut elapsed = 0u64;
         for f in frames {
@@ -453,7 +479,7 @@ impl TsPath {
                 continue;
             }
             let mut msg = proto::audio(
-                self.slot,
+                self.source,
                 codec_id(au.codec),
                 self.aseq,
                 au.pid,
@@ -470,7 +496,7 @@ impl TsPath {
                 msg[3] |= FLAG_DISCONT;
             }
             self.aseq = self.aseq.wrapping_add(1);
-            self.hub.publish_audio(self.slot, Media { msg: Bytes::from(msg), key: true, pts, stream: self.slot as u32 });
+            self.hub.publish_media(self.astream, Media { msg: Bytes::from(msg), key: true, pts, stream: self.astream.media_id() });
         }
     }
 }

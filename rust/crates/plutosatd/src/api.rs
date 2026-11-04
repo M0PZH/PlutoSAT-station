@@ -83,7 +83,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/nb", get(nb_get).put(nb_put))
         .route("/api/nb/sessions", get(nb_sessions).post(nb_open))
         .route("/api/nb/sessions/{id}", get(nb_session_get).put(nb_session_put).delete(nb_session_delete))
-        .route("/ws", get(crate::ws::handler));
+        .route("/api/tx", get(tx_list))
+        .route("/api/tx/plan", get(tx_plan))
+        .route("/api/tx/plan/table", get(tx_plan_table))
+        .route("/api/tx/{n}", get(tx_get))
+        .route("/api/tx/{n}/config", get(tx_config_get).put(tx_config_put))
+        .route("/api/tx/{n}/status", get(tx_status))
+        .route("/api/tx/{n}/off", post(tx_off))
+        .route("/ws", get(crate::ws::handler))
+        .route("/ws/tx", get(crate::ws_tx::handler));
     let r = if web_root.is_empty() {
         r.fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
     } else {
@@ -107,6 +115,8 @@ async fn info(State(app): State<Arc<App>>) -> ApiResult {
         "sym_rate": {"min": round(sym_rate_min(fs), 3), "max": SYM_RATE_MAX,
                      "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports"},
         "spectrum": {"source": spec.kind, "bins": spec.bins, "fps_max": 60},
+        "tx_slots": app.tx.iter().map(|t| json!({"slot": t.shared.slot, "available": t.shared.available})).collect::<Vec<_>>(),
+        "tx_sym_rates": crate::config::TX_SYM_RATES,
         "clock": {"mono_us": mono_us(), "wall_us": unix_us()},
     }))
 }
@@ -322,6 +332,10 @@ async fn stats(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
         "slots": slots,
         "nb": app.nb.shared.stats.lock().unwrap().clone(),
         "spectrum": {"fft_load": app.spectrum.info.lock().unwrap().fft_load, "sources": app.spectrum.info.lock().unwrap().sources.clone()},
+        "tx": app.tx.iter().map(|t| {
+            let st = t.shared.status.lock().unwrap();
+            json!({"slot": t.shared.slot, "state": st["state"], "uplink": st["uplink"], "mux": st["mux"], "latency": st["latency"], "cpu_pct": st["cpu_pct"]})
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -476,3 +490,106 @@ async fn static_file(root: String, uri: Uri) -> Response {
     }
 }
 
+
+// ------------------------------------------------------------------ transmit
+
+fn tx_index(app: &App, n: u8) -> Result<usize, ApiError> {
+    if (n as usize) < app.tx.len() {
+        Ok(n as usize)
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, format!("no TX slot {n}")))
+    }
+}
+
+fn tx_err(e: crate::tx::slot::TxError) -> ApiError {
+    ApiError(StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message)
+}
+
+async fn tx_list(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(Value::Array(app.tx.iter().map(|t| t.shared.json()).collect()))
+}
+
+async fn tx_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(app.tx[tx_index(&app, n)?].shared.json())
+}
+
+async fn tx_config_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(json!(app.tx[tx_index(&app, n)?].shared.config()))
+}
+
+async fn tx_config_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let t = &app.tx[tx_index(&app, n)?];
+    let cur = t.shared.config();
+    let new: crate::config::TxConfig = patched(&cur, &body).map_err(bad)?;
+    let band = t.shared.cfg.lock().unwrap().band();
+    new.validate(t.shared.fs, band).map_err(bad)?;
+    t.configure(new).await.map_err(tx_err)?;
+    let mut v = t.shared.json();
+    let m = json!({"type": "tx.config", "slot": t.shared.slot, "config": v["config"], "plan": v["plan"]});
+    app.hub.broadcast(Message::Text(m.to_string().into()));
+    v.as_object_mut().map(|o| o.remove("status"));
+    ok(v)
+}
+
+async fn tx_status(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(app.tx[tx_index(&app, n)?].shared.status.lock().unwrap().clone())
+}
+
+async fn tx_off(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u8>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let t = &app.tx[tx_index(&app, n)?];
+    if t.shared.available {
+        t.off("off (REST)").await.map_err(tx_err)?;
+    }
+    ok(t.shared.json())
+}
+
+/// A TX configuration from the query (`sym_rate`, `modcod`, `pilots`,
+/// `audio_bps`, `audio_codec`, `rolloff` over the current one).
+fn plan_cfg(app: &App, q: &std::collections::HashMap<String, String>) -> Result<crate::config::TxConfig, ApiError> {
+    let mut c = app.tx.first().map(|t| t.shared.config()).unwrap_or_default();
+    let num = |k: &str| q.get(k).map(|v| v.parse::<f64>().map_err(|_| bad(format!("{k}: not a number"))));
+    if let Some(v) = num("sym_rate") {
+        c.sym_rate = v?;
+    }
+    if let Some(v) = num("audio_bps") {
+        c.audio_bps = v?;
+    }
+    if let Some(v) = num("rolloff") {
+        c.rolloff = v?;
+    }
+    if let Some(m) = q.get("modcod") {
+        c.modcod = crate::config::ModcodSel::Fixed(m.parse::<Modcod>().map_err(|e| bad(e.to_string()))?);
+    }
+    if let Some(p) = q.get("pilots") {
+        c.pilots = matches!(p.as_str(), "1" | "true" | "on");
+    }
+    if let Some(a) = q.get("audio_codec") {
+        c.audio_codec = a.clone();
+    }
+    if !["opus", "aac"].contains(&c.audio_codec.as_str()) {
+        return Err(bad(format!("audio_codec '{}' (opus, aac)", c.audio_codec)));
+    }
+    Ok(c)
+}
+
+async fn tx_plan(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    let c = plan_cfg(&app, &q)?;
+    let fs = app.radio_cfg().adc_rate_hz;
+    let p = crate::tx::plan::Plan::new(&c, fs).map_err(bad)?;
+    let mut v = p.json();
+    v["sym_rate_config"] = json!(c.sym_rate);
+    ok(v)
+}
+
+async fn tx_plan_table(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    let c = plan_cfg(&app, &q)?;
+    ok(crate::tx::plan::table_json(&c, app.radio_cfg().adc_rate_hz))
+}
