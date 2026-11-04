@@ -63,9 +63,11 @@ pub trait RxHw: Send {
     fn pls_data(&self) -> Option<u32>;
     /// Copy the slot's oldest completed DMA packet into `out` (header +
     /// BBFRAME, [`PacketHeader::copy_bytes`] long). Packets of the
-    /// configuration before the last start (frames still in the LLR queue
-    /// when the slot was reset, core 2.0) are dropped and counted
-    /// ([`RxHw::stale`]).
+    /// configuration before the last start are dropped and counted
+    /// ([`RxHw::stale`]): on core 2.0 a slot's restart does not reset the
+    /// shared DMA ring, so packets completed before it may still wait there
+    /// (the core drops the slot's frames and packets from before its reset
+    /// that had not reached the DMA).
     fn poll_packet(&mut self, out: &mut [u8]) -> Result<Option<usize>, String>;
     /// If the slot's constellation capture is complete: read it into `out`;
     /// then arm a new one (when the shared buffer is the slot's turn).
@@ -587,7 +589,7 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for SlotRx<R, D, B>
             let Some(n) = self.dev().poll(s, out)? else { return Ok(None) };
             // the frame's own MODCOD / pilots (core >= 1.5; 1.x: the
             // configured ones): one of the configuration before the last
-            // start is stale (LLR queue frames decoded after the slot's reset)
+            // start is stale (completed into the ring before the restart)
             let h = PacketHeader::parse(&out[..8]);
             if h.magic == reg::HDR_MAGIC as u8 && self.loaded.is_some_and(|l| l != (h.modcod, h.pilots)) {
                 self.stale += 1;
@@ -760,10 +762,9 @@ mod tests {
         let mut a = dev.open_slot(0).unwrap();
         a.start(&setup(1e6, 0.0, "qpsk1/2")).unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        // frames of qpsk1/2 completed but not taken yet, then the slot is
-        // restarted with qpsk3/4 (core 2.0: the ring is not reset; the LLR
-        // queue also delivers frames received before a slot's reset with
-        // the settings of then): they are dropped
+        // frames of qpsk1/2 completed into the ring but not taken yet, then
+        // the slot is restarted with qpsk3/4 (core 2.0: the ring is not
+        // reset, the other slot may run): they are dropped
         a.start(&setup(1e6, 0.0, "qpsk3/4")).unwrap();
         let mut pkt = vec![0u8; PKT_BYTES];
         while a.poll_packet(&mut pkt).unwrap().is_some() {

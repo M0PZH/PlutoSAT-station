@@ -1,7 +1,7 @@
 // Receiver status of the selected slot: lock steps, MODCOD search, MER
 // against the MODCOD threshold, frequency offset, BER, counters, TS rate.
 import { LockStatus, MerMeter, TrendChart, dvbs2 } from 'hamui';
-import { modcodLabel, formatSymRate, formatOffset, formatBitrate, formatBer } from '../../freq.js';
+import { modcodLabel, formatSymRate, formatOffset, formatBitrate, formatBer, unavailableReason } from '../../freq.js';
 import { el, kvGrid, fmt } from '../util.js';
 
 const STATE_TEXT = {
@@ -60,6 +60,7 @@ export default {
       more = kvGrid([
         ['ldpc', 'LDPC frames / not converged'], ['bch', 'BCH corrected / failed'], ['ts_packets', 'TS packets'], ['cc', 'TS CC errors'],
         ['fs', 'Sync found / lost'], ['acq', 'Carrier acq. / false lock'], ['pkt', 'Packets dropped'], ['agc', 'AGC gain'],
+        ['llrq', 'LLR queue waiting / dropped'], ['itcap', 'Iteration cap'],
       ], 'ps-kv-2 ps-kv-small');
       root.append(more.root);
     }
@@ -69,7 +70,7 @@ export default {
       const s = store.state[`status${n}`], slot = store.state[`rx${n}`];
       if (slot && !slot.available) {
         badge.textContent = 'Not available'; badge.className = 'ham-badge';
-        scanEl.textContent = `Slot ${n} is not in this bitstream.`;
+        scanEl.textContent = unavailableReason(n, store.state.info || {});
         lock.set(0); mer.setOff(true, '—');
         return;
       }
@@ -123,6 +124,11 @@ export default {
         more.set('acq', `${c.carrier_acq ?? 0} / ${c.false_lock ?? 0}`);
         more.set('pkt', c.pkt_dropped ?? 0, c.pkt_dropped ? 'warn' : '');
         more.set('agc', s?.agc_gain != null ? s.agc_gain.toFixed(2) : '—');
+        // RX core 2.0: the frames of both slots share the LDPC decoder
+        // through the DDR LLR queue (null on 1.x)
+        const q = s?.llrq;
+        more.set('llrq', q ? `${q.depth} (most ${q.depth_max}) / ${q.dropped}` : '—', q?.dropped || q?.axi_errors ? 'warn' : '');
+        more.set('itcap', q ? (q.max_it_lo >= 63 ? 'none' : `${q.max_it_lo} it. above ${q.qhi} waiting`) : '—');
       }
     };
     const release = store.station.want([`rx${n}.status`]);

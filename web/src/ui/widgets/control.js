@@ -2,7 +2,7 @@
 // pilots, roll-off, start / stop. Fields are edited locally and sent with
 // Apply (the daemon restarts a running slot with the new configuration).
 import { Segmented } from 'hamui';
-import { SYM_RATE_PRESETS, checkSymRate, symRateLabel, offsetFor, downlinkOfSlot, modcodLabel, formatMHz, formatOffset } from '../../freq.js';
+import { SYM_RATE_PRESETS, checkSymRate, checkSymRateTotal, unavailableReason, symRateLabel, offsetFor, downlinkOfSlot, modcodLabel, formatMHz, formatOffset } from '../../freq.js';
 import { el, showError } from '../util.js';
 
 const field = (label, control, help) => el('div', { class: 'ham-field' }, [el('label', { text: label }), control, help]);
@@ -74,7 +74,13 @@ export default {
     function validate() {
       const r = store.state.radio;
       const sr = symRate();
-      const chk = checkSymRate(sr, info);
+      let chk = checkSymRate(sr, info);
+      // both slots together (RX core 2.0): the other one as it runs
+      const others = [0, 1].filter((k) => k !== n).map((k) => store.state[`status${k}`]);
+      if (chk.ok) {
+        const tot = checkSymRateTotal(chk.nearest, others, info);
+        if (!tot.ok) chk = { ...chk, ok: false, reason: tot.reason };
+      }
       // the rate the daemon runs: the slot status's exact rate for the configured one
       const st = store.state[`status${n}`], cfg = store.state[`rx${n}`]?.config;
       const running = st?.running && st.sym_rate && cfg && Math.abs((st.sym_rate_config ?? cfg.sym_rate) - sr) < 1;
@@ -105,7 +111,7 @@ export default {
       const avail = !!s?.available;
       form.classList.toggle('is-unavailable', !avail);
       for (const x of form.querySelectorAll('input, select, button')) x.disabled = !avail;
-      if (!avail) { msg.textContent = s ? `Receive slot ${n} is not available in this bitstream.` : ''; startBtn.textContent = 'Start'; return; }
+      if (!avail) { msg.textContent = s ? unavailableReason(n, info) : ''; startBtn.textContent = 'Start'; return; }
       startBtn.textContent = s.running ? 'Stop' : 'Start';
       startBtn.className = `ham-btn ${s.running ? 'ham-btn-danger' : ''}`;
       if (dirty) { validate(); return; }
@@ -155,7 +161,7 @@ export default {
     });
 
     const off = store.watch([`rx${n}`, 'radio', 'lnbLo'], load);
-    const offSt = store.watch([`status${n}`], () => validate());
+    const offSt = store.watch(['status0', 'status1'], () => validate());
     load();
     ctx.setStatus(`slot ${n}`);
     return () => { off(); offSt(); roll.destroy(); };

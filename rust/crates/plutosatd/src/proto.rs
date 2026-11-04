@@ -6,8 +6,10 @@ pub const VERSION: u8 = 1;
 /// media timeline epoch (video / audio header 56 bytes); 2 = DATV transmit
 /// (`/api/tx`, `/ws/tx` with the uplink kinds 16 / 17, streams tx0.*);
 /// 3 = FT8, PLS, FFT lengths; 4 = TX loopback / band / arm countdown,
-/// TS PSI limits, effective FFT length in `nb.config`.
-pub const PROTOCOL_MINOR: u32 = 5;
+/// TS PSI limits, effective FFT length in `nb.config`; 5 = RX false-lock
+/// watchdog; 6 = two DATV receive slots (RX core 2.0), `rx_core`,
+/// `rx.status` `llrq`.
+pub const PROTOCOL_MINOR: u32 = 6;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

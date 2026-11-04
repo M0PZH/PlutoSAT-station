@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.5)
+# plutosatd API (protocol version 1.6)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -21,16 +21,17 @@ UTF-8, field names `snake_case`, frequencies in Hz, rates in S/s or bit/s,
 times in seconds unless the name says otherwise (`_ms`, `_us`). Binary
 values are little-endian.
 
-Milestone M3 implements DATV receive slot 0. Slot 1 exists in the API and
-reports `available: false` until the second PL receiver is in the
-bitstream. Milestone M4 adds narrowband receive (section 6): up to four
+Milestone M3 implements DATV receive slot 0; with RX core 2.0 (the
+two-slot receiver, VERSION 0x0002_0000, protocol 1.6) slot 1 runs too,
+both on the AD9363's rx0 (section 2, "DATV receive slots"). With a 1.x
+core slot 1 exists in the API and reports `available: false`. Milestone M4 adds narrowband receive (section 6): up to four
 users' SSB / CW receivers with 12 kHz audio, and the narrowband overview
 waterfall. Milestone M5 adds DATV transmit (section 7): one TX slot fed by
 the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
 TS at the channel capacity. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 4 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 6 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -100,12 +101,14 @@ busy), `503` hardware not available.
   "protocol": 1,
   "adc_rate_hz": 12000000,
   "hardware": "board",                 // "board" or "sim" (simulated cores)
-  "rx_slots": [ {"slot": 0, "available": true}, {"slot": 1, "available": false} ],
+  "rx_slots": [ {"slot": 0, "available": true}, {"slot": 1, "available": true} ],   // rx1: RX core 2.0
+  "rx_core": {"version": "2.0.0", "version_reg": "0x00020000", "slots": 2},       // 1.6; null: not read
   "modcods": ["qpsk1/4", "qpsk1/3", "qpsk2/5", "qpsk1/2", "qpsk3/5", "qpsk2/3",
               "qpsk3/4", "qpsk4/5", "qpsk5/6", "qpsk8/9", "qpsk9/10"],
   "rolloffs": [0.35, 0.25, 0.20],
   "sym_rate": {"min": 5859.375, "max": 2400000,
-               "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports"},
+               "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports",
+               "total_max": 2280000},          // 1.6: both receive slots together
   "spectrum": {"source": "pl", "bins": 4096, "fps_max": 60},
   "tx_slots": [ {"slot": 0, "available": true} ],     // 1.2: false without a dvbs2-tx core
   "tx_sym_rates": [33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000, 2000000],
@@ -115,6 +118,11 @@ busy), `503` hardware not available.
 
 `spectrum.source` is `"pl"` (the PL FFT core) or `"sim"` (simulated
 spectrum, when the bitstream has no FFT core).
+
+`rx_core` (1.6): the DVB-S2 receiver core's VERSION, read when the daemon
+starts (`null` without a `dvbs2-rx` device): `slots` is 2 from 2.0 (then
+`rx_slots[1].available`), 1 before. `sym_rate.total_max`: what both
+receive slots may run at together (below).
 
 `clock`: the daemon's monotonic clock (CLOCK_MONOTONIC, µs) and its wall
 clock (µs since the epoch), read together: `wall_us - mono_us` converts
@@ -189,6 +197,27 @@ a session that falls outside the band is closed, `nb.closed` reason
 
 `GET /api/rx` → `[slot, slot]`, `GET /api/rx/{n}` → one slot:
 
+Two receive slots, rx0 and rx1, with RX core 2.0 (1.6; a 1.x core: rx0
+only, rx1 `available: false`). Both receive from the AD9363's channel 0
+(rx0 at 12 MS/s, the spectrum's source): each has its own frequency
+offset, symbol rate, MODCOD (or scan), pilots, Gold code, iterations,
+UDP output, status, constellation, video and audio, and starts, restarts
+and stops without disturbing the other. They share the PL receiver's
+front end and LDPC decoder, so **the two symbol rates together must not
+exceed 2.28 MS/s** (`/api/info` `sym_rate.total_max`; 2.27 MS/s is the
+practical total): `PUT /api/rx/{n}/config` with a rate that does not fit
+with the other slot running answers `400` (`"rx1 at 333333 S/s with rx0
+at 2000000 S/s: the symbol rates together (2333333 S/s) exceed the
+receiver's 2280000 S/s"`), and a start that would exceed it `409`. Their
+frames share the decoder through the core's DDR LLR queue: while more
+frames wait than the slots running + 1 (`QHI`), frames stop at the
+iterations the decoder can give every frame of both slots
+(`MAX_IT_LO`, docs/rx2_design.md 6.2 of the main repository; `rx.status`
+`llrq`); a frame dropped because a slot's ring was full counts in
+`llrq.dropped`. The receiver core is opened (and locked against the
+`plutosat rx` CLI) when the first slot starts and released when the last
+one stops.
+
 ```json
 {
   "slot": 0,
@@ -239,7 +268,9 @@ Slot configuration (`config`), all fields optional on `PUT`:
 * `POST /api/rx/{n}/start`, `POST /api/rx/{n}/stop` (user): returns the
   slot object. Start on an unavailable slot: `409`; when the RX core is
   locked by another process (e.g. the `plutosat rx` CLI): `409`
-  `{"error": "dvbs2-rx is in use by another process ..."}`.
+  `{"error": "dvbs2-rx is in use by another process ..."}`; when both
+  symbol rates together would exceed `sym_rate.total_max`: `409`. Stop
+  leaves the other slot running.
 * `GET /api/rx/{n}/status`: the latest status (section 3.3).
 
 TS output to UDP: `GET /api/rx/{n}/udp`, `PUT /api/rx/{n}/udp` (admin):
@@ -366,9 +397,9 @@ data with the header of section 3.4.
 | Stream name | Content | Message | Rate |
 |---|---|---|---|
 | `rx0.status`, `rx1.status` | receiver status | JSON `rx.status` | 5 Hz while running, 1 Hz idle |
-| `rx0.constellation` | 1024 symbols | binary kind 3 | 5 Hz while running |
-| `rx0.video` | video access units | binary kind 1 (+ JSON `rx.media`) | as received (25-30/s) |
-| `rx0.audio` | audio frames | binary kind 2 (+ JSON `rx.media`) | as received (~20-50/s) |
+| `rx0.constellation`, `rx1.constellation` | 1024 symbols | binary kind 3 | 5 Hz while running (both slots running: they take turns on the core's one snapshot buffer, ~2.5 Hz each) |
+| `rx0.video`, `rx1.video` | video access units | binary kind 1 (+ JSON `rx.media`) | as received (25-30/s) |
+| `rx0.audio`, `rx1.audio` | audio frames | binary kind 2 (+ JSON `rx.media`) | as received (~20-50/s) |
 | `spectrum` | wideband power spectrum (rx0) | binary kind 4 (+ JSON `spectrum.config`) | `fps` (default 30) |
 | `nb.spectrum` | narrowband overview (600 kHz, 146 Hz bins) | binary kind 4, source 20 (+ JSON `nb.config`) | `nb.fps` (default 30) |
 | `nb.zoom` | the client's own NB channel (48 kHz, 11.7 Hz bins) | binary kind 4, source 16..19 | `nb.zoom_fps` (11.7) |
@@ -415,7 +446,7 @@ audio and meter messages to that client without subscribing.
 `hello` (first message after the upgrade):
 
 ```json
-{"type": "hello", "protocol": 1, "protocol_minor": 5, "server": "plutosatd 0.1.0", "role": "user",
+{"type": "hello", "protocol": 1, "protocol_minor": 6, "server": "plutosatd 0.1.0", "role": "user",
  "client": 7,
  "streams": ["rx0.status", "rx0.constellation", "rx0.video", "rx0.audio",
              "rx1.status", ..., "spectrum", "nb.spectrum", "nb.zoom", "radio", "events", ..., "ft8"]}
@@ -477,7 +508,15 @@ request's type) and `id` (the request's `id`, null without one).
     "fs_found": 3, "fs_flywheel": 12, "fs_lost": 1,
     "carrier_acq": 2, "false_lock": 0, "retype": 0, "overflows": 0, "watchdog": 0,
     "bad": 1, "lost": 0, "crc_errors": 0, "ts_packets": 330000,
-    "ts_cc_errors": 0, "discontinuities": 2, "udp_datagrams": 47140, "udp_errors": 0
+    "ts_cc_errors": 0, "discontinuities": 2, "udp_datagrams": 47140, "udp_errors": 0,
+    "stale": 0                     // 1.6: packets of the configuration before a restart, dropped
+  },
+  "llrq": {                        // 1.6: the DDR LLR queue (RX core 2.0; null: 1.x)
+    "frames": 51234,               // frames through the queue, both slots (16 bits, wrap)
+    "depth": 0, "depth_max": 2,    // frames waiting now / at most since the receiver's reset
+    "dropped": 0,                  // this slot's frames dropped (its ring full), since the slot was started
+    "axi_errors": 0,               // AXI error responses of the queue's DDR port
+    "qhi": 3, "max_it_lo": 35      // the iteration cap in effect: frames stop at max_it_lo while more than qhi wait
   },
   "service": {"name": "M0XYZ", "provider": "QO-100"},   // from the SDT, null if none
   "error": null                    // text when state is "error"
@@ -493,7 +532,12 @@ decision. `watchdog` (1.5) counts the daemon's restarts of the core on a
 suspected false lock of the frame sync (frame sync locked, frames failing,
 no PLS header decoded): the fixed-MODCOD watchdog's and the scan's
 restarts in place (section 4). `bad` .. `udp_errors` are the daemon's
-(deframer, TS, UDP).
+(deframer, TS, UDP). `stale` (1.6) counts decoded frames that still
+carried the MODCOD / pilots of the slot's previous configuration after a
+restart and were dropped: with RX core 2.0 the DMA ring is not reset when
+one slot restarts (the other may run), so packets completed before the
+restart can still be waiting there (the core itself drops the slot's
+frames and packets from before its reset that had not reached the DMA).
 
 `pls` (RX cores >= 1.2; `null` on older ones): what the PLHEADERs of the
 received frames say, whatever MODCOD the receiver is set to. Counters
@@ -1012,6 +1056,15 @@ auto_start = false
 enabled = false
 dest = "239.255.10.1:1234"
 
+[rx1]                         # the second receive slot (RX core 2.0), the same keys as [rx0];
+sym_rate = 333000             # rx0 + rx1 symbol rates together <= 2.28 MS/s (an auto_start
+offset_hz = 1250000           # that does not fit fails with an error event; offset and dest here: e.g.)
+modcod = "auto"
+auto_start = false
+[rx1.udp]
+enabled = false
+dest = "239.255.10.1:1235"
+
 [spectrum]
 source = "rx0"
 fps = 30
@@ -1071,6 +1124,11 @@ stall_s = 30
 mode = "board"                # "board" or "sim" (simulated cores, for front-end development on a PC)
 # sim_ts = "/path/to/file.ts" # sim: TS played through the simulated receiver
 # sim_fft = "1.1"             # sim: the FFT core: "1.1" (512..4096 points) or "1.0" (4096 only)
+# sim_rx_core = "2.0"         # sim: the RX core: "2.0" (two receive slots) or "1.4" (rx0 only)
+# sim_modcod = "qpsk2/3"      # sim: the simulated signal (sim_pilots, sim_sym_rate, sim_offset_hz, sim_esn0_db)
+# sim2_enabled = true         # sim: a second signal on the air, e.g. for rx1:
+# sim2_modcod = "qpsk3/4"     #   sim2_pilots = true, sim2_sym_rate = 333000,
+# sim2_offset_hz = 1250000    #   sim2_esn0_db = 7
 ```
 
 `plutosatd --sim` runs the whole daemon against simulated hardware on a
@@ -2147,3 +2205,17 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     correction count, not this; 3.3). Measured (4): fixed qpsk9/10 pilots
     at 1 MS/s from null packets mean 2.29 -> 1.04 s, max 12.5 -> 3.9 s;
     MODCOD auto at 333 kS/s median 9-11 -> 2.6-3.7 s.
+* v1.6 (2026-11-04), two DATV receive slots (RX core 2.0). Additions
+  only:
+  * rx1 runs with RX core 2.0 (`rx_slots[1].available`; a 1.x core: rx0
+    only, as before): both slots on the AD9363's rx0, each with its own
+    configuration, status, constellation, video / audio and UDP output
+    (`[rx1]` in the config file, 5); their symbol rates together at most
+    2.28 MS/s (`/api/info` `sym_rate.total_max`; `PUT
+    /api/rx/{n}/config` `400`, start `409`; 2);
+  * `/api/info` `rx_core` (`version`, `version_reg`, `slots`);
+  * `rx.status` `llrq` (the core's DDR LLR queue: frames, depth,
+    depth_max, the slot's dropped frames, AXI errors, the iteration cap
+    `qhi` / `max_it_lo`) and `counters.stale` (3.3);
+  * `--sim` emulates the two-slot core with a second signal
+    (`hardware.sim2_*`) or a 1.x core (`hardware.sim_rx_core = "1.4"`).

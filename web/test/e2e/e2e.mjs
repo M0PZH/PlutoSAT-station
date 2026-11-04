@@ -11,8 +11,10 @@
 // signal), tune back by clicking the spectrum (lock), sound on (the
 // VideoPanel chip), video frames decoded and shown, A/V offset and audio
 // buffer, level meter, mute / unmute, a slot restart (new
-// timeline) resyncs, admin login shows the radio panel, phone layout puts the
-// video first. Headless Chromium has no H.264 / H.265 / AAC decoders: use an
+// timeline) resyncs, the second receive slot (RX core 2.0: RX 1 on the
+// simulator's second signal next to RX 0, its marker on the scope; with a
+// daemon of its own also a 1.x core, where RX 1 is not offered), admin
+// login shows the radio panel, phone layout puts the video first. Headless Chromium has no H.264 / H.265 / AAC decoders: use an
 // AV1 + Opus sim_ts (tools/make-test-ts.mjs) for the decode checks; with
 // another codec the test checks that the page says the codec is unsupported.
 import { chromium } from 'playwright-core';
@@ -28,23 +30,29 @@ const SHOTS = args.shots ?? null;
 const EXPECT_DECODE = args['expect-decode'] !== 'false';
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
-let daemon = null;
-if (args.daemon) {
+/** Start `plutosatd --sim` on `url` (the RX core `rxCore`: "2.0" or "1.4"). */
+async function startDaemon(url, rxCore) {
   const dir = mkdtempSync(join(tmpdir(), 'plutosat-e2e-'));
-  const port = new globalThis.URL(URL0).port || '18080';
+  const port = new globalThis.URL(url).port || '18080';
   const cfg = join(dir, 'sim.toml');
   writeFileSync(cfg, [
     '[http]', `listen = "127.0.0.1:${port}"`, `web_root = "${resolve('dist')}"`,
     '[auth]', `user_password = "${USER}"`, `admin_password = "${ADMIN}"`,
-    '[hardware]', 'mode = "sim"', args.ts ? `sim_ts = "${resolve(args.ts)}"` : '',
-    '[rx0]', 'sym_rate = 333000', 'offset_hz = 0', 'modcod = "auto"', 'auto_start = true', '',
+    '[hardware]', 'mode = "sim"', args.ts ? `sim_ts = "${resolve(args.ts)}"` : '', `sim_rx_core = "${rxCore}"`,
+    '[rx0]', 'sym_rate = 333000', 'offset_hz = 0', 'modcod = "auto"', 'auto_start = true',
+    // the simulator's second signal (hardware.sim2_*: 333 kS/s qpsk3/4 pilots at +1.25 MHz)
+    '[rx1]', 'sym_rate = 333000', 'offset_hz = 1250000', 'modcod = "auto"', '',
   ].join('\n'));
-  daemon = spawn(resolve(args.daemon), ['-c', cfg, '--sim'], { stdio: ['ignore', 'ignore', 'inherit'] });
-  process.on('exit', () => daemon.kill());
+  const d = spawn(resolve(args.daemon), ['-c', cfg, '--sim'], { stdio: ['ignore', 'ignore', 'inherit'] });
+  process.on('exit', () => d.kill());
   for (let i = 0; i < 50; i++) {
-    try { await fetch(`${URL0}/api/info`); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
+    try { await fetch(`${url}/api/info`); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
   }
+  return d;
 }
+
+let daemon = null;
+if (args.daemon) daemon = await startDaemon(URL0, '2.0');
 
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`); };
@@ -257,6 +265,46 @@ try {
   }
   await shot(page, 'desktop-retuned');
 
+  // 5. the second receive slot (RX core 2.0): RX 1 on the simulator's
+  //    second signal while RX 0 runs on
+  const info = await page.evaluate(() => window.plutosat.state.info);
+  if (info?.rx_slots?.[1]?.available) {
+    check('toolbar marks RX 0 running', await waitFor(page, () => document.querySelector('.hd-toolbar-extra button[data-value="0"]')?.classList.contains('ps-slot-running'), null, 3000));
+    await page.click('.hd-toolbar-extra button[data-value="1"]');
+    check('RX 1 selected', await waitFor(page, () => window.plutosat.state.slot === 1 && !!document.querySelector('.hd-card[data-type="datv-control"]'), null, 5000));
+    await page.click('.hd-card[data-type="datv-control"] button:has-text("Start")');
+    check('RX 1 locks on the second signal (MODCOD auto)', await waitFor(page, () => window.plutosat.state.status1?.locked === true, null, 30000),
+      await page.evaluate(() => `${window.plutosat.state.status1?.state} ${window.plutosat.state.status1?.modcod}`));
+    const st1 = await page.evaluate(() => window.plutosat.state.status1);
+    check('RX 1 found qpsk3/4 pilots', st1?.modcod === 'qpsk3/4' && st1?.pilots === true, `${st1?.modcod} pilots ${st1?.pilots}`);
+    check('RX 0 still locked', await page.evaluate(() => window.plutosat.state.status0?.locked === true && window.plutosat.state.rx0?.running === true));
+    check('RX 0 on the scope as a dim marker', await waitFor(page, () => {
+      const m = document.querySelector('.ps-pan')?.psPan?.spectrum?.markers ?? [];
+      return m.some((x) => x.label === 'RX 0' && x.dim);
+    }, null, 5000));
+    check('status card shows the LLR queue', await waitFor(page, () => {
+      const t = document.querySelector('.hd-card[data-type="datv-status"]')?.textContent ?? '';
+      return /LLR queue/.test(t);
+    }, null, 5000));
+    // a rate that does not fit next to RX 0 (2 MS/s + 333 kS/s > 2.28 MS/s) is refused in the form
+    const fits = await page.evaluate(() => {
+      const sel = document.querySelector('.hd-card[data-type="datv-control"] select[aria-label="Symbol rate"]');
+      sel.value = '2000000';
+      sel.dispatchEvent(new Event('change'));
+      const help = sel.closest('.ham-field').querySelector('.ham-field-error, .ham-field-help')?.textContent ?? '';
+      const apply = document.querySelector('.hd-card[data-type="datv-control"] button[type=submit]');
+      return { help, disabled: apply.disabled };
+    });
+    check('combined symbol rate limit shown, Apply disabled', /together/.test(fits.help) && fits.disabled, fits.help);
+    await shot(page, 'desktop-rx1');
+    await page.click('.hd-card[data-type="datv-control"] button:has-text("Stop")');
+    check('RX 1 stopped, RX 0 runs on', await waitFor(page, () => window.plutosat.state.rx1?.running === false && window.plutosat.state.status0?.locked === true, null, 5000));
+    await page.click('.hd-toolbar-extra button[data-value="0"]');
+    await waitFor(page, () => window.plutosat.state.slot === 0, null, 3000);
+  } else {
+    check('RX 1 not offered without RX core 2.0', await page.evaluate(() => document.querySelector('.hd-toolbar-extra button[data-value="1"]')?.disabled === true));
+  }
+
   const errorsBeforeLogout = errors.slice();
   // admin
   await page.click('.ps-toolbar-right button:has-text("Log out")').catch(() => {});
@@ -271,6 +319,27 @@ try {
   const real = [...errorsBeforeLogout, ...errors.slice(errorsBeforeLogout.length).filter((e) => !/401/.test(e))];
   check('no page errors', real.length === 0, real.join(' | '));
   await ctx.close();
+
+  // a 1.x RX core (own daemon): RX 1 not offered, with the reason
+  if (args.daemon) {
+    const url1 = URL0.replace(/:(\d+)/, (_, p) => `:${+p + 1}`);
+    const d1 = await startDaemon(url1, '1.4');
+    const c1 = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    const p1 = await c1.newPage();
+    await p1.goto(url1);
+    await waitFor(p1, () => !!document.querySelector('.ps-login input[type=password]'));
+    await p1.fill('.ps-login input[type=password]', USER);
+    await p1.click('.ps-login button[type=submit]');
+    await waitFor(p1, () => !!document.querySelector('.hd-card'));
+    const b = await p1.evaluate(() => {
+      const x = document.querySelector('.hd-toolbar-extra button[data-value="1"]');
+      return { disabled: x?.disabled, title: x?.title ?? '' };
+    });
+    check('RX core 1.x: RX 1 disabled, the reason in its tooltip', b.disabled === true && /RX core 2\.0/.test(b.title), b.title);
+    check('RX core 1.x: RX 0 locks', await waitFor(p1, () => window.plutosat.state.status0?.locked === true, null, 20000));
+    await c1.close();
+    d1.kill();
+  }
 
 } finally {
   await browser.close();

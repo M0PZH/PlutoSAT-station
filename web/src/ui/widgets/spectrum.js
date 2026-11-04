@@ -1,10 +1,11 @@
 // Wideband spectrum + waterfall of the QO-100 wideband transponder with the
 // HamUI channel strip. Clicking a channel tunes the selected slot to it
 // (frequency and symbol rate); clicking the spectrum moves the slot's
-// frequency and keeps its symbol rate.
+// frequency and keeps its symbol rate. The other receive slot (RX core 2.0:
+// both receive from the same channel) shows as a dim marker while it runs.
 import { Panadapter, bandplans } from 'hamui';
 import { spectrumRange, requestBins } from '../../api/frames.js';
-import { offsetFor, downlinkOfSlot, checkSymRate, formatSymRate, formatMHz } from '../../freq.js';
+import { offsetFor, downlinkOfSlot, checkSymRate, formatSymRate, formatMHz, otherSlotMarkers } from '../../freq.js';
 import { el, showError, slotKeys } from '../util.js';
 import { levelControl, planWhenInSpan } from '../scope.js';
 
@@ -79,12 +80,13 @@ export default {
     const sync = () => {
       const { rx } = slotKeys(store);
       const s = store.state[rx], r = store.state.radio;
-      if (!s?.config || !r) { pan.setDial(null); pan.setPassband(null); return; }
+      if (!s?.config || !r) { pan.setDial(null); pan.setPassband(null); pan.setMarkers(otherSlotMarkers(store.state, slotKeys(store).n)); return; }
       const c = s.config;
       const dl = downlinkOfSlot(c.offset_hz, r.rx_lo_hz, store.state.lnbLo);
       const bw = c.sym_rate * (1 + (c.rolloff ?? 0.35));
       pan.setDial(dl);
       pan.setPassband([-bw / 2, bw / 2]);
+      pan.setMarkers(otherSlotMarkers(store.state, slotKeys(store).n));
       if (strip.on) {
         const ch = pan.selectChannel(dl, { sr: c.sym_rate });
         if (ch && Math.abs(ch.hz - dl) > 2e3) pan.selectChannel(null);

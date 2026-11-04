@@ -8,6 +8,8 @@ html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(
 .ps-dash.hd { --hd-row: 170px; }
 .ps-toolbar-right { display: flex; align-items: center; gap: var(--ham-space-2); flex-wrap: wrap; }
 .ps-conn { min-width: 0; }
+/* a running receive slot in the toolbar's RX 0 / RX 1 selector */
+.ps-slot-running::after { content: ''; display: inline-block; width: 6px; height: 6px; margin-left: 5px; border-radius: 50%; background: var(--ham-rx, #2ecc71); vertical-align: middle; }
 .hd-toolbar-extra { flex-wrap: wrap; }
 
 /* phones: one column, every card full width (HamUI-Dashboard has 2 columns down to 0) */

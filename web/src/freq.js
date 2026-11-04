@@ -56,6 +56,49 @@ export function checkSymRate(sr, info = {}) {
   return { ok: true, decimation: dr, nearest };
 }
 
+/**
+ * Whether slot `n` can run at `sr` (S/s) next to the other receive slot
+ * (api.md 2, protocol 1.6: RX core 2.0's two slots share the front end;
+ * both symbol rates together at most `info.sym_rate.total_max`, 2.28 MS/s).
+ * `others`: the other slots' status messages (only running ones count, at
+ * the exact rate they run).
+ * @param {number} sr
+ * @param {Array<{slot:number, running?:boolean, sym_rate?:number}|null|undefined>} others
+ * @param {{sym_rate?:{total_max?:number}}} info  /api/info
+ * @returns {{ok:boolean, reason?:string, other?:number, total?:number}}
+ */
+export function checkSymRateTotal(sr, others, info = {}) {
+  const max = info.sym_rate?.total_max;
+  const run = (others || []).filter((s) => s?.running && Number.isFinite(s.sym_rate));
+  if (!max || !run.length || !Number.isFinite(sr)) return { ok: true };
+  const other = run.reduce((a, s) => a + s.sym_rate, 0);
+  const total = sr + other;
+  if (total <= max) return { ok: true, other, total };
+  const names = run.map((s) => `RX ${s.slot} at ${formatSymRate(s.sym_rate)}`).join(', ');
+  return { ok: false, other, total, reason: `with ${names} running, together ${formatSymRate(total)}: above the receiver's ${formatSymRate(max)} for both slots` };
+}
+
+/** Why receive slot `n` is not available (api.md 2: rx1 needs RX core 2.0). */
+export function unavailableReason(n, info = {}) {
+  const c = info.rx_core;
+  if (n >= 1 && c && c.slots < 2) return `Receive slot ${n} needs the two-slot receiver (RX core 2.0); this bitstream has RX core ${c.version}.`;
+  return `Receive slot ${n} is not available in this bitstream.`;
+}
+
+/** Markers of the receive slots other than `n` that run (dim, labelled "RX k"). */
+export function otherSlotMarkers(state, n) {
+  const r = state.radio, out = [];
+  if (!r) return out;
+  for (const k of [0, 1]) {
+    const s = state[`rx${k}`];
+    if (k === n || !s?.available || !s.running || !s.config) continue;
+    const c = s.config;
+    const bw = c.sym_rate * (1 + (c.rolloff ?? 0.35));
+    out.push({ hz: downlinkOfSlot(c.offset_hz, r.rx_lo_hz, state.lnbLo), passband: [-bw / 2, bw / 2], label: `RX ${k}`, dim: true });
+  }
+  return out;
+}
+
 /** 'qpsk2/3' -> 'QPSK 2/3' (HamUI dvbs2 names); 'auto' and null pass through. */
 export function modcodLabel(m) {
   if (!m || m === 'auto') return m;

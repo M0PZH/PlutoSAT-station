@@ -11,6 +11,7 @@ import { api } from '../api/rest.js';
 import { probeSupport } from '../media/player.js';
 import { adminDialog } from './login.js';
 import { el } from './util.js';
+import { unavailableReason } from '../freq.js';
 import spectrum from './widgets/spectrum.js';
 import video from './widgets/video.js';
 import status from './widgets/status.js';
@@ -114,9 +115,11 @@ export async function startApp(root, session) {
 
   const updateSlots = () => {
     for (const b of slotSeg.buttons) {
-      const sl = store.state[`rx${b.dataset.value}`];
-      b.disabled = sl ? !sl.available : b.dataset.value !== '0';
-      b.title = b.disabled ? 'Not available in this bitstream' : '';
+      const n = +b.dataset.value, sl = store.state[`rx${n}`];
+      b.disabled = sl ? !sl.available : n !== 0;
+      // a running slot is marked (two slots with RX core 2.0)
+      b.classList.toggle('ps-slot-running', !!sl?.running);
+      b.title = b.disabled ? unavailableReason(n, store.state.info || {}) : sl?.running ? `RX ${n} is running` : `RX ${n} is stopped`;
     }
   };
   slotSeg.on('change', (e) => station.saveSettings({ slot: +e.detail.value }));
@@ -191,7 +194,7 @@ export async function startApp(root, session) {
   store.watch(['tx0'], updateOnAir);
   // a slot change remounts the widgets on the other slot
   store.watch(['slot'], () => { slotSeg.select(String(store.state.slot), { silent: true }); dash.setLayout(dash.getLayout(), { save: false }); });
-  store.watch(['rx0', 'rx1'], updateSlots);
+  store.watch(['rx0', 'rx1', 'info'], updateSlots);
   store.watch(['conn'], updateConn);
   store.watch(['session'], updateRole);
   updateSlots(); updateConn(); updateRole(); updateOnAir();
