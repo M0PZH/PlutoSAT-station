@@ -11,6 +11,8 @@
 //!     --rx JSON         PUT /api/rx/0/config and start rx0 first
 //!     --out FILE        the received rx0 video access units (Annex B / OBUs)
 //!     --hb-stop S       stop the heartbeats after S seconds (watch TX stop)
+//!     --au-log FILE     per video AU: send / receive times (host wall clock),
+//!                       sizes, latency, whether it came back
 //!     --tone            carrier only: no media (config carrier_only = true)
 //!     --arm-only S      arm, print tx.status (state, arm_expires_in_s,
 //!                       loopback) every second for S seconds (with
@@ -296,5 +298,27 @@ async fn main() {
             f.write_all(b).unwrap();
         }
         println!("wrote {} video AUs to {p}", s.video.len());
+    }
+    if let Some(p) = arg(&a, "--au-log") {
+        // per video AU, host wall clock (s since the epoch): "rx T BYTES LATENCY_MS"
+        // (LATENCY_MS -1: no send of that payload found), "tx T BYTES GOT" (GOT 1:
+        // that payload came back after this send)
+        let wall = |t: Instant| {
+            let now = Instant::now();
+            let w = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+            w - now.saturating_duration_since(t).as_secs_f64()
+        };
+        let mut f = std::fs::File::create(p).unwrap();
+        for (b, t) in &s.video {
+            let l = sent.get(b).and_then(|v| v.iter().rev().find(|x| *x <= t)).map(|x| (*t - *x).as_secs_f64() * 1e3).unwrap_or(-1.0);
+            writeln!(f, "rx {:.4} {} {:.1}", wall(*t), b.len(), l).unwrap();
+        }
+        for (b, v) in &sent {
+            for x in v {
+                let got = s.video.iter().any(|(c, t)| c == b && t >= x);
+                writeln!(f, "tx {:.4} {} {}", wall(*x), b.len(), got as u8).unwrap();
+            }
+        }
+        println!("wrote the AU log to {p}");
     }
 }
