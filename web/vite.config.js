@@ -19,21 +19,29 @@ for (const [p, f] of [[hamui, 'src/js/index.js'], [hamui, 'src/js/media/index.js
 // (default: plutosatd --sim on this machine, port 8080).
 const target = process.env.PLUTOSATD ?? 'http://127.0.0.1:8080';
 
+// The FT8 / FT4 decoder: plutosat-ft8's worker, loader and wasm module are
+// imported from the crate (src/nb/ft8.js: new Worker(new URL(...)), the wasm
+// as an asset URL); `npm run wasm` (run before dev / build / test) builds the
+// wasm there. The dev server must be allowed to serve that directory.
+const ft8Js = resolve(__dirname, '../rust/crates/plutosat-ft8/js');
+
 export default defineConfig({
   resolve: {
     alias: [
       { find: /^hamui$/, replacement: resolve(hamui, 'src/js/index.js') },
       { find: /^hamui\/media$/, replacement: resolve(hamui, 'src/js/media/index.js') },
       // HamUI's core stylesheet (its `hamui/css/core`: without the VideoPanel
-      // and DecodeList styles) plus the VideoPanel styles; no DecodeList here
+      // and DecodeList styles), the VideoPanel and the DecodeList styles
       { find: /^hamui\/css$/, replacement: resolve(hamui, 'src/css/hamui-core.css') },
       { find: /^hamui\/css\/video$/, replacement: resolve(hamui, 'src/css/ham/video.css') },
+      { find: /^hamui\/css\/decodes$/, replacement: resolve(hamui, 'src/css/ham/decodes.css') },
       { find: /^hamui-dashboard$/, replacement: resolve(dashboard, 'src/index.js') },
       { find: /^hamui-dashboard\/css$/, replacement: resolve(dashboard, 'src/css/dashboard.css') },
     ],
   },
   server: {
     host: process.env.HOST ?? '127.0.0.1',
+    fs: { allow: [__dirname, hamui, dashboard, ft8Js] },
     proxy: {
       '/api': { target, changeOrigin: true },
       '/ws': { target, ws: true, changeOrigin: true },

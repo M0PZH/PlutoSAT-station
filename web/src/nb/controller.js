@@ -15,6 +15,7 @@
 import { api } from '../api/rest.js';
 import { DEFAULT_FILTER, DEFAULT_CW_PITCH, clampDial, dialForModeChange } from './tuning.js';
 import { NbAudio, NB_AUDIO_DEFAULT_TARGET } from './audio.js';
+import { NbFt8 } from './ft8.js';
 
 const SETTINGS_KEY = 'plutosat-nb';
 const SEND_INTERVAL_MS = 40;       // nb.set while dragging: at most 25 per second
@@ -40,6 +41,8 @@ export class NbController {
     this.audio = new NbAudio({ target: this.state.nbAudioTarget });
     this.audio.volume = this.state.nbVolume;
     this.audio.muted = this.state.nbMuted;
+    // FT8 / FT4 decoding of the same audio (a WebAssembly worker, while the view is shown)
+    this.ft8 = new NbFt8(this);
     this.active = false;       // the Narrowband view is shown
     this.reqId = 1000;
     this.lastSent = 0;         // id of the newest nb.set / nb.open sent
@@ -60,6 +63,7 @@ export class NbController {
     this._poll();
     this._pollTimer = setInterval(() => this._poll(), POLL_MS);
     this.open();
+    this.ft8.start();
   }
 
   /** The view is left: close the session (the channel goes back to the others). */
@@ -68,6 +72,7 @@ export class NbController {
     this.active = false;
     clearInterval(this._pollTimer);
     this.close();
+    this.ft8.stop();
     this.store.set({ nbState: 'off', nbError: null });
   }
 
@@ -87,6 +92,7 @@ export class NbController {
     clearTimeout(this._sendTimer);
     this._sendTimer = 0;
     this.audio.reset();
+    this.ft8.reset();
     this.pending = null;
     if (this.state.nbSession) { this._closing = true; this.socket.send({ type: 'nb.close' }); }
     this.store.set({ nbSession: null });
@@ -168,6 +174,7 @@ export class NbController {
     const s = this.state.nbSession;
     if (!s || f.session !== s.id) return;
     this.audio.push(f);
+    this.ft8.push(f);
   }
 
   // ---------------------------------------------------------- daemon messages

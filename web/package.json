@@ -2,17 +2,21 @@
   "name": "plutosat-web",
   "version": "0.1.0",
   "private": true,
-  "description": "PlutoSAT station web front end (DATV receive), served by plutosatd",
+  "description": "PlutoSAT station web front end (DATV and narrowband receive, FT8 / FT4 decoding), served by plutosatd",
   "type": "module",
   "license": "MIT",
   "scripts": {
+    "predev": "node tools/build-ft8-wasm.mjs",
     "dev": "vite",
+    "prebuild": "node tools/build-ft8-wasm.mjs",
     "build": "vite build",
     "preview": "vite preview",
+    "pretest": "node tools/build-ft8-wasm.mjs",
     "test": "node --test \"test/unit/*.test.js\"",
     "make-test-ts": "node tools/make-test-ts.mjs test-ts",
     "e2e": "node test/e2e/e2e.mjs",
-    "e2e:nb": "node test/e2e/nb.mjs"
+    "e2e:nb": "node test/e2e/nb.mjs",
+    "wasm": "node tools/build-ft8-wasm.mjs"
   },
   "dependencies": {
     "hamui": "github:M0PZH/HamUI#a89e2c300da88106eb88c19c50075a1a3613773b",

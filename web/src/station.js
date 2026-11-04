@@ -7,8 +7,9 @@
 //   slot (selected receive slot), rx0 / rx1 (slot objects: available, running, config),
 //   status0 / status1 (rx.status), media0 / media1 (rx.media), events (newest first)
 //   lnbLo (Hz: the daemon's radio.lnb_lo_hz; the browser's override only when the daemon sends none),
-//   lnbLoSource ('station' | 'browser'), lnbLoOverride (Hz), audioTarget (s), view ('datv' | 'nb'), client (hello.client)
-//   nb* (src/nb/controller.js)
+//   lnbLoSource ('station' | 'browser'), lnbLoOverride (Hz), audioTarget (s), view ('datv' | 'nb'), client (hello.client),
+//   myCall (the user's callsign, for the FT8 decodes; kept in the browser)
+//   nb* (src/nb/controller.js), ft8* (src/nb/ft8.js)
 // Store events: 'spectrum' (wideband), 'nb.spectrum', 'nb.zoom', 'constellation', 'video', 'audio',
 //   'nb.audio', 'nb.meter' (parsed binary messages), 'nb.reset' (the session ended or changed)
 import { createStore } from 'hamui-dashboard';
@@ -33,7 +34,7 @@ export class Station {
       rx0: null, rx1: null, status0: null, status1: null, media0: null, media1: null,
       events: [], lnbLoOverride: s.lnbLo ?? DEFAULT_LNB_LO, lnbLo: s.lnbLo ?? DEFAULT_LNB_LO, lnbLoSource: 'browser',
       audioTarget: s.audioTarget ?? 0.12, view: s.view === 'nb' ? 'nb' : 'datv', client: null,
-      sCalDb: s.sCalDb ?? null, ssbPitch: s.ssbPitch ?? null,
+      sCalDb: s.sCalDb ?? null, ssbPitch: s.ssbPitch ?? null, myCall: s.myCall ?? '',
     });
     this.store.station = this;
     this.players = new Map();     // slot -> Player (registered by the video widget)
@@ -50,8 +51,9 @@ export class Station {
   saveSettings(patch) {
     this.store.set(patch);
     if ('lnbLoOverride' in patch) this._updateLnbLo();
-    const { slot, lnbLoOverride, audioTarget, view, sCalDb, ssbPitch } = this.store.state;
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify({ slot, lnbLo: lnbLoOverride, audioTarget, view, sCalDb, ssbPitch })); } catch { /* private mode */ }
+    if ('myCall' in patch) this.nb.ft8.setMyCall(this.store.state.myCall);
+    const { slot, lnbLoOverride, audioTarget, view, sCalDb, ssbPitch, myCall } = this.store.state;
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify({ slot, lnbLo: lnbLoOverride, audioTarget, view, sCalDb, ssbPitch, myCall })); } catch { /* private mode */ }
   }
 
   /** The LNB LO for display: the daemon's (radio.lnb_lo_hz, protocol 1.1), else the browser's setting. */
