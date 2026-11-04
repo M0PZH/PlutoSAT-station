@@ -481,8 +481,8 @@ async fn service_back(ws: &mut Ws, secs: f64) -> (bool, Value, Value) {
 
 /// MODCOD auto with the PLS decoder (core 1.2) and without it (1.1): the
 /// same signal (qpsk1/4 pilots, the last of the 22 hypotheses) is found
-/// both ways, with PLS in two loads (pilots on, then the detected code);
-/// an 8PSK signal is reported, not loaded.
+/// both ways, with PLS by the hint after the scan's second step (pilots
+/// on); a misread (8PSK) hint is not tried and the scan finds the code.
 #[tokio::test]
 async fn modcod_auto_with_and_without_pls() {
     let (m, pilots) = ("qpsk1/4".parse::<Modcod>().unwrap(), true);
@@ -537,8 +537,8 @@ async fn modcod_auto_with_and_without_pls() {
         assert_eq!((st["modcod"].as_str(), st["pilots"].as_bool()), (Some(m.name()), Some(pilots)));
         if version >= 0x0001_0200 {
             assert_eq!(scan["pls"], true, "{scan}");
-            assert_eq!(scan["count"], 2, "{scan}");
-            assert!(events.iter().any(|e| e.contains("PLS: qpsk1/4 pilots detected")), "{events:?}");
+            assert_eq!(scan["count"], 22, "{scan}");
+            assert!(events.iter().any(|e| e.contains("PLS hint: trying qpsk1/4 pilots")), "{events:?}");
             let p = &st["pls"];
             assert_eq!(p["data"]["modcod"], "qpsk1/4", "{p}");
             assert_eq!((p["data"]["pilots"].as_bool(), p["data"]["matches"].as_bool()), (Some(true), Some(true)), "{p}");
@@ -551,18 +551,27 @@ async fn modcod_auto_with_and_without_pls() {
         eprintln!("core {version:08x}: qpsk1/4 pilots found after {dt:.2} s");
         times.push(dt);
         if version >= 0x0001_0200 {
-            // the transmitter switches to 8PSK: reported, not loaded
+            // the transmitter switches to qpsk2/3 without pilots, and the
+            // decoder misreads it as 8PSK: the hint is not tried, the scan
+            // finds qpsk2/3 itself; the status shows the decoder's reading
             fake.set_pls_code(Some(13));
             fake.set_modcod("qpsk2/3".parse().unwrap(), false);
-            let mut warned = false;
-            until(&mut ws, 10.0, |msg| {
+            let t1 = Instant::now();
+            let mut st2 = Value::Null;
+            until(&mut ws, 20.0, |msg| {
                 if let Some(v) = json_of(msg) {
-                    warned |= v["type"] == "event" && v["message"].as_str().unwrap_or("").contains("8psk2/3");
+                    if v["type"] == "rx.status" && v["locked"] == true && v["modcod"] == "qpsk2/3" && v["pls"]["data"]["modcod"] == "8psk2/3" {
+                        st2 = v;
+                        return true;
+                    }
                 }
-                warned
+                false
             })
             .await;
-            assert!(warned, "8PSK not reported");
+            assert!(!st2.is_null(), "qpsk2/3 not found");
+            let p = &st2["pls"]["data"];
+            assert_eq!((p["supported"].as_bool(), p["matches"].as_bool()), (Some(false), Some(false)), "{p}");
+            eprintln!("MODCOD change with a misread PLS: qpsk2/3 found after {:.2} s", t1.elapsed().as_secs_f64());
         }
         let a = app.clone();
         tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();

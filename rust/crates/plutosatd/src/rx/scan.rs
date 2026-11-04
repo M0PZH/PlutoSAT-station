@@ -2,14 +2,19 @@
 //! hypotheses (the PL frame sync must be told the PLHEADER to correlate).
 //!
 //! With the RX core's PLS decoder (VERSION >= 1.2, [`Scanner::new`] `pls`)
-//! the hardware reads MODCOD, frame size and pilots from the PLHEADERs:
-//! the scan then only alternates pilots off / on (the frame sync needs the
-//! right pilot setting to find the data headers) until `pls_count` equal
-//! confident decodes come in ([`Obs::pls`]), and loads what they say. A
-//! hypothesis the decodes confirm is kept while its frames fail (low SNR:
-//! nothing better to try). A code this receiver cannot decode (8PSK and
-//! up, short frames) is reported ([`ScanStatus::unsupported`]), not loaded.
-//! Older cores get the full scan below.
+//! the hardware reads MODCOD, frame size and pilots from the PLHEADERs. Its
+//! result is a hint, not the answer (on the board it still misreads some
+//! codes): `pls_count` equal confident decodes ([`Obs::pls`]) of a code
+//! this receiver decodes make the scan try that code at once; it counts
+//! only when frames decode, as any hypothesis. A hint that does not lock
+//! within its dwell (or `fail_frames` failed frames) is not tried again in
+//! this pass, and the scan resumes where it was. The ordinary scan keeps
+//! running underneath (it also sets the pilots the frame sync needs to
+//! find the data headers): MODCOD x pilots in `order`, with the dwell
+//! lengthened by `pls_count` frames and the early move after `fail_frames +
+//! pls_count` failed frames, so that the decoder can be heard first. A
+//! code this receiver cannot decode (8PSK and up, short frames) is
+//! reported ([`ScanStatus::unsupported`]), not tried.
 //!
 //! While not locked, each hypothesis gets
 //! `clamp(dwell_frames * T_frame, min_dwell_s, max_dwell_s)` (`T_frame`
@@ -150,9 +155,9 @@ pub struct ScanStatus {
     pub pilots: bool,
     pub dwell_s: f64,
     pub elapsed_s: f64,
-    /// The scan uses the PLS decoder (2 hypotheses: pilots off / on).
+    /// The scan takes hints from the PLS decoder.
     pub pls: bool,
-    /// The current hypothesis is what the PLS decoder detected.
+    /// The current hypothesis is a PLS hint (not the scan's own next step).
     pub detected: bool,
     /// The PLS decoder detected a MODCOD this receiver cannot decode
     /// (e.g. "8psk2/3", "qpsk3/4 short").
@@ -173,8 +178,10 @@ pub struct Scanner {
     pls: bool,
     /// The last PLS detection, if it was a code this receiver decodes.
     pub detected: Option<Hyp>,
-    /// When the PLS decoder last confirmed the current hypothesis.
-    confirmed_at: Option<f64>,
+    /// The PLS hint being tried (it is `current`).
+    hint: Option<Hyp>,
+    /// Hints that did not lock in this pass.
+    failed_hints: Vec<Hyp>,
     /// The last PLS detection was a code this receiver cannot decode.
     pub unsupported: Option<String>,
 }
@@ -184,10 +191,8 @@ impl Scanner {
     /// core has the PLS decoder (used if `cfg.pls`).
     pub fn new(cfg: ScanCfg, sym_rate: f64, t: f64, pls: bool) -> Scanner {
         let pls = pls && cfg.pls;
-        let mods = cfg.modcods();
-        let mods = if pls { &mods[..1] } else { &mods[..] };
         let list: Vec<Hyp> =
-            mods.iter().flat_map(|&m| [Hyp { modcod: m, pilots: false }, Hyp { modcod: m, pilots: true }]).collect();
+            cfg.modcods().into_iter().flat_map(|m| [Hyp { modcod: m, pilots: false }, Hyp { modcod: m, pilots: true }]).collect();
         Scanner {
             cfg,
             sym_rate,
@@ -199,14 +204,10 @@ impl Scanner {
             last_ok: t,
             pls,
             detected: None,
-            confirmed_at: None,
+            hint: None,
+            failed_hints: Vec::new(),
             unsupported: None,
         }
-    }
-
-    /// The PLS decoder confirmed the current hypothesis within its dwell.
-    fn confirmed(&self, t: f64) -> bool {
-        self.confirmed_at.is_some_and(|c| t - c < self.dwell(self.current))
     }
 
     /// Whether the scan uses the PLS decoder.
@@ -219,8 +220,8 @@ impl Scanner {
         self.cfg.pls_count
     }
 
-    /// A PLS detection: Some(hypothesis) to load when it is a decodable
-    /// code other than the current one.
+    /// A PLS detection: Some(hypothesis) to try now when it is a decodable
+    /// code other than the current one that has not failed in this pass.
     fn pls_detection(&mut self, d: PlsDecode, t: f64) -> Option<Hyp> {
         let Some(m) = d.qpsk() else {
             self.unsupported = Some(format!("{}{}", d.name(), if d.short { " short" } else { "" }));
@@ -229,18 +230,20 @@ impl Scanner {
         self.unsupported = None;
         let h = Hyp { modcod: m, pilots: d.pilots };
         self.detected = Some(h);
-        self.confirmed_at = Some(t);
-        if h == self.current {
+        if h == self.current || self.failed_hints.contains(&h) {
             return None;
         }
-        // the detected code first, then the other pilot setting
-        self.list = vec![h, Hyp { modcod: m, pilots: !h.pilots }];
-        self.pass = 1;
-        self.phase = Phase::Scanning { idx: 0, since: t };
+        // resume the scan where it was after the hint (a hint while locked
+        // or lost: the transmitter changed; the scan restarts afterwards)
+        let resume = match self.phase {
+            Phase::Scanning { idx, .. } => idx,
+            _ => 0,
+        };
+        self.hint = Some(h);
+        self.phase = Phase::Scanning { idx: resume, since: t };
         self.consec_fail = 0;
-        let changed = h != self.current;
         self.current = h;
-        changed.then_some(h)
+        Some(h)
     }
 
     /// Time per hypothesis; with the PLS decoder `pls_count` frames more
@@ -264,6 +267,7 @@ impl Scanner {
         if idx >= self.list.len() {
             self.pass += 1;
             idx = 0;
+            self.failed_hints.clear();
         }
         self.phase = Phase::Scanning { idx, since: t };
         self.consec_fail = 0;
@@ -281,6 +285,8 @@ impl Scanner {
             self.consec_fail = 0;
             if self.phase != Phase::Locked {
                 self.phase = Phase::Locked;
+                self.hint = None;
+                self.failed_hints.clear();
             }
             return None;
         }
@@ -296,15 +302,16 @@ impl Scanner {
         }
         match self.phase {
             Phase::Scanning { idx, since } => {
-                // what the PLHEADERs say: keep it (frames fail on SNR, not on the hypothesis)
-                if self.confirmed(t) {
-                    return None;
-                }
                 let dwell = self.dwell(self.current);
-                // (with the PLS decoder failing frames say nothing: wait for its detection)
-                let early =
-                    !self.pls && o.fs_locked && self.cfg.fail_frames > 0 && self.consec_fail >= self.cfg.fail_frames;
+                // the scan's own hypotheses wait for the decoder's decodes too
+                let fails = self.cfg.fail_frames + if self.pls && self.hint.is_none() { self.cfg.pls_count } else { 0 };
+                let early = o.fs_locked && self.cfg.fail_frames > 0 && self.consec_fail >= fails;
                 if t - since >= dwell || early {
+                    if let Some(h) = self.hint.take() {
+                        // the hint did not lock: back to the interrupted hypothesis
+                        self.failed_hints.push(h);
+                        return self.goto(idx, t);
+                    }
                     return self.goto(idx + 1, t);
                 }
                 None
@@ -329,6 +336,7 @@ impl Scanner {
                     self.phase = Phase::Scanning { idx: 0, since: t };
                     self.consec_fail = 0;
                     self.current = self.list[0];
+                    self.failed_hints.clear();
                 }
                 None
             }
@@ -346,7 +354,7 @@ impl Scanner {
                 dwell_s: self.dwell(self.current),
                 elapsed_s: t - since,
                 pls: self.pls,
-                detected: self.detected == Some(self.current) && self.confirmed(t),
+                detected: self.hint.is_some(),
                 unsupported: self.unsupported.clone(),
             }),
             _ => None,
@@ -512,10 +520,9 @@ mod tests {
                 let (t, s, loads) = run_pls(truth, code_of(truth), 1e6, cfg.clone(), 60.0);
                 assert!(t.is_finite(), "{mc} pilots {pilots} not found");
                 assert_eq!(s.current, truth);
-                assert_eq!(s.count(), 2);
-                // at most: pilots toggled once, then the detected code
+                assert_eq!(s.count(), 22);
+                // at most: pilots toggled once (the scan's second step), then the hint
                 assert!(loads <= 2, "{mc} {pilots}: {loads} loads");
-                // one dwell for the wrong pilots + acquisition + detection + acquisition
                 let tf = frame_s(pilots, 1e6);
                 assert!(t < s.dwell(truth) + 2.0 * (3.0 * tf + 3.0 * tf) + 0.3, "{mc} {pilots}: {t}");
             }
@@ -523,37 +530,59 @@ mod tests {
     }
 
     #[test]
-    fn pls_keeps_a_confirmed_hypothesis_and_reports_unsupported() {
+    fn pls_wrong_hint_falls_back_to_the_scan() {
+        // the decoder misreads qpsk3/4 pilots as qpsk3/5 pilots: the hint is
+        // tried, fails, is not tried again; the scan finds qpsk3/4 itself
+        let truth = Hyp { modcod: m("qpsk3/4"), pilots: true };
+        let wrong = Hyp { modcod: m("qpsk3/5"), pilots: true };
+        let (t, s, loads) = run_pls(truth, code_of(wrong), 1e6, ScanCfg::default(), 60.0);
+        assert!(t.is_finite(), "not found");
+        assert_eq!(s.current, truth);
+        assert!(loads >= 3, "{loads}");
+        // qpsk3/4 is the 2nd MODCOD of the order: pilots on is the 4th step
+        assert!(t < 10.0 * s.dwell(truth), "{t}");
+        // unsupported codes (a misread 32APSK) are reported, never tried
+        let d32 = PlsDecode { modcod: 25, pilots: true, confident: true, valid: true, ..Default::default() };
+        let (t, s, _) = run_pls(truth, d32, 1e6, ScanCfg::default(), 60.0);
+        assert!(t.is_finite() && s.current == truth);
+        assert_eq!(s.unsupported.as_deref(), Some("32apsk4/5"));
+    }
+
+    #[test]
+    fn pls_hint_counts_only_with_decoded_frames() {
         let truth = Hyp { modcod: m("qpsk3/4"), pilots: true };
         let mut s = Scanner::new(ScanCfg::default(), 333e3, 0.0, true);
         assert!(s.uses_pls());
-        assert_eq!(s.status(0.0).unwrap().count, 2);
-        // a detection: loaded at once
+        assert_eq!(s.status(0.0).unwrap().count, 22);
+        // a detection: tried at once, not locked
         let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 1, pls: Some(code_of(truth)) };
         assert_eq!(s.update(0.5, o), Some(truth));
-        // frames keep failing (low SNR): the confirmed hypothesis stays
-        for k in 1..400 {
-            let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 5, pls: Some(code_of(truth)) };
-            assert_eq!(s.update(0.5 + k as f64 * 0.1, o), None);
-        }
-        let st = s.status(40.0).unwrap();
+        let st = s.status(0.5).unwrap();
         assert!(st.detected && st.pls && st.unsupported.is_none());
-        // 8PSK: reported, not loaded
+        assert!(matches!(s.phase, Phase::Scanning { idx: 0, .. }));
+        // its frames keep failing: after fail_frames the scan resumes at its step 0
+        let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 5, pls: Some(code_of(truth)) };
+        assert_eq!(s.update(0.6, o), Some(Hyp { modcod: m("qpsk2/3"), pilots: false }));
+        assert!(!s.status(0.6).unwrap().detected);
+        // the same hint again: not tried in this pass
+        assert_eq!(s.update(0.7, Obs { pls: Some(code_of(truth)), ..Default::default() }), None);
+        // 8PSK: reported, not tried
         let d = PlsDecode { modcod: 13, pilots: false, confident: true, valid: true, ..Default::default() };
-        let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 1, pls: Some(d) };
-        assert_eq!(s.update(41.0, o), None);
-        assert_eq!(s.status(41.0).unwrap().unsupported.as_deref(), Some("8psk2/3"));
-        assert_eq!(s.current, truth);
+        assert_eq!(s.update(0.8, Obs { pls: Some(d), ..Default::default() }), None);
+        assert_eq!(s.status(0.8).unwrap().unsupported.as_deref(), Some("8psk2/3"));
         // short frames are not supported either
         let d = PlsDecode { short: true, ..code_of(truth) };
-        s.update(41.1, Obs { pls: Some(d), ..Default::default() });
-        assert_eq!(s.status(41.1).unwrap().unsupported.as_deref(), Some("qpsk3/4 short"));
-        // locked, then the transmitter changes MODCOD: loaded on the first detection
-        s.update(42.0, Obs { fs_locked: true, ok_frames: 3, ..Default::default() });
+        s.update(0.9, Obs { pls: Some(d), ..Default::default() });
+        assert_eq!(s.status(0.9).unwrap().unsupported.as_deref(), Some("qpsk3/4 short"));
+        // another hint that decodes: locked
+        let h2 = Hyp { modcod: m("qpsk1/2"), pilots: true };
+        assert_eq!(s.update(1.0, Obs { pls: Some(code_of(h2)), ..Default::default() }), Some(h2));
+        s.update(1.2, Obs { fs_locked: true, ok_frames: 3, ..Default::default() });
         assert_eq!(s.phase, Phase::Locked);
-        let new = Hyp { modcod: m("qpsk1/2"), pilots: false };
+        // locked, then the transmitter changes MODCOD: the hint is tried at once
+        let new = Hyp { modcod: m("qpsk5/6"), pilots: false };
         let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 2, pls: Some(code_of(new)) };
-        assert_eq!(s.update(42.5, o), Some(new));
+        assert_eq!(s.update(2.5, o), Some(new));
         assert!(matches!(s.phase, Phase::Scanning { idx: 0, .. }));
     }
 
@@ -564,6 +593,7 @@ mod tests {
         assert_eq!(s.count(), 22);
         let s = Scanner::new(ScanCfg::default(), 1e6, 0.0, false);
         assert_eq!(s.count(), 22);
+        assert!(!s.status(0.0).unwrap().pls);
         // detections are ignored without PLS mode
         let mut s = s;
         let o = Obs { fs_locked: true, pls: Some(code_of(Hyp { modcod: m("qpsk9/10"), pilots: true })), ..Default::default() };

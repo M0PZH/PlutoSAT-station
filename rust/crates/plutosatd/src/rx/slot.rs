@@ -556,7 +556,7 @@ impl Run {
                 let det = pls.is_some_and(|d| d.qpsk() == Some(h.modcod) && d.pilots == h.pilots);
                 self.load(h)?;
                 if det {
-                    let msg = format!("PLS: {}{} detected", h.modcod.name(), if h.pilots { " pilots" } else { "" });
+                    let msg = format!("PLS hint: trying {}{}", h.modcod.name(), if h.pilots { " pilots" } else { "" });
                     self.hub.event("info", &slot, &msg);
                 }
             }

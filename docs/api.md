@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.2)
+# plutosatd API (protocol version 1.3)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -30,7 +30,7 @@ the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
 TS at the channel capacity. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 2 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 3 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -199,7 +199,7 @@ Slot configuration (`config`), all fields optional on `PUT`:
     "relock_s": 5.0,
     "order": ["qpsk2/3", "qpsk3/4", "qpsk1/2", "qpsk4/5", "qpsk5/6", "qpsk3/5",
               "qpsk8/9", "qpsk9/10", "qpsk2/5", "qpsk1/3", "qpsk1/4"],
-    "pls": true,             // use the RX core's PLS decoder (core >= 1.2) for the scan
+    "pls": true,             // take hints from the RX core's PLS decoder (core >= 1.2), section 4
     "pls_count": 3           // equal PLS decodes in a row that count as a detection, 1..100
   },
   "auto_start": false        // start this slot when the daemon starts
@@ -383,7 +383,7 @@ audio and meter messages to that client without subscribing.
 `hello` (first message after the upgrade):
 
 ```json
-{"type": "hello", "protocol": 1, "protocol_minor": 1, "server": "plutosatd 0.1.0", "role": "user",
+{"type": "hello", "protocol": 1, "protocol_minor": 3, "server": "plutosatd 0.1.0", "role": "user",
  "client": 7,
  "streams": ["rx0.status", "rx0.constellation", "rx0.video", "rx0.audio",
              "rx1.status", ..., "spectrum", "nb.spectrum", "nb.zoom", "radio", "events", ..., "ft8"]}
@@ -780,25 +780,31 @@ order) 0.26 s, qpsk1/2 1.5 s, qpsk1/4 pilots off 7.4 s, qpsk1/4 pilots on
 At 333 kS/s expect up to about 3x that.
 
 **With the PLS decoder** (RX core >= 1.2 and `scan.pls`, the default) the
-core reads MODCOD, frame size and pilots from every PLHEADER it finds, so
-the scan does not step through MODCODs:
+core reads MODCOD, frame size and pilots from every PLHEADER it finds. The
+scan takes that as a hint, not as the answer (the decoder still misreads
+some codes on the board):
 
-* The frame sync needs the right pilot setting to find the data headers
-  (without dummy frames), so the scan alternates pilots off / on with the
-  first MODCOD of `scan.order` (`count` 2, `pls: true`), with the dwell
-  computed for `dwell_frames + pls_count` frames and no early move on
-  failed frames.
-* `pls_count` equal confident decodes of data headers in a row are a
-  detection (the `--detect` rule of `dvbs2-rx`). A detection of a QPSK
-  normal-frame code other than the loaded one is loaded at once (event
-  `PLS: qpsk3/4 pilots detected`), in any state: also when the transmitter
-  changes its MODCOD while the slot was locked, without waiting for
-  `relock_s`.
-* A hypothesis the decodes confirm (`detected: true`) is kept while its
-  frames fail (an SNR below the code's threshold: nothing else to try).
+* The scan above keeps running (the frame sync needs the right pilot
+  setting to find the data headers, so the pilots-off / -on steps
+  matter), with the dwell lengthened by `pls_count` frames and the early
+  move after `fail_frames + pls_count` failed frames, so the decoder is
+  heard first.
+* `pls_count` equal confident decodes of data headers in a row (the
+  `--detect` rule of `dvbs2-rx`) of a QPSK normal-frame code other than the
+  loaded one: that code is tried at once (event `PLS hint: trying qpsk3/4
+  pilots`, `scan.detected: true`), in any state, also when the
+  transmitter changes its MODCOD while the slot was locked.
+* A hint counts only when its frames decode (`locked`, as any
+  hypothesis). If it does not lock within its dwell or `fail_frames`
+  failed frames, it is not tried again in this pass and the scan resumes
+  the hypothesis it interrupted.
 * A code this receiver cannot decode (8PSK, 16APSK, 32APSK, short frames)
-  is not loaded: `scan.unsupported` names it (e.g. `"8psk2/3"`) and a
+  is not tried: `scan.unsupported` names it (e.g. `"8psk2/3"`) and a
   `warn` event says so once.
+
+Measured on pluto2 (TX1 -> RX1 cable, 500 kS/s; the decision-only first
+version, which trusted the decode): qpsk1/4 pilots in 1.5-1.6 s (the full
+scan 11-12 s), qpsk9/10 pilots 1.5-1.7 s (8 s), qpsk2/3 0.2-0.5 s.
 
 `scan.pls: false`, or a core < 1.2, gives the 22-hypothesis scan above.
 
@@ -1790,9 +1796,20 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
   * receive slots: on RX cores >= 1.2 the timing integrator starts at the
     requested rate (section 2, symbol rates);
   * removed a duplicated table fragment in 6.6.
-* Additions after 1.2 (2026-11-04; additions only, `protocol_minor` not
-  yet changed): the background FT8 / FT4 decoder (6.5): `GET` / `PUT
-  /api/ft8`, `GET /api/ft8/decodes`, the stream `ft8` (`ft8.decodes`,
-  `ft8.status`), config `[ft8]`; the narrowband channel table shows its
-  channel as `reserved` (owner `background` / `ft8`); `GET /api/nb`
-  `stats.sessions[].background`; FT8 / FT4 signals in the `--sim` band.
+* v1.3 (2026-11-04), FT8, PLS, FFT result DMA. Additions only:
+  * the background FT8 / FT4 decoder (6.5): `GET` / `PUT /api/ft8`,
+    `GET /api/ft8/decodes`, the stream `ft8` (`ft8.decodes`,
+    `ft8.status`), config `[ft8]`; the narrowband channel table shows its
+    channel as `reserved` (owner `background` / `ft8`); `GET /api/nb`
+    `stats.sessions[].background`; FT8 / FT4 signals in the `--sim` band;
+  * receive slots on RX cores >= 1.2: `rx.status` `pls` (the PLS
+    decoder: last data / last decode, counters, metrics, frequency
+    estimate, seen MODCODs, 3.3) and `scan.pls` / `detected` /
+    `unsupported`; MODCOD "auto" takes the PLS decoder's result as a hint
+    (tried first, accepted when frames decode; section 4), config
+    `scan.pls`, `scan.pls_count`;
+  * spectrum: `fft_len` (`PUT /api/spectrum`, `PUT /api/nb`, config
+    `spectrum.fft_len`, `nb.fft_len`; 512..4096 on FFT cores >= 1.1),
+    `GET /api/spectrum` `readout` ("dma" / "axi-lite"), `fft_lens`,
+    `sources[].bins`; config `spectrum.dma`; spectrum messages may carry
+    fewer than 4096 bins.

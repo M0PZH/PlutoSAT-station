@@ -250,7 +250,7 @@ pub fn db10_u32(x: u32) -> f32 {
     let e = ((b >> 23) as i32 - 127) as f32;
     let t = f32::from_bits((b & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
     let p = ((((C[4] * t + C[3]) * t + C[2]) * t + C[1]) * t + C[0]) * t;
-    3.010_299_9 * (e + p)
+    10.0 * std::f32::consts::LOG10_2 * (e + p)
 }
 
 /// dB of the result words: `10 log10(x k)` (0: -200 dB).
