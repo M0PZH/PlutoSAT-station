@@ -29,7 +29,7 @@
 //! Pure logic on a caller-supplied clock: the slot thread feeds it
 //! observations, it answers with the hypothesis to load.
 
-use plutosat_dsp::dvbs2::rx::PlsDecode;
+use plutosat_dsp::dvbs2::rx::{PlsDecode, PLS_CODE_MASK, PLS_CONF, PLS_VALID};
 use plutosat_dsp::modcod::{plframe_symbols, Modcod};
 use serde::{Deserialize, Serialize};
 
@@ -134,6 +134,43 @@ pub struct Obs {
     /// decode that completes or continues `pls_count` equal confident
     /// decodes of data headers in a row).
     pub pls: Option<PlsDecode>,
+}
+
+/// The scan's PLS detections: `count` equal confident decodes of data
+/// headers in a row. Feed it PLS_DATA readings; it counts new decodes only
+/// (by the COUNT field).
+#[derive(Debug, Clone, Copy)]
+pub struct PlsRun {
+    count: u32,
+    n0: u16,
+    n: u32,
+    code: u32,
+}
+
+impl PlsRun {
+    /// Start with the current PLS_DATA value (decodes before it are old).
+    pub fn new(count: u32, pls_data: u32) -> PlsRun {
+        PlsRun { count: count.max(1), n0: (pls_data >> 16) as u16, n: 0, code: 0 }
+    }
+
+    /// A PLS_DATA reading: the decoded code when it brings a new decode
+    /// that completes (or continues) `count` equal decodes in a row.
+    pub fn update(&mut self, pls_data: u32) -> Option<PlsDecode> {
+        let n = (pls_data >> 16) as u16;
+        if n == self.n0 {
+            return None;
+        }
+        self.n0 = n;
+        let c = pls_data & PLS_CODE_MASK;
+        self.n = if self.n > 0 && c == self.code { self.n + 1 } else { 1 };
+        self.code = c;
+        (self.n >= self.count).then(|| PlsDecode::from_reg(self.code | PLS_VALID | PLS_CONF | (n as u32) << 16))
+    }
+
+    /// Equal decodes in a row so far.
+    pub fn run(&self) -> u32 {
+        self.n
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -598,6 +635,26 @@ mod tests {
         let mut s = s;
         let o = Obs { fs_locked: true, pls: Some(code_of(Hyp { modcod: m("qpsk9/10"), pilots: true })), ..Default::default() };
         assert_eq!(s.update(0.01, o), None);
+    }
+
+    #[test]
+    fn pls_run() {
+        use plutosat_dsp::dvbs2::rx::PLS_PILOTS;
+        let w = |code: u32, n: u32| code | PLS_VALID | PLS_CONF | n << 16;
+        let mut d = PlsRun::new(3, w(7, 5));
+        assert_eq!(d.update(w(7, 5)), None, "old decode");
+        assert_eq!(d.update(w(7, 6)), None);
+        assert_eq!(d.update(w(7, 6)), None, "no new decode");
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 7)), None, "another code starts a new run");
+        assert_eq!(d.run(), 1);
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 8)), None);
+        let r = d.update(w(7 | PLS_PILOTS, 9)).unwrap();
+        assert_eq!((r.modcod, r.pilots, r.short, r.name(), r.qpsk()), (7, true, false, "qpsk3/4", Modcod::from_modcod(7)));
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 9)), None, "only on new decodes");
+        assert!(d.update(w(7 | PLS_PILOTS, 10)).is_some());
+        // the count wraps
+        let mut d = PlsRun::new(1, w(1, 0xFFFF));
+        assert_eq!(d.update(w(13, 0)).unwrap().qpsk(), None, "8psk2/3");
     }
 
     #[test]

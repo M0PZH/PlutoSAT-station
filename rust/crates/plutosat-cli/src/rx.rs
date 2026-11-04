@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use plutosat_dsp::dvbs2::rx::{
-    status_line, AdcRate, BerMeter, FrameTracker, PacketHeader, PlsDecode, PlsDetector, PlsRegs, PlsStatus, RxParams, RxSetup, RxStatus,
+    status_line, AdcRate, BerMeter, FrameTracker, PacketHeader, PlsAction, PlsDetector, PlsRegs, PlsStatus, RxParams, RxSetup, RxStatus,
     StatusRegs, FS_STATES, VERSION_PLS,
 };
 use plutosat_dsp::modcod::Modcod;
@@ -81,11 +81,11 @@ pub struct RxArgs {
     /// print the filter coefficients and exit
     #[arg(long = "dump-coefs")]
     pub dump_coefs: bool,
-    /// detect the MODCOD and pilots from the PLHEADERs (any -m/-p will do;
-    /// the frame sync needs the right pilots or dummy frames): print them
-    /// (stdout: "MODCOD name pilots short offset_hz") and exit 0 after
-    /// --detect-count equal decodes of data headers, exit 1 after
-    /// --detect-timeout (core >= 1.2)
+    /// detect the MODCOD and pilots from the PLHEADERs: start with -m/-p,
+    /// reconfigure to what the decodes say (or the other pilots after 10
+    /// frames without), print them (stdout: "MODCOD name pilots short
+    /// offset_hz") and exit 0 after --detect-count equal decodes of the
+    /// configured one, exit 1 after --detect-timeout (core >= 1.2)
     #[arg(long)]
     pub detect: bool,
     /// equal decodes in a row
@@ -267,31 +267,50 @@ impl Rx {
         }
     }
 
-    /// `--detect` (dvbs2-rx's detect()): wait for `count` equal confident
-    /// PLS decodes of data headers in a row; print them on stdout
+    /// Configure the core to another MODCOD / pilots (MODCOD register, soft
+    /// reset; dvbs2-rx's configure()).
+    fn configure(&self, modcod: Modcod, pilots: bool) {
+        let d = &self.dev;
+        d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
+        sleep_s(10e-6);
+        d.wr(reg::MODCOD, modcod.modcod() | (pilots as u32) << 8);
+        d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
+        sleep_s(10e-6);
+        d.wr(reg::CTRL, reg::ctrl::ENABLE.val(1));
+    }
+
+    /// `--detect` (dvbs2-rx's detect(), [`PlsDetector`]): start with -m/-p,
+    /// reconfigure the core to what the PLS decodes say (or the other pilots
+    /// after 10 frames without a decode of the configured code), stop after
+    /// `count` equal decodes of the configured code; print it on stdout
     /// ("MODCOD name pilots short offset_hz"). Exit code 1 on a timeout.
     pub fn detect(&self, count: u32, timeout: f64) -> Res<()> {
         let d = &self.dev;
-        let p0 = d.rd(reg::PLS_DATA);
-        let mut det = PlsDetector::new(count, p0);
-        let mut n0 = p0 >> 16;
+        let (m0, p0) = (self.params.modcod, self.params.pilots);
         let t0 = now();
-        eprintln!("plutosat rx: detecting ({count} equal PLS decodes, {timeout:.0} s)");
+        let mut det = PlsDetector::new(count, self.setup.sym_rate, timeout, m0, p0, d.rd(reg::PLS_DATA), 0.0);
+        let pil = |p: bool| if p { " pilots" } else { "" };
+        eprintln!("plutosat rx: detecting ({count} equal PLS decodes, {timeout:.0} s), {m0}{}", pil(p0));
         let mut found = None;
         while !stop::stopped() {
-            let p = d.rd(reg::PLS_DATA);
-            let r = det.update(p);
-            if p >> 16 != n0 {
-                n0 = p >> 16;
-                let c = PlsDecode::from_reg(p);
-                eprintln!("PLS {}{}{} ({})", c.name(), if c.pilots { " pilots" } else { "" }, if c.short { " short" } else { "" }, det.run());
+            let s = det.update(d.rd(reg::PLS_DATA), now() - t0);
+            if let Some((c, n)) = s.decode {
+                eprintln!("PLS {}{}{} ({n})", c.name(), pil(c.pilots), if c.short { " short" } else { "" });
             }
-            if r.is_some() {
-                found = r;
-                break;
-            }
-            if now() - t0 > timeout {
-                break;
+            match s.action {
+                Some(PlsAction::Detected(c)) => {
+                    found = Some(c);
+                    break;
+                }
+                Some(PlsAction::Timeout) => break,
+                Some(PlsAction::Configure { modcod, pilots }) => {
+                    eprintln!("plutosat rx: trying {modcod}{}", pil(pilots));
+                    self.configure(modcod, pilots);
+                    if det.configured(d.rd(reg::PLS_DATA), now() - t0).is_some() {
+                        break;
+                    }
+                }
+                None => {}
             }
             sleep_s(2e-3);
         }
@@ -299,7 +318,10 @@ impl Rx {
             return Err(CliError {
                 code: 1,
                 msg: format!(
-                    "no MODCOD detected (fs {}, {} PLS decodes, {} confident data decodes)",
+                    "no MODCOD detected ({} configurations, now {}{}: fs {}, {} PLS decodes, {} confident data decodes)",
+                    det.configurations(),
+                    det.modcod(),
+                    pil(det.pilots()),
                     FS_STATES[(d.rd(reg::FS_STATE) & 3) as usize],
                     d.rd(reg::PLS_LAST) >> 16,
                     d.rd(reg::PLS_DATA) >> 16
@@ -313,11 +335,12 @@ impl Rx {
         // it, else the decoder's hypothesis (if confident)
         let off = self.params.offset_hz + pls.signal_freq_hz(st.freq_hz).unwrap_or(0.0);
         eprintln!(
-            "plutosat rx: detected {}{}{}, signal at {:+.0} Hz from the LO",
+            "plutosat rx: detected {}{}{}, signal at {:+.0} Hz from the LO ({:.1} s)",
             code.name(),
-            if code.pilots { " pilots" } else { "" },
+            pil(code.pilots),
             if code.short { " short frames (not supported)" } else { "" },
-            off
+            off,
+            now() - t0
         );
         println!("{} {} {} {} {:.0}", code.modcod, code.name(), code.pilots as u32, code.short as u32, off);
         Ok(())

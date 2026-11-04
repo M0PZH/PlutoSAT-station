@@ -6,7 +6,7 @@
 //! on every poll for the scan's detections.
 
 use super::driver::{qpsk_mer_db, RxHw, PKT_BYTES};
-use super::scan::{frame_s, Hyp, Obs, Phase, Scanner};
+use super::scan::{frame_s, Hyp, Obs, Phase, PlsRun, Scanner};
 use super::tspath::{TsPath, UdpOut};
 use crate::config::{ModcodSel, RxConfig, UdpCfg};
 use crate::hub::{Hub, Stream};
@@ -15,7 +15,7 @@ use crate::util::{num, round, unix_time, unix_us};
 use axum::body::Bytes;
 use axum::extract::ws::Message;
 use plutosat_dsp::dvbs2::rx::{
-    BerMeter, FrameTracker, PacketHeader, PacketResult, PlsDecode, PlsDetector, PlsStatus, RxSetup, RxStatus, StatusRegs,
+    BerMeter, FrameTracker, PacketHeader, PacketResult, PlsDecode, PlsStatus, RxSetup, RxStatus, StatusRegs,
     PLS_NAMES,
 };
 use plutosat_dsp::modcod::Modcod;
@@ -346,7 +346,7 @@ struct Run {
     locked_at: Option<Instant>,
     scan_started: Instant,
     /// PLS detections for the scan (core >= 1.2, scan.pls).
-    pls_det: Option<PlsDetector>,
+    pls_det: Option<PlsRun>,
     pls_found: Option<PlsDecode>,
     pls_unsupported: Option<String>,
 }
@@ -445,7 +445,7 @@ impl Run {
         // detections count decodes of this run of the core only
         self.pls_found = None;
         self.pls_det = match (&self.scanner, self.hw.pls_data()) {
-            (Some(sc), Some(v)) if sc.uses_pls() => Some(PlsDetector::new(sc.pls_count(), v)),
+            (Some(sc), Some(v)) if sc.uses_pls() => Some(PlsRun::new(sc.pls_count(), v)),
             _ => None,
         };
         self.hyp = h;

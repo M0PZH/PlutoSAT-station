@@ -857,41 +857,182 @@ impl PlsStatus {
     }
 }
 
-/// `dvbs2-rx --detect`: `count` equal confident decodes of data headers in
-/// a row. Feed it PLS_DATA readings; it counts new decodes only (by the
-/// COUNT field).
-#[derive(Debug, Clone, Copy)]
+/// What [`PlsDetector`] asks its caller to do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlsAction {
+    /// Configure the core to this MODCOD / pilots (MODCOD register, soft
+    /// reset), then call [`PlsDetector::configured`].
+    Configure { modcod: Modcod, pilots: bool },
+    /// Detected: [`PlsDetector::run`] equal decodes of this code (the
+    /// configured one, or a code this receiver cannot demodulate).
+    Detected(PlsDecode),
+    /// The timeout passed without a detection.
+    Timeout,
+}
+
+/// One [`PlsDetector::update`]: the new decode, if any, with its run
+/// (equal decodes of the configured code, else equal decodes in a row; the
+/// number `dvbs2-rx --detect` prints after "PLS ..."), and the action.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlsStep {
+    pub decode: Option<(PlsDecode, u32)>,
+    pub action: Option<PlsAction>,
+}
+
+/// The rule of `dvbs2-rx --detect` (dvbs2/sw/dvbs2_rx.c detect()). The
+/// PLS decoder decodes every header the frame sync tags, but the frame sync
+/// needs the right pilots (they set the frame length, and its correlation
+/// with the other pilots' headers is weak); with them it finds the headers
+/// of any QPSK MODCOD, with the wrong ones it tags symbols that are not
+/// headers, whose decodes can look confident. So the core is configured to
+/// a hypothesis and then to what the decodes say:
+///  - a confident decode of a QPSK normal-frame code other than the
+///    configured MODCOD / pilots (the first one since the core was
+///    configured, or the same one twice in a row): configure the core to it;
+///  - `count` equal decodes of the configured code in a row: detected;
+///  - no decode of the configured code for the dwell (10 frames, at least
+///    0.5 s): the other pilots;
+///  - a code the receiver cannot demodulate (8PSK.., short frames): detected
+///    after 2 x `count` equal decodes in a row.
+///
+/// Feed it PLS_DATA readings with the time (seconds, any origin); it counts
+/// new decodes only (by the COUNT field).
+#[derive(Debug, Clone)]
 pub struct PlsDetector {
     count: u32,
+    dwell_s: f64,
+    timeout_s: f64,
+    modcod: Modcod,
+    pilots: bool,
     n0: u16,
+    /// The previous decode's code bits (0xFFFF: none since configured).
+    last: u32,
+    /// Equal decodes of the configured code in a row.
     n: u32,
-    code: u32,
+    /// Equal decodes in a row.
+    rep: u32,
+    /// A decode of the configured code since configured.
+    matched: bool,
+    t0: f64,
+    /// Configured / last decode of the configured code.
+    tc: f64,
+    configs: u32,
+    /// The pending configuration came from a decode (the timeout is checked
+    /// right after it, as detect() does).
+    by_decode: bool,
 }
 
 impl PlsDetector {
-    /// Start with the current PLS_DATA value (decodes before it are old).
-    pub fn new(count: u32, pls_data: u32) -> PlsDetector {
-        PlsDetector { count: count.max(1), n0: (pls_data >> 16) as u16, n: 0, code: 0 }
+    /// Time without a decode of the configured code before the other
+    /// pilots are tried: 10 frames with pilots, at least 0.5 s.
+    pub fn dwell_s(sym_rate: f64) -> f64 {
+        (10.0 * 33282.0 / sym_rate).max(0.5)
     }
 
-    /// A PLS_DATA reading: the decoded code when it brings a new decode
-    /// that completes (or continues) `count` equal decodes in a row; None
-    /// without a new decode.
-    pub fn update(&mut self, pls_data: u32) -> Option<PlsDecode> {
-        let n = (pls_data >> 16) as u16;
-        if n == self.n0 {
-            return None;
+    /// Start at time `t` with the core configured to `modcod` / `pilots`
+    /// and the current PLS_DATA value (decodes before it are old).
+    /// `timeout_s`: f64::INFINITY for none.
+    pub fn new(count: u32, sym_rate: f64, timeout_s: f64, modcod: Modcod, pilots: bool, pls_data: u32, t: f64) -> PlsDetector {
+        PlsDetector {
+            count: count.max(1),
+            dwell_s: Self::dwell_s(sym_rate),
+            timeout_s,
+            modcod,
+            pilots,
+            n0: (pls_data >> 16) as u16,
+            last: 0xFFFF,
+            n: 0,
+            rep: 0,
+            matched: false,
+            t0: t,
+            tc: t,
+            configs: 1,
+            by_decode: false,
         }
-        self.n0 = n;
-        let c = pls_data & PLS_CODE_MASK;
-        self.n = if self.n > 0 && c == self.code { self.n + 1 } else { 1 };
-        self.code = c;
-        (self.n >= self.count).then(|| PlsDecode::from_reg(self.code | PLS_VALID | PLS_CONF | (n as u32) << 16))
     }
 
-    /// Equal decodes in a row so far.
+    /// The configuration the detector wants in the core (the last
+    /// [`PlsAction::Configure`]).
+    pub fn modcod(&self) -> Modcod {
+        self.modcod
+    }
+
+    pub fn pilots(&self) -> bool {
+        self.pilots
+    }
+
+    /// Configurations so far, the first one included.
+    pub fn configurations(&self) -> u32 {
+        self.configs
+    }
+
+    /// Equal decodes in a row of the detected code (after
+    /// [`PlsAction::Detected`]), or of the configured one.
     pub fn run(&self) -> u32 {
         self.n
+    }
+
+    fn configure(&mut self, modcod: Modcod, pilots: bool, by_decode: bool) -> PlsAction {
+        self.modcod = modcod;
+        self.pilots = pilots;
+        self.by_decode = by_decode;
+        PlsAction::Configure { modcod, pilots }
+    }
+
+    /// The caller has loaded the last [`PlsAction::Configure`]; `pls_data`
+    /// and `t` read after that. Some(Timeout) when the timeout has passed
+    /// (checked after a configuration that a decode asked for, as detect()
+    /// does).
+    pub fn configured(&mut self, pls_data: u32, t: f64) -> Option<PlsAction> {
+        self.n0 = (pls_data >> 16) as u16;
+        self.n = 0;
+        self.rep = 0;
+        self.matched = false;
+        self.last = 0xFFFF;
+        self.tc = t;
+        self.configs += 1;
+        let by_decode = std::mem::take(&mut self.by_decode);
+        (by_decode && t - self.t0 > self.timeout_s).then_some(PlsAction::Timeout)
+    }
+
+    /// A PLS_DATA reading at time `t` (every few ms).
+    pub fn update(&mut self, pls_data: u32, t: f64) -> PlsStep {
+        let mut step = PlsStep::default();
+        let nd = (pls_data >> 16) as u16;
+        if nd != self.n0 {
+            self.n0 = nd;
+            let c = pls_data & PLS_CODE_MASK;
+            let (mc, pc, sh) = (c & 31, c & PLS_PILOTS != 0, c & PLS_SHORT != 0);
+            self.rep = if c == self.last { self.rep + 1 } else { 1 };
+            self.last = c;
+            let cfg = mc == self.modcod.modcod() && pc == self.pilots && !sh;
+            self.n = if cfg { self.n + 1 } else { 0 };
+            let d = PlsDecode::from_reg(c | PLS_VALID | PLS_CONF | (nd as u32) << 16);
+            step.decode = Some((d, if cfg { self.n } else { self.rep }));
+            if cfg {
+                self.matched = true;
+                self.tc = t;
+                if self.n >= self.count {
+                    step.action = Some(PlsAction::Detected(d));
+                    return step;
+                }
+            } else if let (Some(m), false) = (Modcod::from_modcod(mc), sh) {
+                if !self.matched || self.rep >= 2 {
+                    step.action = Some(self.configure(m, pc, true));
+                    return step;
+                }
+            } else if mc < 29 && self.rep >= 2 * self.count {
+                self.n = self.rep;
+                step.action = Some(PlsAction::Detected(d));
+                return step;
+            }
+        }
+        if t - self.t0 > self.timeout_s {
+            step.action = Some(PlsAction::Timeout);
+        } else if t - self.tc > self.dwell_s {
+            step.action = Some(self.configure(self.modcod, !self.pilots, false));
+        }
+        step
     }
 }
 
@@ -1040,22 +1181,84 @@ mod tests {
     #[test]
     fn pls_detector() {
         let w = |code: u32, n: u32| code | PLS_VALID | PLS_CONF | n << 16;
-        let mut d = PlsDetector::new(3, w(7, 5));
-        assert_eq!(d.update(w(7, 5)), None, "old decode");
-        assert_eq!(d.update(w(7, 6)), None);
-        assert_eq!(d.update(w(7, 6)), None, "no new decode");
-        assert_eq!(d.update(w(7 | PLS_PILOTS, 7)), None, "another code starts a new run");
-        assert_eq!(d.run(), 1);
-        assert_eq!(d.update(w(7 | PLS_PILOTS, 8)), None);
-        let r = d.update(w(7 | PLS_PILOTS, 9)).unwrap();
-        assert_eq!((r.modcod, r.pilots, r.short, r.name(), r.qpsk()), (7, true, false, "qpsk3/4", Modcod::from_modcod(7)));
-        assert_eq!(d.update(w(7 | PLS_PILOTS, 9)), None, "only on new decodes");
-        assert!(d.update(w(7 | PLS_PILOTS, 10)).is_some());
-        // the count wraps
-        let mut d = PlsDetector::new(1, w(1, 0xFFFF));
-        assert_eq!(d.update(w(13, 0)).unwrap().qpsk(), None, "8psk2/3");
-        assert_eq!(PlsDecode::from_reg(w(13, 0)).name(), "8psk2/3");
-        assert_eq!(PlsDecode::from_reg(w(4 | PLS_SHORT, 0)).qpsk(), None, "short frames");
+        let q = |s: &str| s.parse::<Modcod>().unwrap();
+        let cfg = |m: &str, p: bool| Some(PlsAction::Configure { modcod: q(m), pilots: p });
+        // 1 MS/s: dwell 0.5 s; started with qpsk1/2, no pilots
+        let mut d = PlsDetector::new(3, 1e6, 30.0, q("qpsk1/2"), false, w(4, 5), 0.0);
+        assert_eq!(d.update(w(4, 5), 0.01), PlsStep::default(), "old decode");
+        // a decode of another QPSK code, the first since configured: configure
+        let s = d.update(w(7 | PLS_PILOTS, 6), 0.02);
+        assert_eq!(s.decode.unwrap().0.name(), "qpsk3/4");
+        assert_eq!(s.decode.unwrap().1, 1);
+        assert_eq!(s.action, cfg("qpsk3/4", true));
+        assert_eq!((d.modcod(), d.pilots()), (q("qpsk3/4"), true));
+        assert_eq!(d.configured(w(7 | PLS_PILOTS, 6), 0.03), None);
+        assert_eq!(d.configurations(), 2);
+        // two decodes of the configured code, then another one: no
+        // reconfiguration on a single decode after a match
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 7), 0.10).decode.unwrap().1, 1);
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 8), 0.13).decode.unwrap().1, 2);
+        let s = d.update(w(5, 9), 0.16);
+        assert_eq!((s.decode.unwrap().1, s.action), (1, None));
+        assert_eq!(d.run(), 0, "the configured code's run starts over");
+        // the configured code again: 1, 2, 3 -> detected
+        for (k, n) in [(10, 1), (11, 2)] {
+            assert_eq!(d.update(w(7 | PLS_PILOTS, k), 0.2 + k as f64 * 0.03).action, None);
+            assert_eq!(d.run(), n);
+        }
+        let s = d.update(w(7 | PLS_PILOTS, 12), 0.6);
+        let Some(PlsAction::Detected(c)) = s.action else { panic!("{s:?}") };
+        assert_eq!((c.name(), c.pilots, c.short, c.qpsk()), ("qpsk3/4", true, false, Some(q("qpsk3/4"))));
+        assert_eq!(d.run(), 3);
+
+        // after a match, the same other code twice in a row: configure
+        let mut d = PlsDetector::new(3, 1e6, 30.0, q("qpsk1/2"), true, w(0, 0), 0.0);
+        assert_eq!(d.update(w(4 | PLS_PILOTS, 1), 0.1).action, None);
+        assert_eq!(d.update(w(9, 2), 0.2).action, None);
+        assert_eq!(d.update(w(9, 3), 0.3).action, cfg("qpsk5/6", false));
+        assert_eq!(d.configured(w(9, 3), 0.3), None);
+        // the dwell (0.5 s, from the configuration) without a decode of the
+        // configured code: the other pilots; a decode of another code (not
+        // QPSK) does not restart it
+        assert_eq!(d.update(w(13, 4), 0.6).action, None);
+        assert_eq!(d.update(w(9, 4), 0.8).action, None);
+        assert_eq!(d.update(w(9, 4), 0.81).action, cfg("qpsk5/6", true));
+        d.configured(w(9, 4), 0.81);
+        // a decode of the configured code restarts the dwell
+        assert_eq!(d.update(w(9 | PLS_PILOTS, 5), 1.2).action, None);
+        assert_eq!(d.update(w(9 | PLS_PILOTS, 5), 1.7).action, None);
+        assert_eq!(d.update(w(9 | PLS_PILOTS, 5), 1.71).action, cfg("qpsk5/6", false));
+        d.configured(w(9 | PLS_PILOTS, 5), 1.71);
+
+        // codes this receiver cannot demodulate: 2 x count equal decodes;
+        // short QPSK frames are one of them; reserved codes never
+        let mut d = PlsDetector::new(2, 1e6, 30.0, q("qpsk1/2"), false, w(0, 0xFFFE), 0.0);
+        for k in 0..3u32 {
+            assert_eq!(d.update(w(7 | PLS_SHORT, 0xFFFF_u32.wrapping_add(k) & 0xFFFF), 0.01 * k as f64).action, None, "{k}");
+        }
+        let Some(PlsAction::Detected(c)) = d.update(w(7 | PLS_SHORT, 2), 0.04).action else { panic!() };
+        assert_eq!((c.name(), c.short, c.qpsk(), d.run()), ("qpsk3/4", true, None, 4));
+        let mut d = PlsDetector::new(1, 1e6, 30.0, q("qpsk1/2"), false, w(0, 0), 0.0);
+        assert_eq!(d.update(w(13, 1), 0.01).action, None);
+        let Some(PlsAction::Detected(c)) = d.update(w(13, 2), 0.02).action else { panic!() };
+        assert_eq!((c.name(), c.qpsk()), ("8psk2/3", None));
+        for k in 3..10 {
+            assert_eq!(d.update(w(30, k), 0.01 * k as f64).action, None, "reserved30");
+        }
+
+        // the timeout; also right after a configuration a decode asked for
+        let mut d = PlsDetector::new(3, 33e3, 2.0, q("qpsk1/2"), false, w(0, 0), 0.0);
+        assert_eq!(PlsDetector::dwell_s(33e3), 10.0 * 33282.0 / 33e3);
+        assert_eq!(d.update(w(0, 0), 2.0).action, None);
+        assert_eq!(d.update(w(0, 0), 2.001).action, Some(PlsAction::Timeout));
+        let mut d = PlsDetector::new(3, 33e3, 2.0, q("qpsk1/2"), false, w(0, 0), 0.0);
+        assert_eq!(d.update(w(1, 1), 1.999).action, cfg("qpsk1/4", false));
+        assert_eq!(d.configured(w(1, 1), 2.001), Some(PlsAction::Timeout));
+        // ... but not after a pilots flip (detect() checks before it)
+        let mut d = PlsDetector::new(3, 1e6, 0.6, q("qpsk1/2"), false, w(0, 0), 0.0);
+        assert_eq!(d.update(w(0, 0), 0.55).action, cfg("qpsk1/2", true));
+        assert_eq!(d.configured(w(0, 0), 0.65), None);
+        assert_eq!(d.update(w(0, 0), 0.65).action, Some(PlsAction::Timeout));
     }
 
     #[test]

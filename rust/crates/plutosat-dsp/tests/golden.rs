@@ -596,6 +596,241 @@ int main(void)
     eprintln!("dvbs2-rx status line: {} lines identical ({n_pls} with PLS)", expect.len());
 }
 
+/// dvbs2-rx's detect() against [`rx::PlsDetector`]: the C function runs on
+/// a fake register file and clock. At each of its sleeps the harness asks
+/// the test (stdout "S" for the 2 ms poll sleep, "R <MODCOD register>" for
+/// the 10 us sleeps after a soft reset) and reads back the time that passes
+/// beyond the sleep and the new PLS_DATA value. The test plays the core (a
+/// random channel that reacts to the configuration) for both and checks
+/// that the C rule and the detector take the same steps at the same
+/// readings: the reconfigurations, the decode log, the result or timeout.
+#[test]
+fn pls_detect_vs_dvbs2_rx_c() {
+    use rx::{PlsAction, PlsDetector, PLS_CONF, PLS_PILOTS, PLS_SHORT, PLS_VALID};
+    use std::io::{BufRead, BufReader};
+    let Some(root) = fw_root() else { return skip("repo") };
+    let sw = root.join("dvbs2/sw");
+    let text = std::fs::read_to_string(sw.join("dvbs2_rx.c")).unwrap();
+    if !text.contains("static void configure(int modcod, int pilots)") {
+        return skip("dvbs2_rx.c without the reconfiguring --detect (9af0ee8)");
+    }
+    let src = write_tmp(
+        "rx_detect_harness.c",
+        &format!(
+            r#"#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+static long long sim_ns = 1000000000000LL;
+static int fake_usleep(unsigned us);
+static int fake_clock(clockid_t c, struct timespec *ts)
+{{
+	(void)c;
+	ts->tv_sec = sim_ns / 1000000000;
+	ts->tv_nsec = sim_ns % 1000000000;
+	return 0;
+}}
+#define usleep(us) fake_usleep(us)
+#define clock_gettime(c, t) fake_clock(c, t)
+#define main dvbs2_rx_main
+#include "{}/dvbs2_rx.c"
+#undef main
+static uint32_t fake[0x100 / 4];
+static int fake_usleep(unsigned us)
+{{
+	long long extra;
+	unsigned v;
+	sim_ns += us * 1000LL;
+	if (us == 10 && fake[R_CTRL / 4] == CTRL_RESET)
+		printf("R %u\n", fake[R_MODCOD / 4]);
+	else if (us == 2000)
+		printf("S\n");
+	else
+		return 0;
+	fflush(stdout);
+	if (scanf("%lld %u", &extra, &v) != 2)
+		exit(3);
+	sim_ns += extra;
+	fake[R_PLS_DATA / 4] = v;
+	return 0;
+}}
+/* argv: sym_rate modcod pilots count timeout pls_data start_ns */
+int main(int argc, char **argv)
+{{
+	if (argc != 8)
+		return 2;
+	regs = fake;
+	int modcod = atoi(argv[2]), pilots = atoi(argv[3]);
+	fake[R_MODCOD / 4] = (uint32_t)modcod | (uint32_t)pilots << 8;
+	fake[R_PLS_DATA / 4] = (uint32_t)strtoul(argv[6], NULL, 0);
+	sim_ns += atoll(argv[7]);
+	return detect(atof(argv[1]), 0.0, modcod, pilots, atoi(argv[4]), atof(argv[5]));
+}}
+"#,
+            sw.display()
+        ),
+    );
+    let Some(exe) = build("rx_detect_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[]) else {
+        return skip("detect harness");
+    };
+
+    /// The core as the PLS decoder sees the channel: a header decode per
+    /// frame after an acquisition of 3 frames; with the transmitter's
+    /// pilots mostly the transmitted code, with the wrong ones sometimes a
+    /// confident decode of something that is not a header (often the same
+    /// "ghost" code).
+    struct Chan {
+        truth: Option<u32>,
+        ghost: u32,
+        tf: f64,
+        reg: u32,
+        since: f64,
+        next: f64,
+        count: u16,
+        value: u32,
+    }
+    impl Chan {
+        fn reset(&mut self, reg: u32, t: f64) {
+            self.reg = reg;
+            self.since = t;
+            self.next = t + 3.0 * self.tf;
+        }
+        fn at(&mut self, t: f64, rng: &mut Rng) -> u32 {
+            while self.next <= t {
+                self.next += self.tf;
+                let right = self.truth.is_some_and(|c| (c ^ self.reg) & PLS_PILOTS == 0);
+                let r = rng.below(100);
+                let random = (1 + (rng.next() % 31) as u32) | (rng.next() as u32 & (PLS_PILOTS | PLS_SHORT));
+                let code = match (right, r) {
+                    (true, 0..=84) => self.truth,
+                    (true, 85..=91) | (false, 0..=24) => Some(self.ghost),
+                    (true, _) | (false, 25..=44) => Some(random),
+                    _ => None,
+                };
+                if let Some(c) = code {
+                    self.count = self.count.wrapping_add(1);
+                    self.value = c | PLS_VALID | PLS_CONF | (self.count as u32) << 16;
+                }
+            }
+            self.value
+        }
+    }
+
+    let mut rng = Rng(0x0DE7_EC70_5EED_0001);
+    let (mut n_qpsk, mut n_unsup, mut n_timeout, mut n_cfg, mut n_wrong) = (0, 0, 0, 0u32, 0);
+    for case in 0..600 {
+        let sr: f64 = [33e3, 125e3, 333333.0, 1e6, 2e6][rng.below(5) as usize];
+        let tf = 33282.0 / sr;
+        let count = 1 + rng.below(4) as u32;
+        let timeout = [0.2, 0.6, 1.5, 3.0, 6.0, 12.0][rng.below(6) as usize] * PlsDetector::dwell_s(sr);
+        let m0 = Modcod::from_index(rng.below(11) as usize).unwrap();
+        let p0 = rng.below(2) == 1;
+        let truth = match rng.below(10) {
+            0 => None,                                                   // no signal
+            1 => Some(13 | (rng.below(2) as u32) << 8),                  // 8psk2/3
+            2 => Some((1 + rng.below(11) as u32) | PLS_SHORT),           // short frames
+            _ => Some((1 + rng.below(11) as u32) | (rng.below(2) as u32) << 8),
+        };
+        let ghost = (1 + rng.below(31) as u32) | (rng.below(2) as u32) << 8;
+        let mut ch = Chan { truth, ghost, tf, reg: 0, since: 0.0, next: 0.0, count: rng.next() as u16, value: 0 };
+        ch.value = (rng.next() as u32 & 0x31F) | (ch.count as u32) << 16;
+        ch.reset(m0.modcod() | (p0 as u32) << 8, 0.0);
+        let start_ns = rng.below(1_000_000_000);
+        let cur0 = ch.value;
+        let errf = tmpdir().join("rx_detect_harness.err");
+        let mut child = Command::new(&exe)
+            .args([
+                format!("{sr}"),
+                m0.modcod().to_string(),
+                (p0 as u32).to_string(),
+                count.to_string(),
+                format!("{timeout}"),
+                cur0.to_string(),
+                start_ns.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&errf).unwrap())
+            .spawn()
+            .unwrap();
+        let mut to_c = child.stdin.take().unwrap();
+        let mut from_c = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        let mut next_line = |l: &mut String| {
+            l.clear();
+            from_c.read_line(l).unwrap();
+            l.trim_end().to_string()
+        };
+        let sec = |ns: i64| ns as f64 * 1e-9;
+        let mut t_ns: i64 = 0;
+        let mut cur = cur0;
+        let mut det = PlsDetector::new(count, sr, timeout, m0, p0, cur, 0.0);
+        let mut log = Vec::new();
+        let ctx = format!("case {case}: sr {sr} count {count} timeout {timeout} start {m0} {p0} truth {truth:?}");
+        let found = loop {
+            let s = det.update(cur, sec(t_ns));
+            if let Some((d, n)) = s.decode {
+                log.push(format!("PLS {}{}{} ({n})", d.name(), if d.pilots { " pilots" } else { "" }, if d.short { " short" } else { "" }));
+            }
+            match s.action {
+                Some(PlsAction::Detected(d)) => break Some(d),
+                Some(PlsAction::Timeout) => break None,
+                Some(PlsAction::Configure { modcod, pilots }) => {
+                    log.push(format!("dvbs2-rx: trying {}{}", modcod.name(), if pilots { " pilots" } else { "" }));
+                    n_cfg += 1;
+                    for reg in [ch.reg, modcod.modcod() | (pilots as u32) << 8] {
+                        assert_eq!(next_line(&mut line), format!("R {reg}"), "{ctx}");
+                        t_ns += 10_000;
+                        ch.reset(reg, sec(t_ns));
+                        cur = ch.at(sec(t_ns), &mut rng);
+                        writeln!(to_c, "0 {cur}").unwrap();
+                    }
+                    if det.configured(cur, sec(t_ns)) == Some(PlsAction::Timeout) {
+                        break None;
+                    }
+                }
+                None => {}
+            }
+            assert_eq!(next_line(&mut line), "S", "{ctx}");
+            // the poll sleep, longer by 0..0.8 ms of scheduling
+            let extra = rng.below(800_000) as i64;
+            t_ns += 2_000_000 + extra;
+            cur = ch.at(sec(t_ns), &mut rng);
+            writeln!(to_c, "{extra} {cur}").unwrap();
+        };
+        let result = next_line(&mut line);
+        drop(to_c);
+        let status = child.wait().unwrap();
+        let err = std::fs::read_to_string(&errf).unwrap();
+        let c_log: Vec<&str> = err.lines().filter(|l| l.starts_with("PLS ") || l.starts_with("dvbs2-rx: trying")).collect();
+        assert_eq!(c_log, log, "{ctx}");
+        match found {
+            Some(d) => {
+                assert_eq!(status.code(), Some(0), "{ctx}");
+                assert_eq!(result, format!("{} {} {} {} 0", d.modcod, d.name(), d.pilots as u32, d.short as u32), "{ctx}");
+                if d.qpsk().is_some() {
+                    n_qpsk += 1;
+                    n_wrong += (Some(d.code()) != truth) as u32;
+                } else {
+                    n_unsup += 1;
+                }
+            }
+            None => {
+                assert_eq!(status.code(), Some(1), "{ctx}: {result}");
+                assert_eq!(result, "", "{ctx}");
+                n_timeout += 1;
+            }
+        }
+    }
+    assert!(n_qpsk > 100 && n_unsup > 20 && n_timeout > 20 && n_cfg > 300, "{n_qpsk} {n_unsup} {n_timeout} {n_cfg}");
+    eprintln!(
+        "dvbs2-rx --detect: 600 runs identical ({n_qpsk} QPSK detections, {n_wrong} of them not the transmitted code, \
+         {n_unsup} unsupported, {n_timeout} timeouts, {n_cfg} reconfigurations)"
+    );
+}
+
 // ------------------------------------------------------------------ BBFRAME
 
 fn bb_tools() -> Option<(PathBuf, PathBuf)> {
