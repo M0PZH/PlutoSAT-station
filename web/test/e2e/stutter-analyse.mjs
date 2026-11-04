@@ -114,7 +114,9 @@ export function analyse(d, { freezeMs = 150, verbose = false } = {}) {
     const rg = rafGaps.filter((g) => g[0] + g[1] >= f.start && g[0] <= f.end).map((g) => `${r0(g[1])}ms@${r0(g[0] - f.start)}`);
     const late0 = counterAt(f.start - 1500, (s) => s.tx.mux.late_aus), late1 = counterAt(f.end + 500, (s) => s.tx.mux.late_aus);
     const bch0 = counterAt(f.start - 1500, (s) => s.rx.c.bch_failed), bch1 = counterAt(f.end + 300, (s) => s.rx.c.bch_failed);
+    const sk0 = counterAt(f.start - 2500, (s) => s.tx.uplink.video_dropped + s.tx.uplink.video_skipped), sk1 = counterAt(f.end, (s) => s.tx.uplink.video_dropped + s.tx.uplink.video_skipped);
     const tags = [];
+    if (sk1 - sk0 > 0) tags.push('uplink-drop');
     if (bch1 - bch0 > 0) tags.push('rx-frame-failure');
     if (late1 - late0 > 0) tags.push('mux-late');
     if (maxGap >= f.hold * 0.6) tags.push('arrival-gap');
@@ -126,7 +128,7 @@ export function analyse(d, { freezeMs = 150, verbose = false } = {}) {
     const key = tags.join('+') || 'none';
     causes[key] = (causes[key] ?? 0) + 1;
     if (verbose || freezes.length <= 40) {
-      say(`  freeze ${r0(f.hold)} ms at +${((f.start - t0) / 1000).toFixed(2)} s, content +${f.content}, latency ${f.latA} -> ${f.latB}; [${tags.join(' ')}] max arrival gap ${r0(maxGap)} ms @${r0(gapAt)}; ${kk.join(' ')}; late_aus +${late1 - late0}, bch +${bch1 - bch0}; ${lt.length ? `longtasks ${lt.join(' ')}; ` : ''}${rg.length ? `rAF gaps ${rg.join(' ')}; ` : ''}events ${e.slice(-8).join(' ')}`);
+      say(`  freeze ${r0(f.hold)} ms at +${((f.start - t0) / 1000).toFixed(2)} s, content +${f.content}, latency ${f.latA} -> ${f.latB}; [${tags.join(' ')}] max arrival gap ${r0(maxGap)} ms @${r0(gapAt)}; ${kk.join(' ')}; late_aus +${late1 - late0}, bch +${bch1 - bch0}, uplink dropped+skipped +${sk1 - sk0}; ${lt.length ? `longtasks ${lt.join(' ')}; ` : ''}${rg.length ? `rAF gaps ${rg.join(' ')}; ` : ''}events ${e.slice(-8).join(' ')}`);
     }
   }
   say(`freeze tags: ${JSON.stringify(causes)}`);
