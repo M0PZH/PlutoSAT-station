@@ -8,7 +8,7 @@ import { VideoPanel, Segmented } from 'hamui';
 import { Player } from '../../media/player.js';
 import { codecName } from '../../media/codecs.js';
 import { codeLayout, readCode, codeLatency, LatencyStats } from '../../tx/clockcode.js';
-import { rxForTx } from '../../tx/plan.js';
+import { rxForTx, rxPathIsLoopback } from '../../tx/plan.js';
 import { formatOffset } from '../../freq.js';
 import { el, showError } from '../util.js';
 
@@ -33,11 +33,12 @@ export default {
     const segEl = el('div', { class: 'ham-seg ham-seg-sm' });
     const seg = new Segmented(segEl, { label: 'Preview source', items: [{ value: 'tx0', label: 'Sent (tx0)' }, { value: 'rx0', label: 'Downlink (rx0)' }], value: tx.prefs.preview === 'rx0' ? 'rx0' : 'tx0' });
     const tune = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost', type: 'button', text: 'Tune rx0 to TX' });
-    // where rx0 finds the own signal: the daemon does not say whether the AD9363 loopback is on
+    // where rx0 finds the own signal: Auto follows the daemon's report of the AD9363 loopback
     const path = el('select', { class: 'ham-select ham-input-sm ps-tx-path', name: 'rxpath', 'aria-label': 'Downlink path for rx0' }, [
       ['auto', 'Auto'], ['loopback', 'Loopback'], ['qo100', 'Via QO-100']].map(([v, t]) => el('option', { value: v, text: t })));
     path.value = tx.prefs.rxPath ?? 'auto';
-    path.title = 'Auto: the loopback in --sim, else the QO-100 downlink (uplink + 8089.5 MHz). Loopback: AD9363 digital loopback (debugfs loopback = 1).';
+    const autoOpt = path.querySelector('option[value="auto"]');
+    path.title = 'Auto: as the station reports the AD9363 loopback (digital: at the TX offset; off: the QO-100 downlink, uplink + 8089.5 MHz). Loopback / Via QO-100: override.';
     path.addEventListener('change', () => tx.setPrefs({ rxPath: path.value }));
     const latEl = el('span', { class: 'ps-tx-lat ham-mono', title: 'Glass to screen: the test pattern\'s clock code read back from the shown frame' });
     bar.append(segEl, tune, path, el('span', { class: 'ham-spacer' }), latEl);
@@ -97,7 +98,7 @@ export default {
       const c = store.state.tx0?.config, r = store.state.radio;
       if (!c) return;
       const hw = store.state.info?.hardware;
-      const loopback = path.value === 'auto' ? hw === 'sim' : path.value === 'loopback';
+      const loopback = rxPathIsLoopback(path.value, { status: store.state.txStatus, radio: r, hardware: hw });
       const { loop, patch } = rxForTx(c, { hardware: hw, rxLoHz: r?.rx_lo_hz ?? 0, lnbLo: store.state.lnbLo, loopback });
       try {
         await station.configureSlot(0, patch, { start: true });
@@ -139,6 +140,8 @@ export default {
       tx.setLatency(which === 'tx0' ? 'preview' : 'downlink', sum);
       latEl.textContent = sum ? `glass → screen ${sum.median} ms (p90 ${sum.p90})` : tx.prefs.video === 'pattern' ? '' : 'latency: use the test pattern';
       tune.disabled = s.role !== 'admin' || !slot?.config;
+      const auto = rxPathIsLoopback('auto', { status: s.txStatus, radio: s.radio, hardware: s.info?.hardware }) ? 'loopback' : 'QO-100';
+      if (autoOpt.textContent !== `Auto (${auto})`) autoOpt.textContent = `Auto (${auto})`;
       vp.setStats([
         ['Video', `${st.video.codec ?? '—'} · ${(st.video.bitrate / 1e3).toFixed(0)} kbit/s · ${st.video.fps.toFixed(1)} fps`],
         ['Frames', `shown ${st.video.shown} · late ${st.video.late} · skipped ${st.video.skipped}`],
@@ -151,7 +154,7 @@ export default {
     }
     attach();
     const timer = setInterval(update, 500);
-    const offS = store.watch(['tx0', 'status0', 'rx0'], () => update());
+    const offS = store.watch(['tx0', 'status0', 'rx0', 'radio'], () => update());
     const levelTimer = setInterval(() => vp.setLevel(player?.level() ?? 0), 50);
     return {
       update(n) { vp.showStats(n.stats); },

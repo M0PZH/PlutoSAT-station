@@ -31,6 +31,11 @@ pub trait Radio: Send + Sync {
     fn tx_state(&self) -> Value {
         Value::Null
     }
+    /// The AD9363 BIST loopback (debugfs `loopback`, read only): 0 off,
+    /// 1 digital TX -> RX, 2 RX -> TX; None when it cannot be read.
+    fn loopback(&self) -> Option<u32> {
+        None
+    }
 
     /// Apply `new`; `old` (the settings in force) limits the writes to what
     /// changed (None: write everything that differs from the device).
@@ -38,6 +43,19 @@ pub trait Radio: Send + Sync {
     /// The state for the API (`cfg` fills in what the device cannot tell).
     fn state(&self, cfg: &RadioCfg) -> Value;
     fn kind(&self) -> &'static str;
+}
+
+/// The loopback for the API: "off", "digital" (rx0 receives the TX
+/// baseband: rx offset = tx offset), "rx_to_tx" (the receiver's data is
+/// sent), "mode N", or null (unknown).
+pub fn loopback_json(mode: Option<u32>) -> Value {
+    match mode {
+        None => Value::Null,
+        Some(0) => "off".into(),
+        Some(1) => "digital".into(),
+        Some(2) => "rx_to_tx".into(),
+        Some(n) => format!("mode {n}").into(),
+    }
 }
 
 fn gain_mode(s: &str) -> GainMode {
@@ -87,7 +105,12 @@ impl Radio for BoardRadio {
             "tx_lo_hz": ad.as_ref().and_then(|a| a.tx_lo().ok()),
             "atten_db": ad.as_ref().and_then(|a| a.tx_attenuation(0).ok()),
             "dac_rate_hz": ad.as_ref().and_then(|a| a.tx_sample_rate().ok()),
+            "loopback": loopback_json(ad.as_ref().and_then(|a| a.bist_loopback().ok())),
         })
+    }
+
+    fn loopback(&self) -> Option<u32> {
+        Ad9361::open().ok()?.bist_loopback().ok()
     }
 
     fn apply(&self, new: &RadioCfg, old: Option<&RadioCfg>) -> Result<(), String> {
@@ -132,6 +155,7 @@ impl Radio for BoardRadio {
             "gain_db": rd(&|a| a.rx_gain(0)).unwrap_or(cfg.gain_db),
             "rssi_db": rd(&|a| a.rssi(0)),
             "rssi1_db": rd(&|a| a.rssi(1)),
+            "loopback": loopback_json(ad.as_ref().and_then(|a| a.bist_loopback().ok())),
             "managed": cfg.manage,
             "lnb_lo_hz": cfg.lnb_lo_hz,
         })
@@ -142,11 +166,19 @@ impl Radio for BoardRadio {
     }
 }
 
-/// A radio that only remembers its settings.
-#[derive(Default)]
+/// A radio that only remembers its settings. Its loopback is "digital"
+/// (1): the simulated TX core feeds the simulated receiver as the AD9363's
+/// digital loopback would (rx0 at the TX offset).
 pub struct SimRadio {
     last: Mutex<Option<RadioCfg>>,
     pub tx: Mutex<Option<TxRf>>,
+    pub loopback: Mutex<Option<u32>>,
+}
+
+impl Default for SimRadio {
+    fn default() -> Self {
+        SimRadio { last: Mutex::new(None), tx: Mutex::new(None), loopback: Mutex::new(Some(1)) }
+    }
 }
 
 impl Radio for SimRadio {
@@ -164,7 +196,12 @@ impl Radio for SimRadio {
 
     fn tx_state(&self) -> Value {
         let t = self.tx.lock().unwrap().clone();
-        json!({"tx_lo_hz": t.as_ref().map(|t| t.lo_hz), "atten_db": t.as_ref().map(|t| t.atten_db), "dac_rate_hz": t.as_ref().map(|t| t.fs)})
+        json!({"tx_lo_hz": t.as_ref().map(|t| t.lo_hz), "atten_db": t.as_ref().map(|t| t.atten_db), "dac_rate_hz": t.as_ref().map(|t| t.fs),
+               "loopback": loopback_json(self.loopback())})
+    }
+
+    fn loopback(&self) -> Option<u32> {
+        *self.loopback.lock().unwrap()
     }
 
     fn apply(&self, new: &RadioCfg, _old: Option<&RadioCfg>) -> Result<(), String> {
@@ -176,11 +213,27 @@ impl Radio for SimRadio {
         json!({
             "rx_lo_hz": cfg.rx_lo_hz, "adc_rate_hz": cfg.adc_rate_hz, "rf_bandwidth_hz": cfg.rf_bandwidth_hz,
             "gain_mode": cfg.gain_mode, "gain_db": cfg.gain_db, "rssi_db": null, "rssi1_db": null, "managed": cfg.manage,
-            "lnb_lo_hz": cfg.lnb_lo_hz,
+            "loopback": loopback_json(self.loopback()), "lnb_lo_hz": cfg.lnb_lo_hz,
         })
     }
 
     fn kind(&self) -> &'static str {
         "sim"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_names() {
+        let names: Vec<Value> = [None, Some(0), Some(1), Some(2), Some(7)].into_iter().map(loopback_json).collect();
+        assert_eq!(names, [Value::Null, "off".into(), "digital".into(), "rx_to_tx".into(), "mode 7".into()]);
+        let r = SimRadio::default();
+        assert_eq!(r.state(&RadioCfg::default())["loopback"], "digital");
+        assert_eq!(r.tx_state()["loopback"], "digital");
+        *r.loopback.lock().unwrap() = Some(0);
+        assert_eq!(r.state(&RadioCfg::default())["loopback"], "off");
     }
 }

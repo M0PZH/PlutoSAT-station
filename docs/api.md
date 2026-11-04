@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.3)
+# plutosatd API (protocol version 1.4)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -30,7 +30,7 @@ the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
 TS at the channel capacity. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 3 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 4 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -147,6 +147,7 @@ Others are rejected with `400`.
   "gain_db": 40,                    // used (and settable) in manual mode; read back otherwise
   "rssi_db": 92.5,                  // read-only, may be null (rx0)
   "rssi1_db": 90.1,                 // read-only, may be null (rx1, the narrowband polarisation)
+  "loopback": "off",                // read-only: the AD9363 BIST loopback (debugfs loopback), below
   "lnb_lo_hz": 9750000000           // LNB LO: downlink (RF) = IF + lnb_lo_hz; only for display, one plan for all users
 }
 ```
@@ -156,6 +157,15 @@ The default RX LO is 744.5 MHz: the QO-100 wideband transponder
 (10489.5..10490.0 MHz, IF 739.5..740.0 MHz, -5.0..-4.5 MHz from the LO) are
 both in the 12 MS/s band. The gain mode and manual gain apply to both RX
 channels.
+
+`loopback` (protocol 1.4) tells where rx0 sees the own transmission
+(7.6): `"digital"` (debugfs `loopback` = 1: the AD9363 feeds the TX
+baseband to the receiver, rx0 at `offset_hz` = `tx.offset_hz`, no
+QO-100), `"off"` (0: the downlink via QO-100), `"rx_to_tx"` (2: the
+received data are transmitted), `"mode N"` for other values, `null` when
+it cannot be read. The daemon only reads it (it is set for tests, e.g.
+`plutosat selftest -L digital`, or by hand). `--sim` reports
+`"digital"`: the simulated TX core feeds the simulated receiver.
 
 `PUT` takes any subset of the writable fields and returns the new state.
 Changes are applied immediately and broadcast as a `radio` message.
@@ -1298,8 +1308,9 @@ downlink on `rx0` while transmitting.
 * **Arm** (`tx.arm` on `/ws/tx`): the configuration is checked, the core
   opened (`409` / `busy` when another process holds it). The reply
   `tx.armed` carries a `nonce` and a `summary` (carrier and TX LO
-  frequency, symbol rate, MODCOD, attenuation, callsign, timeouts) for the
-  front end to show. The connection that armed is the **controller**.
+  frequency, symbol rate, MODCOD, attenuation, callsign, timeouts, the
+  allowed band; 7.3) for the front end to show. The connection that armed
+  is the **controller**.
 * **On air** (`tx.on_air` with `"confirm": nonce`): the confirmation step;
   a wrong or missing nonce gives `not_confirmed`. The core starts, the
   configured attenuation is applied.
@@ -1438,13 +1449,29 @@ Client -> server (replies carry `request` = the request's type and
 ```json
 {"type": "tx.stream", "id": 1, "video": {"codec": "h265", "description": null},
                                "audio": {"codec": "opus", "sample_rate": 48000, "channels": 2, "description": null}}
-{"type": "tx.arm", "id": 2}                      // -> tx.armed {"nonce", "expires_in", "summary"}
+{"type": "tx.arm", "id": 2}                      // -> tx.armed {"nonce", "expires_in", "summary"} (below)
 {"type": "tx.on_air", "id": 3, "confirm": "<nonce>"}   // -> tx.ok {"state": "on_air"}
 {"type": "tx.heartbeat"}                         // every 0.5-1 s (no reply)
 {"type": "tx.release", "id": 4}                  // -> tx.ok {"state": "armed"}
 {"type": "tx.off", "id": 5}                      // -> tx.ok {"state": "off"}
 {"type": "ping", "id": 6}                        // -> pong (as /ws)
 ```
+
+The `tx.armed` reply (`expires_in` = `arm_timeout_s`; the countdown is
+`tx.status.arm_expires_in_s`):
+
+```json
+{"type": "tx.armed", "request": "tx.arm", "request_id": 2, "slot": 0, "nonce": "3f9a1c0e5b7d2a64", "expires_in": 120.0,
+ "summary": {"freq_hz": 2405500000, "tx_lo_hz": 2404250000, "offset_hz": 1250000, "sym_rate": 333333.333, "modcod": "qpsk2/3",
+             "pilots": false, "rolloff": 0.35, "atten_db": 30, "carrier_only": false, "callsign": "M0XYZ",
+             "timeout_s": 900, "heartbeat_s": 3, "occupied_hz": 450000,
+             "band_min_hz": 2401500000, "band_max_hz": 2409500000,   // the allowed band (1.4; GET /api/tx/0 limits)
+             "arm_timeout_s": 120}}                                   // 1.4
+```
+
+The whole signal, `freq_hz` +- `occupied_hz` / 2, lies within
+`band_min_hz` .. `band_max_hz` (the arm checks it); a front end shows the
+band and refuses the confirmation otherwise.
 
 * `tx.stream` declares the codecs (before arming, or by the controller;
   again when they change: a change of codec on air restarts the muxer).
@@ -1618,6 +1645,20 @@ the TX thread, an encoder above the target): raise `keyframe_frames` or
 encoder at the target, key frames of 4.6 average frames, every standard
 rate) it stays 0.
 
+**Very low rates and browser encoders.** At 33 kS/s the target video
+rate is about 17 kbit/s (66 kS/s: 50 kbit/s). That is below what browser
+encoders reach at the recommended 320x180, 8 fps: WebCodecs AV1 / H.264 /
+H.265 in realtime CBR mode have a floor of roughly 300-500 bytes per P
+frame (20-30 kbit/s at 8 fps) and overshoot a lower `bitrate`, so the
+mux queue fills and `tx.status.uplink.video_dropped` grows. A client then
+thins the frame rate: it encodes only every n-th captured frame (the key
+frame interval kept in time), so each frame gets n times the budget and
+the stream gets under the target. The web client does this itself: when
+its encoder stays above 1.25 x the target at its lowest bit rate setting
+for 3 s, it halves the frame rate (every 2nd, then every 4th frame; back
+after 6 s below half the target). A client with fixed settings can
+encode at a lower `fps` than `recommended.fps` (e.g. 4 fps at 33 kS/s).
+
 **The default video table** (`recommended`): the row whose capacity (at
 QPSK 2/3 and the row's exact rate) is the largest that fits the actual
 capacity, so another MODCOD picks the row of its capacity (2 MS/s at QPSK
@@ -1647,8 +1688,9 @@ controller:
   "freq_hz": 2405500000, "tx_lo_hz": 2404250000, "offset_hz": 1250000,
   "sym_rate": 1000000.0, "sym_rate_config": 1000000, "sps": {"total": 12, "rrc": 12, "cic": 1, "text": "12 x 1"},
   "modcod": "qpsk2/3", "pilots": false, "rolloff": 0.35, "gold": 0, "atten_db": 30,
-  "radio": {"tx_lo_hz": 2404250000, "atten_db": 30, "dac_rate_hz": 12000000},   // read back from the AD9363
-  "on_air_s": 12.4, "timeout_left_s": 887.6, "heartbeat_age_s": 0.31,
+  "loopback": "off",                                                        // the AD9363 loopback (section 2, /api/radio)
+  "radio": {"tx_lo_hz": 2404250000, "atten_db": 30, "dac_rate_hz": 12000000, "loopback": "off"},   // read back from the AD9363
+  "on_air_s": 12.4, "timeout_left_s": 887.6, "arm_expires_in_s": null, "heartbeat_age_s": 0.31,
   "frames": {"data": 380, "dummy": 1, "len_errors": 0, "hdr_errors": 0, "underruns": 0, "fifo_level": 32400,
              "fifo_frames": 1, "in_flight": 2, "built": 382, "rate": 30.8, "frame_ms": 32.49},
   "rates": {"ts_capacity_bps": 1322253, "ts_out_bps": 1322100, "ts_useful_bps": 1250000, "null_pct": 5.4,
@@ -1667,6 +1709,11 @@ controller:
 }
 ```
 
+* `arm_expires_in_s` (1.4): while armed, the seconds until the arm
+  timeout switches off (`arm_timeout_s` after arming or the last
+  release); null on air and off. `timeout_left_s` is the same for the
+  on-air limit (null when not on air). `loopback`: as `/api/radio` (also
+  in the 1 Hz status while off).
 * `frames`: the core's counters since it was (re)started: data and dummy
   PLFRAMEs, length / header errors, DAC underruns, the FECFRAME buffer
   level (symbols) and frames waiting, BBFRAMEs submitted but not yet on
@@ -1693,8 +1740,10 @@ controller:
 * **The downlink**: configure `rx0` to the transmission (same
   `sym_rate` value, MODCOD, `offset_hz` = where the downlink lands in the
   RX band) and start it; TX and RX run concurrently. On the board with the
-  AD9363 digital loopback (debugfs `loopback` = 1) the RX sees the TX
-  baseband: `rx0.offset_hz` = `tx.offset_hz`.
+  AD9363 digital loopback (debugfs `loopback` = 1, `tx.status.loopback` /
+  `/api/radio` `loopback` = `"digital"`) the RX sees the TX baseband:
+  `rx0.offset_hz` = `tx.offset_hz`; otherwise the downlink comes via
+  QO-100 (`rx0.offset_hz` = `freq_hz` + 8089.5 MHz - LNB LO - RX LO).
 * **The preview** (`tx0.video`, `tx0.audio`): the TS being sent,
   demultiplexed by the same code as a receive slot (the M3 AU path: kinds
   1 and 2 with source 128, the discontinuity and epoch rules, a
@@ -1849,3 +1898,19 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     `GET /api/spectrum` `readout` ("dma" / "axi-lite"), `fft_lens`,
     `sources[].bins`; config `spectrum.dma`; spectrum messages may carry
     fewer than 4096 bins.
+* v1.4 (2026-11-04), TX follow-ups. Additions only, but the TX plan's
+  numbers change:
+  * `/api/radio` and `tx.status` `loopback` (the AD9363 BIST loopback,
+    read only: "off" / "digital" / "rx_to_tx"; `--sim`: "digital"; 2,
+    7.5, 7.6); the web preview's Auto rx0 path follows it;
+  * `tx.armed` summary `band_min_hz`, `band_max_hz`, `arm_timeout_s`
+    (7.3); `tx.status` `arm_expires_in_s` (7.5);
+  * the TX muxer keeps PAT / PMT within 0.5 s and the SDT within 2 s at
+    every rate (TR 101 290): plan `mux.sdt_interval_ms`, `tx.status`
+    `mux.sdt_interval_ms`; `psi_bps` as the muxer sends (33 kS/s: video
+    target 19.4 -> 16.6 kbit/s; 7.4);
+  * the TX delay rule covers a key frame (`keyframe_frames`, default 5;
+    plan `mux.keyframe_ms`) and the PES ahead at the media share
+    (1 MS/s: 220 -> 364 ms); `late_aus` counted exactly by the muxer
+    (7.4);
+  * 7.4: browser encoders at very low symbol rates (frame-rate thinning);

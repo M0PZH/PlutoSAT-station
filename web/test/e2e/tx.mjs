@@ -193,6 +193,13 @@ try {
   const want = ['2405.5000 MHz', '10495.0000 MHz', '2404.5000 MHz', '333.33 kS/s', 'QPSK 2/3', '30 dB', '2401.500 .. 2409.500 MHz', 'M0TEST'];
   check('arm: summary shows frequency, LO, symbol rate, MODCOD, attenuation, band, callsign', want.every((w) => text.includes(w)), want.filter((w) => !text.includes(w)).join(', '));
   check('arm: armed, the attenuation at idle', await waitFor(a, () => window.plutosat.state.txStatus?.state === 'armed' && window.plutosat.state.txStatus?.atten_db > 80, null, 4000));
+  check('arm: the band comes with the tx.armed summary (1.4)', await a.evaluate(() => window.plutosat.state.txArm?.summary?.band_min_hz === 2401.5e6 && window.plutosat.state.txArm?.summary?.band_max_hz === 2409.5e6));
+  check('arm: the daemon counts the arm timeout down (tx.status arm_expires_in_s)', await waitFor(a, () => { const s = window.plutosat.state.txStatus; return s?.state === 'armed' && s.arm_expires_in_s > 0 && s.arm_expires_in_s <= 15; }, null, 4000));
+  {
+    const { shown, daemon } = await a.evaluate(() => ({ shown: document.querySelector('.ps-tx-expiry')?.textContent ?? '', daemon: window.plutosat.state.txStatus?.arm_expires_in_s }));
+    const n = +(/off in (\d+) s/.exec(shown)?.[1] ?? NaN);
+    check('arm: the dialog shows the daemon\'s countdown', Math.abs(n - Math.ceil(daemon)) <= 1, `${shown} / ${daemon}`);
+  }
   check('arm: Go on air disabled until confirmed', await a.$eval('.ps-tx-go', (b) => b.disabled));
   check('toolbar: TX ARMED', await a.$eval('.ps-onair', (e) => !e.hidden && /ARMED/.test(e.textContent)));
   await shot(a, 'desktop-tx-confirm');
@@ -216,7 +223,9 @@ try {
   await sleep(1000);
   await shot(a, 'desktop-tx-onair');
 
-  // rx0 tuned to the transmission (the sim loops TX into RX)
+  // rx0 tuned to the transmission (the sim loops TX into RX; it reports the loopback as "digital")
+  check('preview: Auto follows the reported loopback', await waitFor(a, () => window.plutosat.state.txStatus?.loopback === 'digital'
+    && document.querySelector('select[name=rxpath] option[value=auto]')?.textContent === 'Auto (loopback)', null, 4000));
   await a.click('.hd-card[data-type="tx-preview"] button:has-text("Tune rx0 to TX")');
   check('rx0 tuned to TX locks', await waitFor(a, () => window.plutosat.state.status0?.locked === true && window.plutosat.state.rx0?.config?.offset_hz === window.plutosat.state.tx0?.config?.offset_hz, null, 20000));
   check('downlink (rx0): video plays, clock read', await waitFor(a, () => (window.plutosat.state.txLatency?.downlink?.count ?? 0) > 20, null, 20000));

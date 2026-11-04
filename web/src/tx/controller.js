@@ -6,11 +6,12 @@
 //
 // Store keys:
 //   tx0          the slot object (GET /api/tx/0, updated by tx.state / tx.config / tx.status)
-//   txStatus     the newest tx.status
+//   txStatus     the newest tx.status (`_rx`: when it arrived, performance.now ms)
 //   txPlan       the plan in force (tx.rate when this browser controls the slot, else the slot's)
 //   txLink       {state, reason} of /ws/tx; txClient (tx.hello client id)
 //   txMine       this browser's link is the controller
-//   txArm        {nonce, summary, limits, expiresAt (performance.now ms)} after tx.armed, else null
+//   txArm        {nonce, summary, limits, expiresAt (performance.now ms: the local estimate;
+//                the countdown is armSecondsLeft(txStatus, txArm))} after tx.armed, else null
 //   txAlarm      {reason, text, previous, at} of the last watchdog / error / external stop (cleared on arm)
 //   txPrefs      the source and encoder choices (kept in the browser)
 //   txSource     {video, audio: 'off' | 'starting' | 'live' | 'error', message}
@@ -114,7 +115,7 @@ export class TxController {
 
   _status(m) {
     const tx0 = this.state.tx0;
-    const patch = { txStatus: m };
+    const patch = { txStatus: { ...m, _rx: performance.now() } };
     if (tx0 && (tx0.state !== m.state || tx0.controller !== m.controller)) {
       patch.tx0 = { ...tx0, state: m.state, controller: m.controller, reason: m.reason };
       patch.txMine = m.controller != null && m.controller === this.state.txClient;
@@ -404,7 +405,10 @@ export class TxController {
       if (!carrierOnly) await this._declare();
       const r = await this.link.request('tx.arm', force ? { force: true } : {});
       this.link.startHeartbeat();
-      const arm = { nonce: r.nonce, summary: r.summary, limits: this.state.tx0?.limits, expiresIn: r.expires_in, expiresAt: performance.now() + (r.expires_in ?? 120) * 1000 };
+      // the band the daemon checked (tx.armed summary, 1.4), else the slot's limits
+      const s = r.summary || {};
+      const limits = s.band_min_hz != null ? { ...this.state.tx0?.limits, band_min_hz: s.band_min_hz, band_max_hz: s.band_max_hz } : this.state.tx0?.limits;
+      const arm = { nonce: r.nonce, summary: r.summary, limits, expiresIn: r.expires_in, expiresAt: performance.now() + (r.expires_in ?? 120) * 1000 };
       this.store.set({ txArm: arm, txMine: true });
       return arm;
     });

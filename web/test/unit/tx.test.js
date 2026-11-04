@@ -7,6 +7,7 @@ import { upMessage, parseUpHeader, UP_KIND, UP_HEADER, toBase64, streamDecl, UpS
 import {
   checkTxConfig, encoderSettings, h264Level, videoCodecStrings, videoEncoderConfig, audioEncoderConfig, RateController, StampClock,
   armSummaryRows, reasonText, isAlarmReason, glassToAirMs, downlinkOfUplink, rxForTx, snapResolution, occupiedHz,
+  rxPathIsLoopback, armSecondsLeft,
 } from '../../src/tx/plan.js';
 import { codeCells, codeLayout, readCode, codeLatency, LatencyStats, CODE_MOD } from '../../src/tx/clockcode.js';
 import { planQuery } from '../../src/api/rest.js';
@@ -241,6 +242,37 @@ test('glass-to-air estimate and rx0 settings for watching the own signal', () =>
   assert.equal(q.loop, false);
   assert.equal(q.patch.offset_hz, 500000);
   assert.equal(rxForTx(c, { hardware: 'board', loopback: true }).patch.offset_hz, 1250000);
+});
+
+test('rx0 path: Auto follows the reported AD9363 loopback (tx.status, then /api/radio), the override wins', () => {
+  // protocol 1.4: tx.status.loopback / radio.loopback
+  assert.equal(rxPathIsLoopback('auto', { status: { loopback: 'digital' }, hardware: 'board' }), true);
+  assert.equal(rxPathIsLoopback('auto', { status: { loopback: 'off' }, radio: { loopback: 'digital' }, hardware: 'sim' }), false, 'tx.status first');
+  assert.equal(rxPathIsLoopback('auto', { status: { loopback: null }, radio: { loopback: 'digital' }, hardware: 'board' }), true);
+  assert.equal(rxPathIsLoopback('auto', { radio: { loopback: 'rx_to_tx' }, hardware: 'board' }), false);
+  // an older daemon: loopback only in --sim
+  assert.equal(rxPathIsLoopback('auto', { status: {}, radio: {}, hardware: 'sim' }), true);
+  assert.equal(rxPathIsLoopback('auto', { hardware: 'board' }), false);
+  assert.equal(rxPathIsLoopback('loopback', { status: { loopback: 'off' } }), true);
+  assert.equal(rxPathIsLoopback('qo100', { status: { loopback: 'digital' } }), false);
+});
+
+test('arm: the band from the tx.armed summary, the countdown from tx.status', () => {
+  const summary = { freq_hz: 2402.0e6, sym_rate: 333333.333, rolloff: 0.35, occupied_hz: 450000, band_min_hz: 2402.0e6, band_max_hz: 2403.0e6 };
+  // the summary's band (1.4) wins over the slot's limits
+  const rows = armSummaryRows(summary, { band_min_hz: 2401.5e6, band_max_hz: 2409.5e6 });
+  const band = rows.find((r) => r[0] === 'Band');
+  assert.equal(band[1], '2402.000 .. 2403.000 MHz — OUTSIDE');
+  assert.equal(band[2], 'tx');
+  const { band_min_hz, band_max_hz, ...old } = summary;
+  assert.equal(armSummaryRows(old, { band_min_hz: 2401.5e6, band_max_hz: 2409.5e6 }).find((r) => r[0] === 'Band')[2], '', 'a 1.3 summary: the limits');
+  assert.equal(band_min_hz < band_max_hz, true);
+  // the daemon's countdown less the status's age, else the local estimate
+  assert.equal(armSecondsLeft({ state: 'armed', arm_expires_in_s: 100, _rx: 1000 }, { expiresAt: 50000 }, 3000), 98);
+  assert.equal(armSecondsLeft({ state: 'armed', arm_expires_in_s: 1, _rx: 0 }, null, 5000), 0);
+  assert.equal(armSecondsLeft({ state: 'armed' }, { expiresAt: 61000 }, 1000), 60, 'a 1.3 status: the local estimate');
+  assert.equal(armSecondsLeft({ state: 'off', arm_expires_in_s: null }, { expiresAt: 31000 }, 1000), 30, 'the status before arming');
+  assert.equal(armSecondsLeft({ state: 'on_air', arm_expires_in_s: null }, null, 0), null);
 });
 
 test('plan query string', () => {

@@ -274,12 +274,16 @@ export function reasonText(reason) {
 /** Whether a stop reason should be shown as a warning (the watchdogs, errors, other admins). */
 export const isAlarmReason = (r) => ['heartbeat', 'disconnected', 'timeout', 'arm_timeout', 'taken over', 'off (REST)', 'error', 'shutdown', 'page hidden'].includes(r);
 
-/** The confirmation dialog's rows: [label, value, tone?]. */
+/**
+ * The confirmation dialog's rows: [label, value, tone?]. The band is the
+ * summary's (tx.armed, protocol 1.4), else the slot's limits.
+ */
 export function armSummaryRows(summary, limits = {}) {
   const s = summary || {};
   const occ = s.occupied_hz ?? occupiedHz(s.sym_rate ?? 0, s.rolloff ?? 0.35);
   const lo = (s.freq_hz ?? 0) - occ / 2, hi = (s.freq_hz ?? 0) + occ / 2;
-  const bMin = limits.band_min_hz, bMax = limits.band_max_hz;
+  const fromSummary = s.band_min_hz != null && s.band_max_hz != null;
+  const bMin = fromSummary ? s.band_min_hz : limits?.band_min_hz, bMax = fromSummary ? s.band_max_hz : limits?.band_max_hz;
   const inBand = bMin == null || (lo >= bMin - 0.5 && hi <= bMax + 0.5);
   return [
     ['Uplink carrier', `${formatMHz(s.freq_hz, 4)} MHz`],
@@ -312,6 +316,34 @@ export function glassToAirMs({ encodeMs, rttMs, bufferedBytes = 0, uplinkBps = 0
   const buf = uplinkBps > 0 ? (bufferedBytes * 8 / uplinkBps) * 1000 : 0;
   const air = capacityBps > 0 ? (auBytes * 8 / capacityBps) * 1000 : 0;
   return encodeMs + (rttMs ?? 0) / 2 + buf + daemonToAirMs + air;
+}
+
+/**
+ * Whether rx0 sees the own transmission through the AD9363 digital
+ * loopback (at the TX offset) rather than via QO-100. `choice`: 'auto'
+ * (the daemon's report: tx.status / /api/radio `loopback`, protocol 1.4;
+ * a daemon without it: loopback only in --sim), 'loopback', 'qo100'.
+ */
+export function rxPathIsLoopback(choice, { status, radio, hardware } = {}) {
+  if (choice === 'loopback') return true;
+  if (choice === 'qo100') return false;
+  const lb = status?.loopback ?? radio?.loopback;
+  if (typeof lb === 'string') return lb === 'digital';
+  return hardware === 'sim';
+}
+
+/**
+ * Seconds until the arm timeout switches off: the daemon's countdown
+ * (an armed tx.status's `arm_expires_in_s`, 1.4) less the status's age
+ * (`_rx`: when it arrived, performance.now ms), else the local estimate
+ * from tx.armed (`arm.expiresAt`, performance.now ms), else null.
+ */
+export function armSecondsLeft(status, arm, now = performance.now()) {
+  if (status?.state === 'armed' && typeof status.arm_expires_in_s === 'number') {
+    const age = status._rx != null ? Math.max(0, now - status._rx) / 1000 : 0;
+    return Math.max(0, status.arm_expires_in_s - age);
+  }
+  return arm?.expiresAt != null ? Math.max(0, (arm.expiresAt - now) / 1000) : null;
 }
 
 /**

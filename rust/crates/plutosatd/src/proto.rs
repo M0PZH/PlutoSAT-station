@@ -4,8 +4,10 @@
 pub const VERSION: u8 = 1;
 /// Protocol minor version (api.md changelog): 1 = narrowband (kinds 5, 6),
 /// media timeline epoch (video / audio header 56 bytes); 2 = DATV transmit
-/// (`/api/tx`, `/ws/tx` with the uplink kinds 16 / 17, streams tx0.*).
-pub const PROTOCOL_MINOR: u32 = 3;
+/// (`/api/tx`, `/ws/tx` with the uplink kinds 16 / 17, streams tx0.*);
+/// 3 = FT8, PLS, FFT lengths; 4 = TX loopback / band / arm countdown,
+/// TS PSI limits, effective FFT length in `nb.config`.
+pub const PROTOCOL_MINOR: u32 = 4;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

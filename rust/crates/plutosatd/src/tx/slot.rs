@@ -265,7 +265,7 @@ impl Drop for TxSlot {
 fn off_status(sh: &TxShared) -> Value {
     let c = sh.ctrl.lock().unwrap().clone();
     json!({"type": "tx.status", "slot": sh.slot, "time": round(unix_time(), 3), "available": sh.available,
-           "state": sh.state().as_str(), "controller": c.controller, "reason": c.reason,
+           "state": sh.state().as_str(), "controller": c.controller, "reason": c.reason, "arm_expires_in_s": null,
            "error": sh.error.lock().unwrap().clone()})
 }
 
@@ -685,6 +685,8 @@ impl Thread {
                 "rolloff": c.rolloff, "atten_db": c.atten_db, "carrier_only": c.carrier_only,
                 "callsign": c.callsign, "timeout_s": c.timeout_s, "heartbeat_s": c.heartbeat_s,
                 "occupied_hz": crate::config::occupied_bw(plan.sym_rate, c.rolloff),
+                "band_min_hz": cfgall.band_min_hz, "band_max_hz": cfgall.band_max_hz,
+                "arm_timeout_s": cfgall.arm_timeout_s,
             },
         }))
     }
@@ -932,6 +934,7 @@ impl Thread {
         let v = if st == TxState::Off {
             let mut v = off_status(&self.sh);
             v["cpu_pct"] = json!(round(self.cpu.2, 2));
+            v["loopback"] = crate::radio::loopback_json(self.radio.loopback());
             v
         } else {
             let regs = self.run.as_ref().map(|r| r.hw.status()).unwrap_or_default();
@@ -973,6 +976,11 @@ impl Thread {
         // arrival -> into the muxer, -> its BBFRAME on air (half a frame on average)
         let daemon_to_air = qwait + air_wait + frame_ms / 2.0;
         let (sps, rrc, cic) = tx_params(&c, self.sh.fs).map(|(_, s)| (s.sps, s.rrc_p, s.cic_r)).unwrap_or((0, 0, 0));
+        let arm_left = match (st, ctl.armed_at) {
+            (TxState::Armed, Some(t)) => Some(round((self.sh.cfg.lock().unwrap().arm_timeout_s - t.elapsed().as_secs_f64()).max(0.0), 1)),
+            _ => None,
+        };
+        let radio = self.radio.tx_state();
         json!({
             "type": "tx.status", "slot": self.sh.slot, "time": round(unix_time(), 3), "available": true,
             "state": st.as_str(), "controller": ctl.controller, "reason": ctl.reason,
@@ -982,9 +990,11 @@ impl Thread {
             "sps": {"total": sps, "rrc": rrc, "cic": cic, "text": format!("{rrc} x {cic}")},
             "modcod": c.modcod().name(), "pilots": c.pilots, "rolloff": c.rolloff, "gold": c.gold,
             "atten_db": if st == TxState::OnAir { c.atten_db } else { self.idle_atten() },
-            "radio": self.radio.tx_state(),
+            "loopback": radio.get("loopback").cloned().unwrap_or(Value::Null),
+            "radio": radio,
             "on_air_s": on_air_s.map(|s| round(s, 1)),
             "timeout_left_s": on_air_s.map(|s| round((c.timeout_s - s).max(0.0), 1)),
+            "arm_expires_in_s": arm_left,
             "heartbeat_age_s": round(hb_age, 2),
             "frames": {
                 "data": regs.data_frames, "dummy": regs.dummy_frames, "len_errors": regs.len_errors,

@@ -465,3 +465,50 @@ async fn heartbeat_and_hard_timeout_stop_tx() {
     let a = d.app.clone();
     tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
 }
+
+/// What the front end shows around arming (api.md 7.3, 7.5): the band in
+/// the `tx.armed` summary, the arm timeout counting down in `tx.status`
+/// (`arm_expires_in_s`, null when not armed), the AD9363 loopback in
+/// `tx.status` and `/api/radio` (`--sim`: "digital", the simulated TX
+/// feeds rx0), and the arm timeout itself.
+#[tokio::test]
+async fn armed_summary_countdown_loopback() {
+    let d = daemon(|c| c.tx.arm_timeout_s = 6.0).await;
+    let (addr, tok) = (d.addr, d.tok.clone());
+    let (c, r) = http(addr, "GET", "/api/radio", None, None).await;
+    assert_eq!((c, r["loopback"].as_str()), (200, Some("digital")), "{r}");
+    let mut up = Up::connect(addr, &tok).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (_, st) = http(addr, "GET", "/api/tx/0/status", None, None).await;
+    assert!(st["arm_expires_in_s"].is_null(), "off: {st}");
+    assert_eq!(st["loopback"], "digital", "off: {st}");
+    let a = up.request(json!({"type": "tx.arm", "id": 1})).await;
+    assert_eq!(a["type"], "tx.armed", "{a}");
+    let s = &a["summary"];
+    assert_eq!((s["band_min_hz"].as_f64(), s["band_max_hz"].as_f64()), (Some(2401.5e6), Some(2409.5e6)), "{a}");
+    assert_eq!(s["arm_timeout_s"], 6.0);
+    assert_eq!(a["expires_in"], 6.0);
+    let first = up.until(2.0, |v| v["type"] == "tx.status" && v["state"] == "armed").await.expect("armed status");
+    assert_eq!(first["loopback"], "digital", "{first}");
+    let t0 = first["arm_expires_in_s"].as_f64().unwrap();
+    assert!(t0 > 4.5 && t0 <= 6.0, "{t0}");
+    let tm0 = first["time"].as_f64().unwrap();
+    let later = up.until(3.0, |v| v["type"] == "tx.status" && v["time"].as_f64().unwrap() > tm0 + 1.5).await.expect("armed status");
+    let t1 = later["arm_expires_in_s"].as_f64().unwrap();
+    let dt = later["time"].as_f64().unwrap() - tm0;
+    assert!((t0 - t1 - dt).abs() < 0.25, "counts down with the time: {t0} -> {t1} in {dt} s");
+    // on air: no countdown; released: it starts again
+    let r = up.request(json!({"type": "tx.on_air", "id": 2, "confirm": a["nonce"]})).await;
+    assert_eq!(r["state"], "on_air");
+    let on = up.until(2.0, |v| v["type"] == "tx.status" && v["state"] == "on_air").await.expect("on-air status");
+    assert!(on["arm_expires_in_s"].is_null(), "{on}");
+    let r = up.request(json!({"type": "tx.release", "id": 3})).await;
+    assert_eq!(r["state"], "armed");
+    let rel = up.until(2.0, |v| v["type"] == "tx.status" && v["state"] == "armed").await.expect("armed status");
+    assert!(rel["arm_expires_in_s"].as_f64().unwrap() > 4.5, "{rel}");
+    // the arm timeout: off
+    let off = up.until(8.0, |v| v["type"] == "tx.state" && v["state"] == "off").await.expect("arm timeout");
+    assert_eq!(off["reason"], "arm_timeout");
+    let a2 = d.app.clone();
+    tokio::task::spawn_blocking(move || a2.shutdown()).await.unwrap();
+}

@@ -34,7 +34,8 @@ export default {
       const r = p.recommended || {};
       g.set('rec', `${r.width}×${r.height} ${r.fps} fps · key frame ${r.keyint_s} s (${r.keyint_frames}) · Opus ${formatBitrate(r.opus_bps)} / ${r.opus_frame_ms} ms`);
       const m = p.mux || {};
-      g.set('delay', `mux delay ${m.delay_ms} ms · queue ${m.queue_max_ms} ms · PSI ${m.psi_interval_ms} ms · PCR ${m.pcr_interval_ms} ms · audio PES ${m.audio_pes_ms} ms`);
+      const psi = m.sdt_interval_ms != null && m.sdt_interval_ms !== m.psi_interval_ms ? `PAT/PMT ${m.psi_interval_ms} ms, SDT ${m.sdt_interval_ms} ms` : `PSI ${m.psi_interval_ms} ms`;
+      g.set('delay', `mux delay ${m.delay_ms} ms${m.keyframe_ms != null ? ` (key frame ${m.keyframe_ms} ms)` : ''} · queue ${m.queue_max_ms} ms · ${psi} · PCR ${m.pcr_interval_ms} ms · audio PES ${m.audio_pes_ms} ms`);
       ctx.setStatus(formatBitrate(p.video_bps));
     }
 

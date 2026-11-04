@@ -3,14 +3,18 @@
 // the countdowns (time limit, arm timeout, heartbeat age) and the stops
 // of the watchdogs. Admins only (the view is not offered to users).
 import { Modal, Segmented, Ptt } from 'hamui';
-import { armSummaryRows } from '../../tx/plan.js';
+import { armSummaryRows, armSecondsLeft } from '../../tx/plan.js';
 import { formatMHz, formatSymRate, modcodLabel } from '../../freq.js';
 import { el, showError } from '../util.js';
 
 const STATE_TEXT = { off: 'OFF', armed: 'ARMED', on_air: 'ON AIR' };
 
-/** The confirmation dialog. Resolves true (go on / keep armed) or false (cancel: the caller switches off). */
-export function confirmDialog(arm, { holdMode = false } = {}) {
+/**
+ * The confirmation dialog. Resolves true (go on / keep armed) or false
+ * (cancel: the caller switches off). `secondsLeft()`: the arm timeout's
+ * countdown (default: the local estimate of `arm`).
+ */
+export function confirmDialog(arm, { holdMode = false, secondsLeft = () => armSecondsLeft(null, arm) } = {}) {
   return new Promise((resolve) => {
     const dlg = el('dialog', { class: 'ham-modal ps-tx-confirm', 'aria-labelledby': 'ps-tx-confirm-title' });
     const rows = armSummaryRows(arm.summary, arm.limits);
@@ -36,9 +40,10 @@ export function confirmDialog(arm, { holdMode = false } = {}) {
     go.addEventListener('click', () => { result = true; m.close(); });
     cancel.addEventListener('click', () => { result = false; m.close(); });
     const tick = () => {
-      const s = Math.max(0, Math.ceil((arm.expiresAt - performance.now()) / 1000));
-      left.textContent = `armed: off in ${s} s without going on air`;
-      if (s <= 0) { result = false; m.close(); }
+      const left_s = secondsLeft();
+      const s = left_s == null ? null : Math.ceil(left_s);
+      left.textContent = s == null ? 'armed' : `armed: off in ${s} s without going on air`;
+      if (s != null && s <= 0) { result = false; m.close(); }
     };
     tick();
     const timer = setInterval(tick, 500);
@@ -106,7 +111,7 @@ export default {
       try {
         const a = await tx.arm({ force });
         const hold = tx.prefs.ptt === 'hold';
-        const ok = await confirmDialog(a, { holdMode: hold });
+        const ok = await confirmDialog(a, { holdMode: hold, secondsLeft: () => armSecondsLeft(store.state.txStatus, store.state.txArm ?? a) });
         if (!ok) { await tx.off(); return; }
         if (!hold) await tx.onAir();
       } catch (err) {
@@ -157,7 +162,7 @@ export default {
       infoCells.ctl.dataset.tone = other ? 'warn' : '';
       infoCells.limit.textContent = state === 'on_air' && st?.timeout_left_s != null
         ? `${Math.floor(st.on_air_s ?? 0)} s on air · off in ${Math.ceil(st.timeout_left_s)} s`
-        : state === 'armed' && s.txArm ? `armed: off in ${Math.max(0, Math.ceil((s.txArm.expiresAt - performance.now()) / 1000))} s without going on air`
+        : state === 'armed' && armSecondsLeft(st, s.txArm) != null ? `armed: off in ${Math.ceil(armSecondsLeft(st, s.txArm))} s without going on air`
           : `${cfg?.timeout_s ?? '—'} s per transmission`;
       infoCells.hb.textContent = state === 'off' ? `every ${(tx.link?.heartbeatMs ?? 750) / 1000} s while armed / on air (timeout ${cfg?.heartbeat_s ?? 3} s)`
         : st?.heartbeat_age_s != null ? `last ${st.heartbeat_age_s.toFixed(2)} s ago (timeout ${cfg?.heartbeat_s ?? 3} s)` : '—';
