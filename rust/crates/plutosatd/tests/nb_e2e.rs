@@ -181,13 +181,19 @@ async fn narrowband_sessions_end_to_end() {
     // A: USB, dial 1 kHz below the 739.6 MHz carrier -> 1000 Hz
     let (wa, ida) = &mut users[0];
     let ida = *ida;
-    send(wa, json!({"type": "nb.open", "id": 1, "freq_hz": 739.6e6 - 1000.0, "mode": "usb"})).await;
+    send(wa, json!({"type": "nb.open", "id": 1, "freq_hz": 739.6e6 - 1000.0, "mode": "usb", "name": " M0ABC<script>!"})).await;
     let sa = reply(wa, &["nb.session", "error"]).await;
     assert_eq!(sa["type"], "nb.session", "{sa}");
+    assert_eq!(sa["name"], "M0ABCscript", "sanitised");
     assert_eq!(sa["request_id"], 1);
     assert_eq!(sa["channel"], 0);
     assert_eq!(sa["client"], ida);
     assert!(nb.enabled(0) && nb.enabled(4), "user channel and overview on");
+    // every client learns about it (nb.sessions)
+    let (we5, _) = &mut users[4];
+    let ss = reply(we5, &["nb.sessions"]).await;
+    assert_eq!(ss["sessions"][0]["name"], "M0ABCscript", "{ss}");
+    assert_eq!(ss["channels_free"], 3);
     // B: LSB, dial 1.5 kHz above the 739.9 MHz carrier -> 1500 Hz
     let (wb, _) = &mut users[1];
     send(wb, json!({"type": "nb.open", "freq_hz": 739.9e6 + 1500.0, "mode": "lsb", "filter_hz": 2400})).await;

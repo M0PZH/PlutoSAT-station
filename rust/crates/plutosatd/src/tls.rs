@@ -119,6 +119,35 @@ pub fn server_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, Strin
     Ok(Arc::new(c))
 }
 
+/// The certificate file in use (for GET /cert.pem), None without TLS.
+pub fn cert_path(http: &HttpCfg, cfg_path: &Path) -> Option<PathBuf> {
+    match (http.tls.as_str(), http.tls_cert.is_empty()) {
+        ("off", _) => None,
+        (_, false) => Some(PathBuf::from(&http.tls_cert)),
+        _ => Some(auto_paths(cfg_path).0),
+    }
+}
+
+/// The certificate's PEM, without any private key block.
+pub fn cert_pem(http: &HttpCfg, cfg_path: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(cert_path(http, cfg_path)?).ok()?;
+    let mut out = String::new();
+    let mut keep = false;
+    for l in s.lines() {
+        if l.starts_with("-----BEGIN CERTIFICATE") {
+            keep = true;
+        }
+        if keep {
+            out += l;
+            out += "\n";
+        }
+        if l.starts_with("-----END CERTIFICATE") {
+            keep = false;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// The TLS configuration `http` asks for (None: plain HTTP).
 pub fn from_config(http: &HttpCfg, cfg_path: &Path) -> Result<Option<Arc<ServerConfig>>, String> {
     let (cert, key) = match (http.tls.as_str(), http.tls_cert.is_empty(), http.tls_key.is_empty()) {
@@ -186,9 +215,15 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
-/// Plain HTTP that sends every request to the HTTPS port.
-pub fn redirect_router(https_port: u16) -> axum::Router {
-    axum::Router::new().fallback(move |req: Request| async move {
+/// Plain HTTP that sends every request to the HTTPS port, except the
+/// certificate download (`/cert.pem`, `/cert.crt`: a device installs the
+/// certificate before it trusts the HTTPS site).
+pub fn redirect_router(https_port: u16, cert: Option<String>) -> axum::Router {
+    let (c1, c2) = (cert.clone(), cert);
+    axum::Router::new()
+        .route("/cert.pem", axum::routing::get(move || async move { crate::api::cert_response(c1, "application/x-pem-file") }))
+        .route("/cert.crt", axum::routing::get(move || async move { crate::api::cert_response(c2, "application/x-x509-ca-cert") }))
+        .fallback(move |req: Request| async move {
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost").to_string();
         // strip a port (IPv6 literals keep their brackets)
         let name = match host.rfind(':') {
@@ -226,6 +261,9 @@ mod tests {
         let half = HttpCfg { tls: "on".into(), tls_cert: c.display().to_string(), ..Default::default() };
         assert!(from_config(&half, &cfg).is_err());
         assert!(host_names().contains(&"localhost".to_string()));
+        let pem = cert_pem(&http, &cfg).unwrap();
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE") && !pem.contains("PRIVATE"));
+        assert!(cert_pem(&off, &cfg).is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

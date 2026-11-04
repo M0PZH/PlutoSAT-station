@@ -27,12 +27,22 @@ pub struct SessionCfg {
     /// Gain with the AGC off, dB.
     pub manual_gain_db: f64,
     pub cw_pitch_hz: f64,
+    /// Shown to the other users (a callsign, say): up to 16 characters
+    /// (letters, digits, space, / - _ .), "" = none.
+    pub name: String,
 }
 
 impl Default for SessionCfg {
     fn default() -> Self {
-        SessionCfg { freq_hz: 0.0, mode: "usb".into(), filter_hz: 2700.0, agc: "medium".into(), manual_gain_db: 50.0, cw_pitch_hz: 700.0 }
+        SessionCfg { freq_hz: 0.0, mode: "usb".into(), filter_hz: 2700.0, agc: "medium".into(), manual_gain_db: 50.0, cw_pitch_hz: 700.0, name: String::new() }
     }
+}
+
+/// A session name as shown to others: letters, digits, space and / - _ .,
+/// at most 16 characters, trimmed.
+pub fn sanitize_name(s: &str) -> String {
+    let v: String = s.chars().filter(|c| c.is_ascii_alphanumeric() || " /-_.".contains(*c)).take(16).collect();
+    v.trim().to_string()
 }
 
 impl SessionCfg {
@@ -62,6 +72,7 @@ impl SessionCfg {
     pub fn patched(&self, patch: &Value) -> Result<SessionCfg, String> {
         let mut n: SessionCfg = crate::config::patched(self, patch)?;
         n.mode = n.mode.to_ascii_lowercase();
+        n.name = sanitize_name(&n.name);
         if patch.get("filter_hz").is_none() && !Self::filters(&n.mode).contains(&n.filter_hz) {
             n.filter_hz = Self::default_filter(&n.mode);
         }
@@ -155,6 +166,13 @@ impl SessionCfg {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn names() {
+        assert_eq!(sanitize_name("  M0ABC/P "), "M0ABC/P");
+        assert_eq!(sanitize_name("<b>x</b>é"), "bx/b");
+        assert_eq!(sanitize_name("ABCDEFGHIJKLMNOPQRS").len(), 16);
+    }
 
     #[test]
     fn patch_and_validate() {

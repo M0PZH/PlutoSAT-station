@@ -90,6 +90,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/tx/{n}/config", get(tx_config_get).put(tx_config_put))
         .route("/api/tx/{n}/status", get(tx_status))
         .route("/api/tx/{n}/off", post(tx_off))
+        .route("/cert.pem", get(cert_pem))
+        .route("/cert.crt", get(cert_crt))
         .route("/ws", get(crate::ws::handler))
         .route("/ws/tx", get(crate::ws_tx::handler));
     let r = if web_root.is_empty() {
@@ -382,7 +384,7 @@ async fn nb_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
     let cur = app.cfg.lock().unwrap().nb.clone();
     let mut patch = body.clone();
     if let Some(o) = patch.as_object_mut() {
-        o.retain(|k, _| ["source", "centre_hz", "fps", "zoom_fps"].contains(&k.as_str()));
+        o.retain(|k, _| ["source", "centre_hz", "fps", "zoom_fps", "smeter_cal_db"].contains(&k.as_str()));
     }
     let new: crate::config::NbCfg = patched(&cur, &patch).map_err(bad)?;
     new.validate().map_err(bad)?;
@@ -592,4 +594,22 @@ async fn tx_plan_table(State(app): State<Arc<App>>, headers: HeaderMap, axum::ex
     require(&app, &headers, Role::User)?;
     let c = plan_cfg(&app, &q)?;
     ok(crate::tx::plan::table_json(&c, app.radio_cfg().adc_rate_hz))
+}
+
+// ------------------------------------------------------------------ certificate
+
+/// The HTTPS certificate (public, no login): iOS installs it from here.
+async fn cert_pem(State(app): State<Arc<App>>) -> Response {
+    cert_response(app.cert_pem.lock().unwrap().clone(), "application/x-pem-file")
+}
+
+async fn cert_crt(State(app): State<Arc<App>>) -> Response {
+    cert_response(app.cert_pem.lock().unwrap().clone(), "application/x-x509-ca-cert")
+}
+
+pub fn cert_response(pem: Option<String>, ct: &'static str) -> Response {
+    match pem {
+        Some(p) => ([(header::CONTENT_TYPE, ct), (header::CONTENT_DISPOSITION, "attachment; filename=\"plutosat.crt\"")], p).into_response(),
+        None => ApiError(StatusCode::NOT_FOUND, "no certificate (http.tls = \"off\")".into()).into_response(),
+    }
 }

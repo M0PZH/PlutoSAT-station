@@ -79,7 +79,9 @@ async fn run(cfg: Config, cfg_path: PathBuf) {
         if tls.is_some() { "https" } else { "http" },
         hw.kind
     );
+    let cert = plutosatd::tls::cert_pem(&cfg.http, &cfg_path).filter(|_| tls.is_some());
     let app = App::new(cfg, hw);
+    *app.cert_pem.lock().unwrap() = cert.clone();
     app.auto_start().await;
     let a2 = app.clone();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -96,7 +98,7 @@ async fn run(cfg: Config, cfg_path: PathBuf) {
                 tracing::info!("plain HTTP on {redirect} redirects to HTTPS port {port}");
                 let mut rx = stop_rx.clone();
                 tokio::spawn(async move {
-                    let _ = axum::serve(l, plutosatd::tls::redirect_router(port))
+                    let _ = axum::serve(l, plutosatd::tls::redirect_router(port, cert.clone()))
                         .with_graceful_shutdown(async move {
                             let _ = rx.wait_for(|s| *s).await;
                         })

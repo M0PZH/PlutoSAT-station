@@ -101,6 +101,8 @@ pub struct NbShared {
     pub stats: Mutex<Value>,
     pub fft: Mutex<Vec<FftSrc>>,
     next_id: AtomicU32,
+    /// What the last `nb.sessions` broadcast carried (sent on a change).
+    sessions_sig: Mutex<String>,
 }
 
 impl NbShared {
@@ -144,6 +146,7 @@ impl NbShared {
             "filters": {"usb": session::SSB_FILTERS, "lsb": session::SSB_FILTERS, "cw": session::CW_FILTERS},
             "agc": session::AGC_PRESETS,
             "defaults": SessionCfg { freq_hz: c.centre_hz, ..Default::default() },
+            "smeter_cal_db": c.smeter_cal_db,
         })
     }
 
@@ -236,6 +239,7 @@ impl Nb {
             stats: Mutex::new(json!({})),
             fft: Mutex::new(Vec::new()),
             next_id: AtomicU32::new(1),
+            sessions_sig: Mutex::new(String::new()),
         });
         let (tx, thread) = match factory.filter(|_| available) {
             Some(f) => {
@@ -513,12 +517,29 @@ impl Engine {
             "lost_samples": s.lost,
             "audio_delay_ms": round(s.dsp.delay_ms(), 2),
             "created": round(s.created, 3),
+            "name": (!s.cfg.name.is_empty()).then(|| s.cfg.name.clone()),
         })
     }
 
     fn publish_views(&self) {
         let v: Vec<Value> = self.sess.iter().map(|s| self.session_json(s)).collect();
-        *self.sh.sessions.lock().unwrap() = v;
+        // everyone learns about opened / closed / retuned sessions (nb.sessions)
+        let sig: String = v
+            .iter()
+            .map(|s| format!("{}:{}:{}:{}:{}:{}:{};", s["id"], s["client"], s["channel"], s["freq_hz"], s["mode"], s["filter_hz"], s["name"]))
+            .collect();
+        let changed = {
+            let mut last = self.sh.sessions_sig.lock().unwrap();
+            let c = *last != sig;
+            *last = sig;
+            c
+        };
+        *self.sh.sessions.lock().unwrap() = v.clone();
+        if changed {
+            let m = json!({"type": "nb.sessions", "sessions": v, "channels_free": self.sh.alloc.lock().unwrap().free(),
+                           "channel_table": self.sh.channels_json()});
+            self.hub.broadcast(Message::Text(m.to_string().into()));
+        }
         let mut f = Vec::new();
         if self.sh.overview_on.load(Ordering::SeqCst) {
             let c = self.cfg().centre_hz;

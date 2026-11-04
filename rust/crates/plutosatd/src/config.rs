@@ -410,6 +410,9 @@ pub struct NbCfg {
     pub recentre_hz: f64,
     /// Keep the core this long after the last user left.
     pub linger_s: f64,
+    /// S-meter calibration of the station (dB added to the passband level
+    /// in dBFS to get dBm at the antenna, for the front end's S units).
+    pub smeter_cal_db: f64,
 }
 
 impl Default for NbCfg {
@@ -426,6 +429,7 @@ impl Default for NbCfg {
             meter_hz: 10.0,
             recentre_hz: 12e3,
             linger_s: 3.0,
+            smeter_cal_db: -24.0,
         }
     }
 }
@@ -473,6 +477,9 @@ impl NbCfg {
         }
         if !(1.0..=25.0).contains(&self.meter_hz) {
             return Err(format!("meter_hz {} outside 1..25", self.meter_hz));
+        }
+        if !(-200.0..=200.0).contains(&self.smeter_cal_db) {
+            return Err(format!("smeter_cal_db {} outside -200 .. 200", self.smeter_cal_db));
         }
         if !(2e3..=15e3).contains(&self.recentre_hz) {
             return Err(format!("recentre_hz {} outside 2000..15000", self.recentre_hz));

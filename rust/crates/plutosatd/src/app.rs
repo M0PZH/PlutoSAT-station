@@ -207,6 +207,8 @@ pub struct App {
     /// The DATV transmit slot(s) (one).
     pub tx: Vec<TxSlot>,
     pub fake_tx: Option<FakeTxDevice>,
+    /// The HTTPS certificate (PEM) for GET /cert.pem (None without TLS).
+    pub cert_pem: Mutex<Option<String>>,
     pub latency: Mutex<Latency>,
     /// The same for narrowband audio: ring read -> end of the WebSocket write.
     pub nb_latency: Mutex<Latency>,
@@ -248,6 +250,7 @@ impl App {
             nb,
             tx,
             fake_tx: hw.fake_tx,
+            cert_pem: Mutex::new(None),
             latency: Mutex::new(Latency::default()),
             nb_latency: Mutex::new(Latency::default()),
         })
