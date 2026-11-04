@@ -1,5 +1,5 @@
 // Helpers shared by the narrowband widgets.
-import { rfPassband } from '../../nb/tuning.js';
+import { rfPassband, modeLabel } from '../../nb/tuning.js';
 
 /**
  * Who a session belongs to, for display. The daemon names sessions only by
@@ -22,6 +22,26 @@ export function otherReceivers(state) {
       passband: s.passband_hz ?? rfPassband(s.mode, s.filter_hz).map((x) => x + s.freq_hz),
       name: receiverName(s, me),
     }));
+}
+
+/**
+ * Receivers as HamUI scope markers (downlink Hz): {hz: the dial, passband
+ * relative to it, label}. The other users' are `dim` (grey, dashed); with
+ * `own`, this browser's receiver comes first as an `own` marker (accent,
+ * shaded, its label in the top row).
+ */
+export function receiverMarkers(state, { own = false, others = true } = {}) {
+  const lnb = state.lnbLo, out = [];
+  const w = state.nbWant;
+  if (own && state.nbSession && w?.freq_hz) {
+    out.push({ hz: w.freq_hz + lnb, passband: rfPassband(w.mode, w.filter_hz, w.cw_pitch_hz), label: `You · ${modeLabel(w.mode)}`, own: true });
+  }
+  if (others) {
+    for (const r of otherReceivers(state)) {
+      out.push({ hz: r.freq + lnb, passband: [r.passband[0] - r.freq, r.passband[1] - r.freq], label: `${r.name} · ${modeLabel(r.mode)}`, dim: true });
+    }
+  }
+  return out;
 }
 
 /**

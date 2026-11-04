@@ -1,14 +1,14 @@
 // The zoom of this browser's receiver: spectrum + waterfall of its 48 kHz
 // nbiq channel (nb.zoom, 11.7 Hz bins, 11.7 fps, computed on the ARM).
 // Fine tuning: drag anywhere (the dial follows the drag), the mouse wheel
-// or two-finger scroll (10 Hz steps in CW, 50 Hz in SSB; with Shift x10;
-// Ctrl + wheel zooms), arrow keys; a click puts the clicked signal at the
-// mode's pitch.
+// or two-finger scroll (HamUI's wheelTune: 10 Hz steps in CW, 50 Hz in
+// SSB; Shift + wheel pans, Ctrl + wheel zooms), arrow keys (Shift: x10); a
+// click puts the clicked signal at the mode's pitch.
 import { Panadapter } from 'hamui';
 import { spectrumRange } from '../../api/frames.js';
-import { dialForClick, rfPassband, fineStep, DEFAULT_SSB_PITCH, modeLabel } from '../../nb/tuning.js';
+import { dialForClick, rfPassband, fineStep, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { el } from '../util.js';
-import { otherReceivers } from './nb-common.js';
+import { receiverMarkers } from './nb-common.js';
 
 export default {
   type: 'nb-zoom',
@@ -42,6 +42,7 @@ export default {
       centerHz: centre, spanHz: 48e3, minSpan: 600, tuneStep: 1,
       minDb: o.minDb, maxDb: o.maxDb, wfMinDb: o.wfMinDb, wfMaxDb: o.wfMaxDb, dbStep: 10,
       dragTune: 'always',
+      wheelTune: fineStep(st.nbWant.mode),
       spectrum: { averaging: 0.7, peakHold: false },
       waterfall: { colormap: o.colormap, rows: 240 },
       label: 'Receiver zoom',
@@ -77,10 +78,9 @@ export default {
         pan.setDial(w.freq_hz + lnb);
         pan.setPassband(rfPassband(w.mode, w.filter_hz, w.cw_pitch_hz));
         if (zoomed) pan.view.reveal(w.freq_hz + lnb, 0.1);    // keep the dial in view while tuning
+        pan.setWheelTune(fineStep(w.mode));
       }
-      pan.setMarkers(otherReceivers(s).map((r) => ({
-        hz: (r.passband[0] + r.passband[1]) / 2 + lnb, width: r.passband[1] - r.passband[0], color: 'fg-faint', dashed: true, label: `${r.name} ${modeLabel(r.mode)}`,
-      })));
+      pan.setMarkers(receiverMarkers(s));
       msg.hidden = on;
       msg.textContent = on ? '' : s.nbState === 'opening' ? 'Opening the receiver…' : 'No receiver open';
       const sess = s.nbSession;
@@ -91,25 +91,11 @@ export default {
       e.preventDefault();
       const s = store.state;
       const hz = e.detail.hz - s.lnbLo;
-      // a drag moves the dial with the pointer; a click puts the clicked signal at the pitch
-      nb.set({ freq_hz: e.detail.source === 'drag' ? hz : dialForClick(hz, s.nbWant.mode, { ssbPitch: s.ssbPitch ?? DEFAULT_SSB_PITCH, step: 1 }) });
+      // a drag moves the dial with the pointer, the wheel steps it (on the
+      // fine-step grid); a click puts the clicked signal at the pitch
+      const direct = e.detail.source === 'drag' || e.detail.source === 'wheel';
+      nb.set({ freq_hz: direct ? hz : dialForClick(hz, s.nbWant.mode, { ssbPitch: s.ssbPitch ?? DEFAULT_SSB_PITCH, step: 1 }) });
     });
-
-    // wheel / two-finger scroll: fine tuning (Ctrl + wheel and pinch still zoom)
-    let acc = 0;
-    const onWheel = (e) => {
-      if (e.ctrlKey || e.metaKey) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const d = (Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX) * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1);
-      acc += d;
-      const n = Math.trunc(acc / 40);
-      if (!n) return;
-      acc -= n * 40;
-      const w = store.state.nbWant;
-      nb.set({ freq_hz: w.freq_hz - n * fineStep(w.mode, e.shiftKey) });
-    };
-    host.addEventListener('wheel', onWheel, { capture: true, passive: false });
     const onKey = (e) => {
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
       e.preventDefault();
@@ -130,7 +116,7 @@ export default {
         if (n.span !== o.span) { o.span = n.span; setSpan(); }
       },
       resize: () => true,
-      destroy() { offs.forEach((f) => f()); subscribe(false); host.removeEventListener('wheel', onWheel, { capture: true }); pan.destroy(); },
+      destroy() { offs.forEach((f) => f()); subscribe(false); host.removeEventListener('keydown', onKey, { capture: true }); pan.destroy(); },
     };
   },
 };

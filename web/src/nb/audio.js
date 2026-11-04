@@ -3,22 +3,26 @@
 // arrival time of each message for its jitter-adaptive buffer target.
 //
 // The sample counter is the time axis (12000 per second from 0 at nb.open;
-// it counts lost samples too). A gap (flag bit 1, or a counter that does not
-// continue the previous block) means audio is missing: the block is played
-// at its counter position. A short gap (up to `maxFillS`) is filled with
-// silence, so the buffer keeps its fill and the stream time stays
-// continuous; a longer one (a stall, a ring overrun) or a counter that went
-// backwards (a new session) flushes the buffer: playback restarts at the
-// target fill. A retune or mode change is no gap.
+// it counts lost samples too) and goes to the player as each block's stream
+// time. A gap (flag bit 1, or a counter that does not continue the previous
+// block) means audio is missing: AudioStreamPlayer plays the missing stretch
+// as silence (fillGaps, up to NB_MAX_GAP), so the buffer keeps its fill and
+// the block plays at its counter position; after a longer stall the blocks
+// play on (the buffer has run dry and restarts at the target fill). A
+// counter that went backwards or a new session flushes the buffer
+// (timeline.js). A retune or mode change is no gap.
 import { AudioStreamPlayer } from 'hamui/media';
 import { NbTimeline } from './timeline.js';
 
 export const NB_AUDIO_DEFAULT_TARGET = 0.08;    // s: the minimum buffer (api.md: 60-100 ms is enough on a LAN)
+export const NB_MAX_GAP = 0.25;                 // s: the longest gap played as silence
 
 export class NbAudio {
   /** @param {{target?: number}} o  minimum buffer, s */
   constructor({ target = NB_AUDIO_DEFAULT_TARGET } = {}) {
-    this.asp = new AudioStreamPlayer({ target, channels: 2 });
+    // startReserve 0: the (small) target applies from the first block; the
+    // jitter estimate raises it once arrivals are known
+    this.asp = new AudioStreamPlayer({ target, channels: 2, startReserve: 0, fillGaps: true, maxGap: NB_MAX_GAP });
     this.timeline = new NbTimeline();
     this.rate = 12000;
     this.blocks = 0;
@@ -50,10 +54,9 @@ export class NbAudio {
     this.seqGaps += f.gap || 0;
     this.lastAt = f.at ?? performance.now() / 1000;
     const rate = f.sampleRate || 12000;
-    if (rate !== this.rate) { this.rate = rate; this.timeline = new NbTimeline({ rate }); }
+    if (rate !== this.rate) { this.rate = rate; this.timeline.reset(); }
     const r = this.timeline.block({ counter: f.counter, samples: f.samples, gap: f.nbGap, session: f.session });
     if (r.action === 'restart') this.asp.flush();
-    else if (r.action === 'fill') this.asp.push(new Int16Array(r.silence), { rate, channels: 1, time: (f.counter - r.silence) / rate, arrival: false });
     this.asp.push(f.pcm, { rate, channels: 1, time: f.counter / rate, arrival: this.lastAt });
   }
 
@@ -62,7 +65,8 @@ export class NbAudio {
 
   stats() {
     const s = this.asp.stats();
-    return { ...s, blocks: this.blocks, seqGaps: this.seqGaps, ...this.timeline.stats, rate: this.rate };
+    // gaps / gapSeconds: the stretches the player filled with silence
+    return { ...s, blocks: this.blocks, seqGaps: this.seqGaps, flagged: this.timeline.stats.flagged, restarts: this.timeline.stats.restarts, rate: this.rate };
   }
 
   close() { this.asp.close(); }

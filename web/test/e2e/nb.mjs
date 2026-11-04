@@ -128,6 +128,27 @@ try {
   check('A: zoom click puts the carrier at the pitch (within 60 Hz), inside the passband', fine && CW - LNB >= pb[0] && CW - LNB <= pb[1],
     `dial ${((s.session?.freq_hz + s.lnbLo) / 1e6).toFixed(6)} MHz, passband ${pb.map((x) => ((x + LNB) / 1e6).toFixed(6)).join('..')}`);
 
+  // ------------------------------------------------------------ fine tuning: wheel over the zoom, the endless knob
+  const dialOf = () => a.evaluate(() => window.plutosat.state.nbWant.freq_hz);
+  const d0 = await dialOf();
+  const zb = await a.evaluate(() => { const r = document.querySelector('.hd-card[data-type="nb-zoom"] .ham-spectrum').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await a.mouse.move(zb.x, zb.y);
+  for (let i = 0; i < 3; i++) { await a.mouse.wheel(0, -100); await sleep(60); }
+  await sleep(300);
+  const d1 = await dialOf();
+  check('A: the wheel over the zoom tunes in CW steps (10 Hz)', d1 !== d0 && Math.abs(d1 - d0) % 10 === 0 && Math.abs(d1 - d0) <= 100, `${d0} -> ${d1} (${d1 - d0} Hz)`);
+  const knob = await a.evaluate(() => { const r = [...document.querySelectorAll('.hd-card[data-type="nb-receiver"] .ham-knob')].find((k) => k.textContent.includes('Tune')).querySelector('svg').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await a.mouse.move(knob.x, knob.y);
+  await a.mouse.down();
+  await a.mouse.move(knob.x, knob.y - 30, { steps: 6 });     // 30 px at 6 px per detent: 5 steps up
+  await a.mouse.up();
+  await sleep(300);
+  const d2 = await dialOf();
+  check('A: the endless Tune knob: 5 detents = +50 Hz in CW', d2 - d1 === 50, `${d1} -> ${d2}`);
+  // back onto the carrier for the sound checks
+  await a.evaluate((hz) => window.plutosat.nb.set({ freq_hz: hz }), d0);
+  await sleep(300);
+
   // ------------------------------------------------------------ sound
   const sound = '.hd-card[data-type="nb-receiver"] .ps-nb-sound:not([hidden])';
   if (await a.$(sound)) await a.click(sound);
@@ -166,7 +187,11 @@ try {
   check('A and B have different sessions and channels', sa.session && sb.session && sa.session.id !== sb.session.id && sa.session.channel !== sb.session.channel,
     `A ${sa.session?.id}/ch${sa.session?.channel}, B ${sb.session?.id}/ch${sb.session?.channel}`);
   check('A sees B\'s receiver (table and marker)', await waitFor(a, (cl) => (window.plutosat.state.nbTable?.sessions || []).some((x) => x.client === cl)
-    && document.querySelector('.hd-card[data-type="nb-overview"] .ps-pan').psPan.spectrum.markers.length >= 1, sb.client, 6000));
+    && document.querySelector('.hd-card[data-type="nb-overview"] .ps-pan').psPan.spectrum.markers.some((m) => m.dim), sb.client, 6000));
+  const marks = await a.evaluate(() => document.querySelector('.hd-card[data-type="nb-overview"] .ps-pan').psPan.spectrum.markers
+    .map((m) => ({ own: !!m.own, dim: !!m.dim, label: m.label, passband: m.passband })));
+  check('A: own marker (accent, "You") and B as a dimmed marker with its passband', marks.filter((m) => m.own).length === 1 && marks.some((m) => m.dim && m.passband?.length === 2),
+    JSON.stringify(marks));
 
   // ------------------------------------------------------------ C, D, E: the fifth gets no channel
   const c = await nbPage(), d = await nbPage();

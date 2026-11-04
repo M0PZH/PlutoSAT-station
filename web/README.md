@@ -25,12 +25,15 @@ layout is kept per browser, separately for wide and narrow screens).
 
 ### What comes from HamUI
 
-Pinned in `package.json`: HamUI `cfe9232`, HamUI-Dashboard `4ac253a`.
+Pinned in `package.json`: HamUI `a89e2c3`, HamUI-Dashboard `4ac253a`.
 The video panel and the media core started in this front end and moved to
 HamUI at `6f8f1c9`; `cfe9232` added what this front end still lacked
 (arrival times for `AudioStreamPlayer`, `setAudioAvailable`,
-`statsPosition`, `analyserLevel`, the split stylesheet). Nothing is copied
-here.
+`statsPosition`, `analyserLevel`, the split stylesheet); `80910fe` and
+`a89e2c3` the narrowband requests (the QO-100 NB band plan, `SyncCore`
+epochs, gap filling and `startReserve` in `AudioStreamPlayer`, wheel
+tuning, shared-receiver markers, the endless knob, narrow fixed channels).
+Nothing is copied here.
 
 * `VideoPanel` (`hamui`): the video card's canvas, title, message and stats
   overlays, the "Turn sound on" chip, and the control bar with mute, volume,
@@ -45,7 +48,7 @@ here.
     target, gain, the level meter (`level()`, HamUI's `analyserLevel`). The
     player notes each encoded audio frame's arrival with `noteArrival()` and
     pushes the decoded PCM with `arrival: false` (see "How playback works").
-  * `SyncCore` (timelines, resync rules), `ArrivalClock`, `VideoQueue`,
+  * `SyncCore` (timelines, resync rules, the protocol 1.1 epochs), `ArrivalClock`, `VideoQueue`,
     `backlogPolicy`, the PTS helpers.
   * Their unit tests live in HamUI (`npm test` there); `test/unit` here pins
     the parts of the `AudioStreamPlayer` contract the player relies on.
@@ -55,14 +58,16 @@ here.
   DecodeList styles are not shipped.
 * `bandplans.qo100Wideband` (the alias for the newest plan, currently
   `qo100Wideband2021v3`) for the channel strip.
-* Narrowband: `Panadapter` (overview and zoom, `setMarkers` for the other
-  users' receivers), `FrequencyDisplay` (the VFO digits), `Knob` (tuning,
-  volume), `Meter` type `s` (the S-meter, `set(dBm)`), `Segmented`, and
-  `AudioStreamPlayer` with 12 kHz `Int16Array` input.
-* Local until HamUI has them (requested upstream): the QO-100 narrowband
-  band plan (`src/nb/bandplan.js`, HamUI's plan format, from the AMSAT-DL
-  plan) and the timeline-epoch rules in front of `SyncCore`
-  (`src/media/epoch.js`).
+* Narrowband: `bandplans.qo100Narrowband` (alias of
+  `qo100Narrowband2020`, the AMSAT-DL plan of 2020-02-14; its regions and
+  fixed channels carry `data.mode`, the mode a click there suggests;
+  `regionAt(plan, hz)`), `Panadapter` (overview and zoom; `setMarkers`
+  with HamUI's shared-receiver markers: this browser's receiver `own`, the
+  others `dim`, each with its passband relative to its dial; `wheelTune`
+  on the zoom), `FrequencyDisplay` (the VFO digits), `Knob` (the endless
+  Tune knob, volume), `Meter` type `s` (the S-meter, `set(dBm)`),
+  `Segmented`, and `AudioStreamPlayer` with 12 kHz `Int16Array` input
+  (`fillGaps` up to 250 ms, `startReserve: 0`).
 
 ## Requirements
 
@@ -141,7 +146,7 @@ checkouts instead of the pinned git dependencies.
 ## Build
 
 ```sh
-npm run build        # -> dist/ (about 209 kB JS / 69 kB gzipped, 52 kB CSS / 10 kB gzipped; no web fonts, no CDN)
+npm run build        # -> dist/ (about 215 kB JS / 71 kB gzipped, 52 kB CSS / 10 kB gzipped; no web fonts, no CDN)
 ```
 
 Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
@@ -153,8 +158,8 @@ Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
 npm test             # unit tests (node:test): binary frames (NB audio / meter, the media epoch), sequence gaps,
                      # subscriptions, reconnect, server clock, frequency and symbol-rate helpers, the
                      # narrowband arithmetic (S-meter, click-to-tune, mode changes, passbands), the NB
-                     # audio timeline, the band plan, the epoch rules on HamUI's SyncCore, the
-                     # hamui/media imports and the AudioStreamPlayer contract the player uses
+                     # audio timeline and gap filling, HamUI's NB band plan, the epoch rules of HamUI's
+                     # SyncCore, the hamui/media imports and the AudioStreamPlayer contract the player uses
 npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
 npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
@@ -223,7 +228,6 @@ src/nb/
   controller.js          the narrowband session: nb.open / nb.set / nb.close, replies, the channel table
   tuning.js              S-meter, click-to-tune, mode changes, passbands (pure)
   audio.js, timeline.js  12 kHz PCM into AudioStreamPlayer, the sample-counter / gap rules
-  bandplan.js            QO-100 NB band plan (AMSAT-DL) in HamUI's channel-plan format
 src/api/
   rest.js                REST client, ServerClock (daemon monotonic clock -> performance.now())
   socket.js              /ws: reconnect with backoff, resubscribe, ping, sequence gaps
@@ -231,7 +235,6 @@ src/api/
 src/media/
   player.js              one Player per slot: VideoDecoder, AudioDecoder, the audio output
                          (hamui/media AudioStreamPlayer), canvas, stats
-  epoch.js               timeline epochs (protocol 1.1) in front of hamui/media's SyncCore
   codecs.js              codec ids, codec strings from SPS / sequence headers, ADTS, MPEG audio, Opus
 src/ui/
   app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
@@ -298,8 +301,9 @@ messages.
     an audio discontinuity with a continuous PTS is only a gap.
 
   Video starts at the first key frame and audio at the same stream time.
-  `src/media/epoch.js` adapts the frames in front of HamUI's `SyncCore`,
-  which has no epochs yet.
+  The frames carry their `epoch` into HamUI's `SyncCore`, which applies
+  these rules (frames of the previous epoch that still arrive are dropped);
+  its `resync` result restarts the decoder at the key frame.
 * **Stats** (the video panel's Stats button): bit rates, frames shown / late /
   skipped, audio buffer fill and target, resampling ratio in ppm, underruns and
   drops, A/V offset, arrival jitter, latency from arrival in the browser to
@@ -323,10 +327,16 @@ messages.
   signal at the mode's pitch: USB dial = click - 1 kHz, LSB click + 1 kHz
   (the SSB click pitch is a setting), CW: the carrier itself. On the
   overview, pressing and dragging keeps tuning; on the zoom a drag moves the
-  dial with the pointer, the wheel / two-finger scroll and the arrow keys
-  tune in 10 Hz (CW) or 50 Hz (SSB) steps (Shift: x10; Ctrl + wheel zooms).
-  The frequency digits tune per digit (wheel, drag, keys), the Tune knob in
-  fine steps. A mode change keeps the signal heard at the pitch where it
+  dial with the pointer, the wheel / two-finger scroll (HamUI's
+  `wheelTune`) and the arrow keys tune in 10 Hz (CW) or 50 Hz (SSB) steps
+  (arrow keys with Shift: x10; Shift + wheel pans, Ctrl + wheel zooms).
+  The frequency digits tune per digit (wheel, drag, keys), the endless Tune
+  knob one fine step per detent (drag, wheel, arrow keys).
+* **Markers.** The overview shows this browser's receiver as HamUI's `own`
+  marker (accent dial, shaded passband, "You · USB" in the top label row)
+  and the other users' as `dim` markers (grey, dashed, their passbands
+  shaded on the spectrum and edged on the waterfall); labels stack in three
+  rows, then "+n". The zoom shows the others the same way. A mode change keeps the signal heard at the pitch where it
   was (USB -> CW moves the dial up by the CW pitch, and back). The band
   plan strip's beacons tune with their mode.
 * **S-meter.** From the 10 Hz meter messages: the passband level in dBFS,
@@ -338,10 +348,13 @@ messages.
 * **Sound.** The 12 kHz int16 blocks go to `AudioStreamPlayer` with their
   arrival time (the socket stamps each message) and the sample counter as
   the stream time; its jitter-adaptive target starts at 80 ms (the
-  receiver card's option, 40-300 ms). A gap (the flag, or a counter that
-  skips) of up to 250 ms is filled with silence at its place; a longer one,
-  or a new session, flushes the buffer (playback restarts at the target).
-  Retunes and mode changes are no gaps. Clicking the Narrowband tab starts
+  receiver card's option, 40-300 ms; `startReserve: 0`, so it applies from
+  the start). A gap (the flag, or a counter that skips) of up to 250 ms is
+  played as silence at its place (`AudioStreamPlayer` `fillGaps`, counted
+  in its `gaps` / `gapSeconds`); after a longer one the blocks play on
+  (the buffer has run dry and restarts at the target); a new session or a
+  counter going back flushes the buffer. Retunes and mode changes are no
+  gaps. Clicking the Narrowband tab starts
   the sound (a user gesture); otherwise the receiver shows "Turn sound on".
 * **No free channel.** With all receivers taken, `nb.open` fails
   (`no_free_channel`): the receiver card lists who holds them and offers

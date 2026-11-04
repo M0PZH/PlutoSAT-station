@@ -4,9 +4,14 @@ import {
   sMeter, DEFAULT_S_CAL_DB, dialForClick, dialForModeChange, audioPitchOf, rfPassband, audioPassband, ssbEdges, clampDial, fineStep,
 } from '../../src/nb/tuning.js';
 import { NbTimeline } from '../../src/nb/timeline.js';
-import { qo100Narrowband, segmentAt, NB_SEGMENTS } from '../../src/nb/bandplan.js';
+import { resolve } from 'node:path';
 import { parseFrame, buildFrame, KIND, spectrumStream } from '../../src/api/frames.js';
 import { Subscriptions } from '../../src/api/socket.js';
+
+// HamUI's channel plans (the pinned source; vite aliases 'hamui' to it)
+const hamui = process.env.HAMUI_DIR ? resolve(process.env.HAMUI_DIR) : resolve(import.meta.dirname, '../../node_modules/hamui');
+const { bandplans, regionAt } = await import(resolve(hamui, 'src/js/ham/channels.js'));
+const { AudioRing } = await import(resolve(hamui, 'src/js/media/audio-core.js'));
 
 const IF = (mhz) => Math.round(mhz * 1e6 - 9750e6);
 
@@ -90,26 +95,37 @@ test('VFO limits and fine steps', () => {
   assert.equal(fineStep('usb', true), 500);
 });
 
-test('NB audio timeline: continuous blocks, short gaps filled with silence, long gaps and new sessions restart', () => {
-  const t = new NbTimeline({ rate: 12000, maxFillS: 0.25 });
+test('NB audio timeline: continuous blocks play on, a new session or a counter going back restarts', () => {
+  const t = new NbTimeline();
   assert.equal(t.block({ counter: 0, samples: 360, gap: true, session: 1 }).action, 'restart');   // the first block
   assert.equal(t.block({ counter: 360, samples: 360, session: 1 }).action, 'push');
-  assert.equal(t.block({ counter: 720, samples: 360, session: 1 }).action, 'push');
-  // two blocks dropped in the queue (gap flag, the counter shows 720 missing samples)
-  assert.deepEqual(t.block({ counter: 1800, samples: 360, gap: true, session: 1 }), { action: 'fill', silence: 720 });
-  assert.equal(t.block({ counter: 2160, samples: 360, session: 1 }).action, 'push');
-  // a counter jump without the flag is a gap too
-  assert.deepEqual(t.block({ counter: 2880, samples: 360, session: 1 }), { action: 'fill', silence: 360 });
-  // more than 250 ms missing: start over
-  assert.equal(t.block({ counter: 3240 + 6000, samples: 360, gap: true, session: 1 }).action, 'restart');
-  // a new session (counter from 0)
+  // gaps (flag and / or a counter skipping ahead) are the player's job (fillGaps): push at the counter
+  assert.equal(t.block({ counter: 1800, samples: 360, gap: true, session: 1 }).action, 'push');
+  assert.equal(t.block({ counter: 2880, samples: 360, session: 1 }).action, 'push');
+  assert.equal(t.block({ counter: 3240 + 60000, samples: 360, gap: true, session: 1 }).action, 'push');
+  // a new session (counter from 0), a counter going backwards
   assert.equal(t.block({ counter: 0, samples: 360, gap: true, session: 2 }).action, 'restart');
   assert.equal(t.block({ counter: 360, samples: 360, session: 2 }).action, 'push');
-  // a flagged block with nothing missing (e.g. a ring overrun reported late) plays on
-  assert.equal(t.block({ counter: 720, samples: 360, gap: true, session: 2 }).action, 'push');
-  assert.equal(t.stats.silence, 1080);
+  assert.equal(t.block({ counter: 0, samples: 360, session: 2 }).action, 'restart');
+  assert.equal(t.stats.restarts, 3);
+  assert.equal(t.stats.flagged, 4);
   t.reset();
   assert.equal(t.block({ counter: 1080, samples: 360, session: 2 }).action, 'restart');
+});
+
+test('NB audio gaps: HamUI\'s AudioRing plays a skipped counter stretch as silence, up to maxGap', () => {
+  // the ring as NbAudio configures the player: 12 kHz in, gaps filled up to 250 ms
+  const ring = new AudioRing({ inRate: 12000, outRate: 48000, target: 0.08, fillGaps: true, maxGap: 0.25 });
+  const blk = () => [new Float32Array(360).fill(0.5)];
+  const at = (counter) => (counter / 12000) * 90000;      // the stream time NbAudio passes (time = counter / 12000)
+  ring.push(blk(), at(0));
+  ring.push(blk(), at(360));
+  ring.push(blk(), at(1800));                              // 1080 samples (90 ms) missing
+  assert.equal(ring.stats.gaps, 1);
+  assert.ok(Math.abs(ring.stats.gapSeconds - 0.09) < 1e-9);
+  assert.equal(ring.frames, 3 * 360 + 1080);              // 3 blocks + the silence
+  ring.push(blk(), at(2160 + 6000));                       // 500 ms missing: more than maxGap, plays on
+  assert.equal(ring.stats.gaps, 1);
 });
 
 test('binary kinds 5 (NB audio) and 6 (NB meter) and the 1.1 media epoch', () => {
@@ -158,15 +174,17 @@ test('subscriptions: spectrum options per stream, one subscribe each', () => {
   assert.deepEqual(s.diff(), []);
 });
 
-test('NB band plan: AMSAT-DL segments, contiguous, in the HamUI plan format', () => {
-  assert.equal(NB_SEGMENTS[0].from, 10489.5e6);
-  assert.equal(NB_SEGMENTS.at(-1).to, 10490e6);
-  for (let i = 1; i < NB_SEGMENTS.length; i++) assert.equal(NB_SEGMENTS[i].from, NB_SEGMENTS[i - 1].to);
-  assert.equal(segmentAt(10489.525e6).label, 'CW');
-  assert.equal(segmentAt(10489.700e6).label, 'SSB');
-  assert.equal(segmentAt(10489.860e6).label, 'Emerg');
-  assert.equal(segmentAt(10490.1e6), null);
-  assert.equal(qo100Narrowband.select, 'rx');
-  assert.equal(qo100Narrowband.regions.length, NB_SEGMENTS.length);
-  assert.ok(qo100Narrowband.fixed.some((f) => f.hz === 10489.750e6 && f.rxOnly));
+test('NB band plan: HamUI\'s AMSAT-DL plan, regions with the mode a click suggests', () => {
+  const p = bandplans.qo100Narrowband;
+  assert.equal(p, bandplans.qo100Narrowband2020);
+  assert.equal(p.regions[0].from, 10489.5e6);
+  assert.equal(p.regions.at(-1).to, 10490e6);
+  for (let i = 1; i < p.regions.length; i++) assert.equal(p.regions[i].from, p.regions[i - 1].to);
+  assert.equal(regionAt(p, 10489.525e6).label, 'CW');
+  assert.equal(regionAt(p, 10489.525e6).data.mode, 'cw');
+  assert.equal(regionAt(p, 10489.700e6).label, 'SSB');
+  assert.equal(regionAt(p, 10489.860e6).label, 'Emerg');
+  assert.equal(regionAt(p, 10490.1e6), null);
+  assert.equal(p.select, 'rx');
+  assert.ok(p.fixed.some((f) => f.hz === 10489.750e6 && f.rxOnly && f.data.mode === 'usb'));
 });

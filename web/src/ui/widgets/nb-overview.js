@@ -4,13 +4,16 @@
 // other users' receivers (dimmed markers). Click or press-and-drag tunes:
 // the clicked signal lands at the mode's pitch (USB: dial = click - 1 kHz,
 // LSB: + 1 kHz, CW: the carrier itself).
-import { Panadapter } from 'hamui';
+import { Panadapter, bandplans } from 'hamui';
 import { spectrumRange } from '../../api/frames.js';
-import { qo100Narrowband } from '../../nb/bandplan.js';
-import { dialForClick, rfPassband, DEFAULT_SSB_PITCH, modeLabel } from '../../nb/tuning.js';
+import { dialForClick, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { formatMHz } from '../../freq.js';
 import { el } from '../util.js';
-import { otherReceivers } from './nb-common.js';
+import { receiverMarkers } from './nb-common.js';
+
+// AMSAT-DL's narrowband plan (2020-02-14) as HamUI ships it; region and
+// fixed-channel `data.mode` is the mode a click there suggests
+const PLAN = bandplans.qo100Narrowband;
 
 export default {
   type: 'nb-overview',
@@ -42,7 +45,7 @@ export default {
     const pan = new Panadapter(host, {
       centerHz: centre, spanHz: st.nbConfig?.span_hz ?? 600e3, minSpan: 3e3, tuneStep: 10,
       minDb: o.minDb, maxDb: o.maxDb, wfMinDb: o.wfMinDb, wfMaxDb: o.wfMaxDb, dbStep: 10,
-      channels: o.plan ? qo100Narrowband : null,
+      channels: o.plan ? PLAN : null,
       dragTune: 'press',
       spectrum: { averaging: 0.6, peakHold: false },
       waterfall: { colormap: o.colormap, rows: 400 },
@@ -81,20 +84,14 @@ export default {
       setStatus(parts.join(' · '));
     }
 
-    // this browser's receiver: dial and passband; the others as dimmed markers
+    // this browser's receiver: the dial and an `own` marker (its passband and
+    // the "You" label in the top row); the others as `dim` markers
     function sync() {
       const s = store.state, w = s.nbWant, lnb = s.lnbLo;
       const on = !!s.nbSession;
-      if (w?.freq_hz) {
-        pan.setDial(w.freq_hz + lnb);
-        pan.setPassband(rfPassband(w.mode, w.filter_hz, w.cw_pitch_hz));
-      } else { pan.setDial(null); pan.setPassband(null); }
+      pan.setDial(w?.freq_hz ? w.freq_hz + lnb : null);
       host.classList.toggle('is-idle', !on);
-      const marks = o.others ? otherReceivers(s).map((r) => ({
-        hz: (r.passband[0] + r.passband[1]) / 2 + lnb, width: r.passband[1] - r.passband[0],
-        color: 'fg-faint', dashed: true, label: `${r.name} ${modeLabel(r.mode)}`,
-      })) : [];
-      pan.setMarkers(marks);
+      pan.setMarkers(receiverMarkers(s, { own: true, others: o.others }));
       status();
     }
 
@@ -122,7 +119,7 @@ export default {
         pan.waterfall.setColormap(n.colormap);
         pan.spectrum.setLevels(Math.min(n.minDb, n.maxDb - 10), n.maxDb);
         pan.waterfall.setLevels(Math.min(n.wfMinDb, n.wfMaxDb - 5), n.wfMaxDb);
-        pan.setChannels(n.plan ? qo100Narrowband : null);
+        pan.setChannels(n.plan ? PLAN : null);
         o.others = n.others;
         sync();
       },

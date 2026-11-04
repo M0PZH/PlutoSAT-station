@@ -3,7 +3,7 @@
 // meter messages), sound (on / volume / mute) and the session's figures.
 // When all receivers are taken it says who holds them and offers to watch
 // the overview only.
-import { FrequencyDisplay, Knob, Meter, Segmented } from 'hamui';
+import { FrequencyDisplay, Knob, Meter, Segmented, bandplans, regionAt } from 'hamui';
 import { sMeter, DEFAULT_S_CAL_DB, modeLabel, fineStep, MODES, DEFAULT_FILTERS, AGC_PRESETS } from '../../nb/tuning.js';
 import { formatMHz } from '../../freq.js';
 import { el, kvGrid, showError } from '../util.js';
@@ -50,9 +50,9 @@ export default {
     const agcEl = el('div', { class: 'ham-seg ham-seg-sm' });
     const agc = new Segmented(agcEl, { label: 'AGC', items: AGC_PRESETS.map((a) => ({ value: a, label: AGC_LABEL[a] })), value: store.state.nbWant.agc });
 
-    // tuning knob: endless (it is re-centred after each turn); one step = the fine step of the mode
+    // tuning knob: HamUI's endless knob, one detent = the fine step of the mode
     const tuneEl = el('div');
-    const tune = new Knob(tuneEl, { min: -50, max: 50, step: 1, value: 0, label: 'Tune', size: 'sm', format: () => '', haptics: true, defaultValue: 0 });
+    const tune = new Knob(tuneEl, { endless: true, step: fineStep(store.state.nbWant.mode), unit: 'Hz', label: 'Tune', size: 'sm', haptics: true });
     const volEl = el('div');
     const vol = new Knob(volEl, { min: 0, max: 100, step: 1, value: Math.round(store.state.nbVolume * 100), label: 'Volume', unit: '%', size: 'sm', defaultValue: 80 });
     const muteBtn = el('button', { class: 'ham-btn ham-btn-sm', type: 'button', 'aria-label': 'Mute' });
@@ -87,12 +87,8 @@ export default {
     offs.push(mode.on('change', (e) => nb.set({ mode: e.detail.value })));
     offs.push(filter.on('change', (e) => nb.set({ filter_hz: +e.detail.value })));
     offs.push(agc.on('change', (e) => nb.set({ agc: e.detail.value })));
-    let tunePrev = 0;
     offs.push(tune.on('change', (e) => {
-      const v = e.detail.value, d = v - tunePrev;
-      tunePrev = v;
-      if (d) nb.set({ freq_hz: store.state.nbWant.freq_hz + d * fineStep(store.state.nbWant.mode) });
-      if (Math.abs(v) >= 40) { tune.set(0, { silent: true }); tunePrev = 0; }
+      if (e.detail.steps) nb.set({ freq_hz: store.state.nbWant.freq_hz + e.detail.steps * fineStep(store.state.nbWant.mode) });
     }));
     offs.push(vol.on('change', (e) => {
       nb.setVolume(e.detail.value / 100, false);
@@ -141,6 +137,7 @@ export default {
         filter.setItems(list.map((hz) => ({ value: String(hz), label: filterLabel(w.mode, hz) })), String(w.filter_hz));
       }
       filter.select(String(w.filter_hz), { silent: true });
+      if (tune.options.step !== fineStep(w.mode)) { tune.options.step = fineStep(w.mode); tune.render(); }
       agc.select(w.agc, { silent: true });
 
       // badge and the notice panel
@@ -198,7 +195,9 @@ export default {
       details.set('delay', sess?.audio_delay_ms != null ? `${sess.audio_delay_ms.toFixed(1)} ms` : '—');
       details.set('agc', lastMeter ? `${lastMeter.agcDb.toFixed(1)} dB` : '—');
       details.set('level', lastMeter ? `${lastMeter.levelDb.toFixed(1)} dBFS · ${sMeter(lastMeter.levelDb, s.sCalDb ?? DEFAULT_S_CAL_DB).dbm.toFixed(0)} dBm` : '—');
-      setStatus(sess ? `${modeLabel(w.mode)} · ${filterLabel(w.mode, w.filter_hz)} · AGC ${w.agc}` : '');
+      // the band plan segment the dial is in (AMSAT-DL plan)
+      const seg = w.freq_hz ? regionAt(bandplans.qo100Narrowband, w.freq_hz + lnb) : null;
+      setStatus(sess ? [`${modeLabel(w.mode)} · ${filterLabel(w.mode, w.filter_hz)} · AGC ${w.agc}`, seg && `${seg.label} segment`].filter(Boolean).join(' · ') : '');
     }
 
     offs.push(store.watch(['nbWant', 'nbSession', 'nbState', 'nbError', 'nbTable', 'nbConfig', 'lnbLo', 'nbMuted', 'nbVolume'], render));
