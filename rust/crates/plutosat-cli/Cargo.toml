@@ -1,0 +1,18 @@
+[package]
+name = "plutosat-cli"
+version = "0.1.0"
+edition = "2021"
+description = "plutosat: command-line tools for the PlutoSAT PL cores (DVB-S2 TX/RX, nbiq, rx-awgn, ts-prbs, self-test)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "plutosat"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+plutosat-dsp = { path = "../plutosat-dsp" }
+plutosat-hw = { path = "../plutosat-hw" }
+plutosat-regs = { path = "../plutosat-regs" }
