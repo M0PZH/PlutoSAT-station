@@ -3,7 +3,7 @@
 //! [`RegIo`] so it runs on the UIO maps and on the simulated core
 //! ([`super::fake`]) alike.
 
-use plutosat_dsp::dvbs2::rx::{snap_point, PacketHeader, RxSetup, StatusRegs};
+use plutosat_dsp::dvbs2::rx::{snap_point, PacketHeader, PlsRegs, RxSetup, StatusRegs};
 use plutosat_hw::{AxiDmac, CoreDev, DmaBuf, RegIo, RegIoExt, RxRing, Uio, UioMap};
 use plutosat_regs::dvbs2_rx as reg;
 
@@ -18,6 +18,12 @@ pub trait RxHw: Send {
     /// Disable the core and the DMA.
     fn stop(&mut self);
     fn status(&self) -> StatusRegs;
+    /// The core's VERSION register.
+    fn version(&self) -> u32;
+    /// PLS_DATA (the last confident decode of a data header) on a core
+    /// with the PLS decoder (>= 1.2), else None. One register read: cheap
+    /// enough for every poll.
+    fn pls_data(&self) -> Option<u32>;
     /// Copy the oldest completed DMA packet into `out` (header + BBFRAME,
     /// [`PacketHeader::copy_bytes`] long) and release its slot.
     fn poll_packet(&mut self, out: &mut [u8]) -> Result<Option<usize>, String>;
@@ -33,6 +39,7 @@ pub struct PlRx<R: RegIo, D: RegIo, B: RegIo> {
     /// Keeps the core's UIO device (and its flock) open.
     _uio: Option<Uio>,
     running: bool,
+    version: u32,
 }
 
 pub type BoardRx = PlRx<UioMap, UioMap, UioMap>;
@@ -59,7 +66,8 @@ impl<R: RegIo, D: RegIo, B: RegIo> PlRx<R, D, B> {
             return Err(format!("dvbs2-rx core not found (ID {id:08x})"));
         }
         let ring = RxRing::new(AxiDmac::new(dmac), DmaBuf::new(buf, buf_phys), PKT_BYTES, NSLOTS).map_err(|e| e.to_string())?;
-        Ok(PlRx { regs, ring, _uio: uio, running: false })
+        let version = regs.read32(reg::CORE.version_offset);
+        Ok(PlRx { regs, ring, _uio: uio, running: false, version })
     }
 
     fn sleep_us(us: u64) {
@@ -71,6 +79,7 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for PlRx<R, D, B> {
     fn start(&mut self, s: &RxSetup) -> Result<(), String> {
         let d = &self.regs;
         let version = d.read32(reg::CORE.version_offset);
+        self.version = version;
         s.check_version(version).map_err(|e| e.0)?;
         d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
         Self::sleep_us(10);
@@ -100,6 +109,10 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for PlRx<R, D, B> {
         // the timing integrator's start value (core 1.2): taken at the soft reset below
         if RxSetup::has_timing_integ(version) {
             d.write32(reg::TIMING_INTEG.offset, s.timing_integ0 as u32);
+        }
+        // the PLS decoder's frequency grid (core 1.2), if not the default
+        if let (Some(v), true) = (s.pls_cfg, RxSetup::has_pls(version)) {
+            d.wr(reg::PLS_CFG, v);
         }
         // DMA: reset the controller, queue transfers
         self.ring.start().map_err(|e| e.to_string())?;
@@ -143,7 +156,25 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for PlRx<R, D, B> {
             bch_biterr: d.rd(reg::BCH_BITERR),
             in_ovf: d.rd(reg::IN_OVERFLOWS),
             ddc_dropped: d.rd(reg::DDC_DROPPED),
+            pls: RxSetup::has_pls(self.version).then(|| PlsRegs {
+                last: d.rd(reg::PLS_LAST),
+                data: d.rd(reg::PLS_DATA),
+                freq: d.rd(reg::PLS_FREQ),
+                best: d.rd(reg::PLS_BEST),
+                second: d.rd(reg::PLS_SECOND),
+                diff: d.rd(reg::PLS_DIFF),
+                seen: d.rd(reg::PLS_SEEN),
+                skipped: d.rd(reg::PLS_SKIPPED),
+            }),
         }
+    }
+
+    fn version(&self) -> u32 {
+        self.version
+    }
+
+    fn pls_data(&self) -> Option<u32> {
+        RxSetup::has_pls(self.version).then(|| self.regs.rd(reg::PLS_DATA))
     }
 
     fn poll_packet(&mut self, out: &mut [u8]) -> Result<Option<usize>, String> {

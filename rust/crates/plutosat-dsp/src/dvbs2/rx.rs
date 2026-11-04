@@ -80,6 +80,14 @@ pub const VERSION_CIC: u32 = 0x0001_0100;
 /// First core version whose TIMING_INTEG takes a start value (written
 /// before the soft reset): the timing loop starts at the rate offset.
 pub const VERSION_TIMING_INTEG: u32 = 0x0001_0200;
+/// First core version with the PLS decoder (PLS_* registers 0xB8..0xD8;
+/// older cores read 0 there).
+pub const VERSION_PLS: u32 = 0x0001_0200;
+/// PLS_CFG grid step written with `--pls-grid` (turns x 2^16 per symbol,
+/// ~0.004 cycles/symbol, the reset value).
+pub const PLS_GRID_STEP: u32 = 262;
+/// Largest PLS grid half width H (PLS_CFG.H, 6 bits).
+pub const PLS_GRID_MAX: u32 = 63;
 
 /// Start value of the timing integrator (TIMING_INTEG, Q.24 samples per
 /// symbol): `round(2 (nominal / actual - 1) 2^24)`, nominal = the exact
@@ -347,6 +355,10 @@ pub struct RxParams {
     /// decimation's exact rate (plutosatd: within 0.5 %); sets
     /// [`RxSetup::timing_integ0`]. None: the exact rate.
     pub requested_rate: Option<f64>,
+    /// PLS decoder frequency grid half width H (`--pls-grid`, 0..=63;
+    /// hypotheses -H..H x 0.004 cycles/symbol). None: the core's reset
+    /// value (32). Only for cores with VERSION >= [`VERSION_PLS`].
+    pub pls_grid: Option<u32>,
 }
 
 impl Default for RxParams {
@@ -363,6 +375,7 @@ impl Default for RxParams {
             ddc_gain: 4,
             iterations: 30,
             requested_rate: None,
+            pls_grid: None,
         }
     }
 }
@@ -409,6 +422,9 @@ pub struct RxSetup {
     /// TIMING_INTEG start value ([`timing_integ0`]; 0 without a requested
     /// rate); write it only to cores with VERSION >= [`VERSION_TIMING_INTEG`].
     pub timing_integ0: i32,
+    /// PLS_CFG value `H | 262 << 16` when a grid was given; write it only to
+    /// cores with VERSION >= [`VERSION_PLS`].
+    pub pls_cfg: Option<u32>,
 }
 
 impl RxParams {
@@ -454,7 +470,8 @@ impl RxParams {
                 if fs <= FS_MAX
                     && self.ddc_gain <= 8
                     && (1..=63).contains(&self.iterations)
-                    && self.gold < GOLD_CODES =>
+                    && self.gold < GOLD_CODES
+                    && self.pls_grid.is_none_or(|h| h <= PLS_GRID_MAX) =>
             {
                 c
             }
@@ -493,6 +510,7 @@ impl RxParams {
             pll_kp: PLL_KP,
             pll_ki: PLL_KI,
             ldpc_max_it: self.iterations,
+            pls_cfg: self.pls_grid.map(|h| h | PLS_GRID_STEP << 16),
         })
     }
 }
@@ -523,6 +541,11 @@ impl RxSetup {
     /// Whether a core of this VERSION takes the TIMING_INTEG start value.
     pub fn has_timing_integ(version: u32) -> bool {
         version >= VERSION_TIMING_INTEG
+    }
+
+    /// Whether a core of this VERSION has the PLS decoder.
+    pub fn has_pls(version: u32) -> bool {
+        version >= VERSION_PLS
     }
 
     /// The text `dvbs2-rx --dump-coefs` prints (32 RRC lines, the DDC
@@ -688,6 +711,184 @@ pub struct StatusRegs {
     pub bch_biterr: u32,
     pub in_ovf: u32,
     pub ddc_dropped: u32,
+    /// The PLS decoder's registers; None on a core older than
+    /// [`VERSION_PLS`] (read them only there).
+    pub pls: Option<PlsRegs>,
+}
+
+/// Raw PLS decoder registers (`R_PLS_...`, 0xB8..0xD8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlsRegs {
+    pub last: u32,
+    pub data: u32,
+    pub freq: u32,
+    pub best: u32,
+    pub second: u32,
+    pub diff: u32,
+    pub seen: u32,
+    pub skipped: u32,
+}
+
+/// Names of all 32 MODCODs as the PLS decoder reports them (dvbs2_rx.c
+/// `pls_names`): 0 dummy, 1..11 QPSK, 12..17 8PSK, 18..23 16APSK, 24..28
+/// 32APSK, 29..31 reserved.
+pub const PLS_NAMES: [&str; 32] = [
+    "dummy", "qpsk1/4", "qpsk1/3", "qpsk2/5", "qpsk1/2", "qpsk3/5", "qpsk2/3", "qpsk3/4", "qpsk4/5", "qpsk5/6",
+    "qpsk8/9", "qpsk9/10", "8psk3/5", "8psk2/3", "8psk3/4", "8psk5/6", "8psk8/9", "8psk9/10", "16apsk2/3",
+    "16apsk3/4", "16apsk4/5", "16apsk5/6", "16apsk8/9", "16apsk9/10", "32apsk3/4", "32apsk4/5", "32apsk5/6",
+    "32apsk8/9", "32apsk9/10", "reserved29", "reserved30", "reserved31",
+];
+
+/// PLS_LAST / PLS_DATA bits.
+pub const PLS_PILOTS: u32 = 1 << 8;
+pub const PLS_SHORT: u32 = 1 << 9;
+pub const PLS_CONF: u32 = 1 << 12;
+pub const PLS_CARRIER: u32 = 1 << 13;
+pub const PLS_GRID: u32 = 1 << 14;
+pub const PLS_VALID: u32 = 1 << 15;
+/// The PLS code bits of PLS_LAST / PLS_DATA: MODCOD, pilots, short.
+pub const PLS_CODE_MASK: u32 = 0x31F;
+
+/// One PLS decode (a PLS_LAST or PLS_DATA word).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlsDecode {
+    /// MODCOD 0..31 (0: dummy frame).
+    pub modcod: u32,
+    pub pilots: bool,
+    pub short: bool,
+    /// best > 2 x the best other code at the same frequency, best > 2^8.
+    pub confident: bool,
+    /// Decided at the carrier loop's frequency.
+    pub carrier: bool,
+    /// The frequency grid was searched.
+    pub grid: bool,
+    /// A decode since reset (else the rest is meaningless).
+    pub valid: bool,
+    /// Decodes (PLS_LAST) / confident data decodes (PLS_DATA), wrapping.
+    pub count: u16,
+}
+
+impl PlsDecode {
+    pub fn from_reg(v: u32) -> PlsDecode {
+        PlsDecode {
+            modcod: v & 31,
+            pilots: v & PLS_PILOTS != 0,
+            short: v & PLS_SHORT != 0,
+            confident: v & PLS_CONF != 0,
+            carrier: v & PLS_CARRIER != 0,
+            grid: v & PLS_GRID != 0,
+            valid: v & PLS_VALID != 0,
+            count: (v >> 16) as u16,
+        }
+    }
+
+    /// The code bits (MODCOD | pilots << 8 | short << 9): what two decodes
+    /// must share to be "equal".
+    pub fn code(&self) -> u32 {
+        self.modcod | (self.pilots as u32) << 8 | (self.short as u32) << 9
+    }
+
+    /// MODCOD name ("qpsk3/4", "8psk2/3", "dummy", ...).
+    pub fn name(&self) -> &'static str {
+        PLS_NAMES[self.modcod as usize & 31]
+    }
+
+    /// The MODCOD if this receiver decodes it: QPSK, normal frames.
+    pub fn qpsk(&self) -> Option<Modcod> {
+        if self.short {
+            return None;
+        }
+        Modcod::from_modcod(self.modcod)
+    }
+
+    /// Differs from the configured MODCOD / pilots (the status line's `!`).
+    pub fn differs(&self, modcod: Modcod, pilots: bool) -> bool {
+        self.modcod != modcod.modcod() || self.pilots != pilots || self.short
+    }
+}
+
+/// Decoded PLS decoder status.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlsStatus {
+    /// The last decode (data or dummy header).
+    pub last: PlsDecode,
+    /// The last confident decode of a data header (MODCOD != 0).
+    pub data: PlsDecode,
+    /// Frequency of the last decode's hypothesis relative to the DDC, Hz
+    /// (PLS_FREQ, +-0.002 cycles/symbol).
+    pub freq_hz: f64,
+    pub best: u32,
+    pub second: u32,
+    /// Confident data decodes whose MODCOD (or frame size) / pilots differ
+    /// from the configured ones (wrapping).
+    pub diff_modcod: u16,
+    pub diff_pilots: u16,
+    /// Bit m: a confident normal-frame decode of MODCOD m since cleared.
+    pub seen: u32,
+    /// Headers not decoded because the decoder was busy (wrapping).
+    pub skipped: u16,
+}
+
+impl PlsStatus {
+    pub fn decode(r: &PlsRegs, sym_rate: f64) -> PlsStatus {
+        PlsStatus {
+            last: PlsDecode::from_reg(r.last),
+            data: PlsDecode::from_reg(r.data),
+            freq_hz: r.freq as i32 as f64 / 4294967296.0 * sym_rate,
+            best: r.best & 0x3FFFF,
+            second: r.second & 0x3FFFF,
+            diff_modcod: r.diff as u16,
+            diff_pilots: (r.diff >> 16) as u16,
+            seen: r.seen,
+            skipped: r.skipped as u16,
+        }
+    }
+
+    /// The signal's frequency from the DDC (Hz) by the last decode, as
+    /// `dvbs2-rx --detect` reports it: the carrier's estimate (`freq_hz`
+    /// of [`RxStatus`]) if the decode used it, else the decoder's
+    /// hypothesis; None when the last decode was not confident.
+    pub fn signal_freq_hz(&self, carrier_freq_hz: f64) -> Option<f64> {
+        self.last.confident.then_some(if self.last.carrier { carrier_freq_hz } else { self.freq_hz })
+    }
+}
+
+/// `dvbs2-rx --detect`: `count` equal confident decodes of data headers in
+/// a row. Feed it PLS_DATA readings; it counts new decodes only (by the
+/// COUNT field).
+#[derive(Debug, Clone, Copy)]
+pub struct PlsDetector {
+    count: u32,
+    n0: u16,
+    n: u32,
+    code: u32,
+}
+
+impl PlsDetector {
+    /// Start with the current PLS_DATA value (decodes before it are old).
+    pub fn new(count: u32, pls_data: u32) -> PlsDetector {
+        PlsDetector { count: count.max(1), n0: (pls_data >> 16) as u16, n: 0, code: 0 }
+    }
+
+    /// A PLS_DATA reading: the decoded code when it brings a new decode
+    /// that completes (or continues) `count` equal decodes in a row; None
+    /// without a new decode.
+    pub fn update(&mut self, pls_data: u32) -> Option<PlsDecode> {
+        let n = (pls_data >> 16) as u16;
+        if n == self.n0 {
+            return None;
+        }
+        self.n0 = n;
+        let c = pls_data & PLS_CODE_MASK;
+        self.n = if self.n > 0 && c == self.code { self.n + 1 } else { 1 };
+        self.code = c;
+        (self.n >= self.count).then(|| PlsDecode::from_reg(self.code | PLS_VALID | PLS_CONF | (n as u32) << 16))
+    }
+
+    /// Equal decodes in a row so far.
+    pub fn run(&self) -> u32 {
+        self.n
+    }
 }
 
 /// Decoded status, the quantities of the dvbs2-rx status line.
@@ -713,6 +914,8 @@ pub struct RxStatus {
     pub carrier_retype: u32,
     /// IN_OVF + DDC_DROPPED.
     pub overflows: u32,
+    /// The PLS decoder (cores >= [`VERSION_PLS`]).
+    pub pls: Option<PlsStatus>,
 }
 
 impl RxStatus {
@@ -738,15 +941,19 @@ impl RxStatus {
             false_lock: r.carrier_acq >> 16,
             carrier_retype: r.carrier_retype,
             overflows: r.in_ovf.wrapping_add(r.ddc_dropped),
+            pls: r.pls.as_ref().map(|p| PlsStatus::decode(p, sym_rate)),
         }
     }
 }
 
 /// The dvbs2-rx status line (without the leading `\r`), character for
 /// character: `ber` from [`BerMeter::update`], `ts_packets`, `crc_errors`
-/// and `bad` from the [`FrameTracker`].
+/// and `bad` from the [`FrameTracker`]. With the PLS decoder it ends with
+/// the last confident decode of a data header (`, PLS qpsk3/4 pilots`, `!`
+/// when it is not the configured `modcod` / `pilots`, `, PLS -` before one).
 pub fn status_line(
     modcod: Modcod,
+    pilots: bool,
     s: &RxStatus,
     ber: (f64, f64),
     ts_packets: u64,
@@ -754,9 +961,20 @@ pub fn status_line(
     bad: u64,
 ) -> String {
     use crate::cfmt::{e, f};
+    let pls = match &s.pls {
+        None => String::new(),
+        Some(p) if p.data.valid => format!(
+            ", PLS {}{}{}{}",
+            p.data.name(),
+            if p.data.pilots { " pilots" } else { "" },
+            if p.data.short { " short" } else { "" },
+            if p.data.differs(modcod, pilots) { "!" } else { "" }
+        ),
+        Some(_) => ", PLS -".to_string(),
+    };
     format!(
         "{} {}, {} Hz, Es/N0 {} dB, BER {} (after LDPC {}), AGC {}, frames {} (LDPC failed {}, BCH corrected {} failed {}, dropped {}), \
-         TS {} (CRC {}, bad {}), fs {}/{}/{}, acq {} fa {} retype {}, ovf {}   ",
+         TS {} (CRC {}, bad {}), fs {}/{}/{}, acq {} fa {} retype {}, ovf {}{}   ",
         modcod.name(),
         s.fs_state,
         f(s.freq_hz, 0, true),
@@ -778,7 +996,8 @@ pub fn status_line(
         s.carrier_acq,
         s.false_lock,
         s.carrier_retype,
-        s.overflows
+        s.overflows,
+        pls
     )
 }
 
@@ -813,6 +1032,27 @@ pub fn snap_point(v: u32) -> (i16, i16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pls_detector() {
+        let w = |code: u32, n: u32| code | PLS_VALID | PLS_CONF | n << 16;
+        let mut d = PlsDetector::new(3, w(7, 5));
+        assert_eq!(d.update(w(7, 5)), None, "old decode");
+        assert_eq!(d.update(w(7, 6)), None);
+        assert_eq!(d.update(w(7, 6)), None, "no new decode");
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 7)), None, "another code starts a new run");
+        assert_eq!(d.run(), 1);
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 8)), None);
+        let r = d.update(w(7 | PLS_PILOTS, 9)).unwrap();
+        assert_eq!((r.modcod, r.pilots, r.short, r.name(), r.qpsk()), (7, true, false, "qpsk3/4", Modcod::from_modcod(7)));
+        assert_eq!(d.update(w(7 | PLS_PILOTS, 9)), None, "only on new decodes");
+        assert!(d.update(w(7 | PLS_PILOTS, 10)).is_some());
+        // the count wraps
+        let mut d = PlsDetector::new(1, w(1, 0xFFFF));
+        assert_eq!(d.update(w(13, 0)).unwrap().qpsk(), None, "8psk2/3");
+        assert_eq!(PlsDecode::from_reg(w(13, 0)).name(), "8psk2/3");
+        assert_eq!(PlsDecode::from_reg(w(4 | PLS_SHORT, 0)).qpsk(), None, "short frames");
+    }
 
     #[test]
     fn model_constants() {

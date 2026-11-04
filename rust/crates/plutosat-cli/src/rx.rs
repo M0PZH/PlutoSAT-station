@@ -4,7 +4,10 @@
 //!   packet per BBFRAME) -> DMA buffer -> BBFRAME de-adaptation -> TS
 
 use crate::common::*;
-use plutosat_dsp::dvbs2::rx::{status_line, AdcRate, BerMeter, FrameTracker, PacketHeader, RxParams, RxSetup, RxStatus, StatusRegs};
+use plutosat_dsp::dvbs2::rx::{
+    status_line, AdcRate, BerMeter, FrameTracker, PacketHeader, PlsDecode, PlsDetector, PlsRegs, PlsStatus, RxParams, RxSetup, RxStatus,
+    StatusRegs, FS_STATES, VERSION_PLS,
+};
 use plutosat_dsp::modcod::Modcod;
 use plutosat_dsp::TS_LEN;
 use plutosat_hw::{stop, Ad9361, AxiDmac, CoreDev, DmaBuf, GainMode, RegIo, RxRing, UioMap};
@@ -78,6 +81,23 @@ pub struct RxArgs {
     /// print the filter coefficients and exit
     #[arg(long = "dump-coefs")]
     pub dump_coefs: bool,
+    /// detect the MODCOD and pilots from the PLHEADERs (any -m/-p will do;
+    /// the frame sync needs the right pilots or dummy frames): print them
+    /// (stdout: "MODCOD name pilots short offset_hz") and exit 0 after
+    /// --detect-count equal decodes of data headers, exit 1 after
+    /// --detect-timeout (core >= 1.2)
+    #[arg(long)]
+    pub detect: bool,
+    /// equal decodes in a row
+    #[arg(long = "detect-count", default_value = "3", value_parser = clap::value_parser!(u32).range(1..))]
+    pub detect_count: u32,
+    /// seconds
+    #[arg(long = "detect-timeout", default_value = "30")]
+    pub detect_timeout: f64,
+    /// PLS decoder frequency hypotheses -H..H x 0.004 cycles/symbol (core
+    /// default 32; 2H + 2 hypotheses x ~14 us must fit in a dummy frame)
+    #[arg(long = "pls-grid")]
+    pub pls_grid: Option<u32>,
 }
 
 /// `-F`: a rate in Hz (k/M suffix allowed) or "auto".
@@ -103,6 +123,7 @@ impl RxArgs {
             ddc_gain: self.ddc_gain,
             iterations: self.iterations,
             requested_rate: None,
+            pls_grid: self.pls_grid,
         }
     }
 }
@@ -200,6 +221,9 @@ impl Rx {
         d.wr(reg::PLL_KP, s.pll_kp);
         d.wr(reg::PLL_KI, s.pll_ki);
         d.wr(reg::LDPC_MAX_IT, s.ldpc_max_it);
+        if let (Some(v), true) = (s.pls_cfg, RxSetup::has_pls(d.version())) {
+            d.wr(reg::PLS_CFG, v);
+        }
         self.ring.dmac.start();
         // soft reset again so the core starts with the new configuration
         d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
@@ -230,7 +254,73 @@ impl Rx {
             bch_biterr: d.rd(reg::BCH_BITERR),
             in_ovf: d.rd(reg::IN_OVERFLOWS),
             ddc_dropped: d.rd(reg::DDC_DROPPED),
+            pls: RxSetup::has_pls(d.version()).then(|| PlsRegs {
+                last: d.rd(reg::PLS_LAST),
+                data: d.rd(reg::PLS_DATA),
+                freq: d.rd(reg::PLS_FREQ),
+                best: d.rd(reg::PLS_BEST),
+                second: d.rd(reg::PLS_SECOND),
+                diff: d.rd(reg::PLS_DIFF),
+                seen: d.rd(reg::PLS_SEEN),
+                skipped: d.rd(reg::PLS_SKIPPED),
+            }),
         }
+    }
+
+    /// `--detect` (dvbs2-rx's detect()): wait for `count` equal confident
+    /// PLS decodes of data headers in a row; print them on stdout
+    /// ("MODCOD name pilots short offset_hz"). Exit code 1 on a timeout.
+    pub fn detect(&self, count: u32, timeout: f64) -> Res<()> {
+        let d = &self.dev;
+        let p0 = d.rd(reg::PLS_DATA);
+        let mut det = PlsDetector::new(count, p0);
+        let mut n0 = p0 >> 16;
+        let t0 = now();
+        eprintln!("plutosat rx: detecting ({count} equal PLS decodes, {timeout:.0} s)");
+        let mut found = None;
+        while !stop::stopped() {
+            let p = d.rd(reg::PLS_DATA);
+            let r = det.update(p);
+            if p >> 16 != n0 {
+                n0 = p >> 16;
+                let c = PlsDecode::from_reg(p);
+                eprintln!("PLS {}{}{} ({})", c.name(), if c.pilots { " pilots" } else { "" }, if c.short { " short" } else { "" }, det.run());
+            }
+            if r.is_some() {
+                found = r;
+                break;
+            }
+            if now() - t0 > timeout {
+                break;
+            }
+            sleep_s(2e-3);
+        }
+        let Some(code) = found else {
+            return Err(CliError {
+                code: 1,
+                msg: format!(
+                    "no MODCOD detected (fs {}, {} PLS decodes, {} confident data decodes)",
+                    FS_STATES[(d.rd(reg::FS_STATE) & 3) as usize],
+                    d.rd(reg::PLS_LAST) >> 16,
+                    d.rd(reg::PLS_DATA) >> 16
+                ),
+            });
+        };
+        let r = self.status_regs();
+        let st = RxStatus::decode(&r, self.setup.sym_rate);
+        let pls = st.pls.unwrap_or_else(|| PlsStatus::decode(&PlsRegs::default(), self.setup.sym_rate));
+        // dvbs2-rx: -o plus the carrier's estimate if the last decode used
+        // it, else the decoder's hypothesis (if confident)
+        let off = self.params.offset_hz + pls.signal_freq_hz(st.freq_hz).unwrap_or(0.0);
+        eprintln!(
+            "plutosat rx: detected {}{}{}, signal at {:+.0} Hz from the LO",
+            code.name(),
+            if code.pilots { " pilots" } else { "" },
+            if code.short { " short frames (not supported)" } else { "" },
+            off
+        );
+        println!("{} {} {} {} {:.0}", code.modcod, code.name(), code.pilots as u32, code.short as u32, off);
+        Ok(())
     }
 
     /// Constellation snapshot: write the captured symbols to `path` if a
@@ -260,7 +350,7 @@ impl Rx {
     /// 2 ms while no packet is waiting, with the status once a second
     /// (Some) and returns false to stop.
     pub fn run(&mut self, sink: &mut dyn FnMut(&[u8]), tick: &mut Tick) -> Res<RxSummary> {
-        let modcod = self.params.modcod;
+        let (modcod, pilots) = (self.params.modcod, self.params.pilots);
         let mut t = FrameTracker::new(modcod);
         let mut ber = BerMeter::default();
         let mut pkt = vec![0u8; PKT_BYTES];
@@ -295,7 +385,7 @@ impl Rx {
                 let r = self.status_regs();
                 let s = RxStatus::decode(&r, self.setup.sym_rate);
                 let b = ber.update(&r);
-                let line = status_line(modcod, &s, b, t.ts_packets, t.deframer.stats.crc_errors, t.bad);
+                let line = status_line(modcod, pilots, &s, b, t.ts_packets, t.deframer.stats.crc_errors, t.bad);
                 Some((s, line))
             } else {
                 None
@@ -350,10 +440,25 @@ pub fn main(a: RxArgs) -> Res<()> {
         return Ok(());
     }
     let mut rx = Rx::open(p.clone(), s.clone())?;
+    let version = rx.dev.version();
+    if (a.detect || a.pls_grid.is_some()) && !RxSetup::has_pls(version) {
+        return Err(CliError {
+            code: 1,
+            msg: format!(
+                "--detect / --pls-grid need the PLS decoder (core version {version:08x} < {VERSION_PLS:08x}: old bitstream)"
+            ),
+        });
+    }
     if !a.no_iio {
         setup_iio(&s, a.freq, a.gain)?;
     }
     rx.start();
+    if a.detect {
+        stop::install_handlers();
+        let r = rx.detect(a.detect_count, a.detect_timeout);
+        rx.stop();
+        return r;
+    }
 
     // output
     enum Out {

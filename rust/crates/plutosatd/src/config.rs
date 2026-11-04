@@ -282,6 +282,7 @@ impl RxConfig {
             offset_hz: self.offset_hz,
             ddc_gain: self.ddc_gain,
             iterations: self.iterations,
+            pls_grid: None,
         }
     }
 

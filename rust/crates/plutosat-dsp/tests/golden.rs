@@ -51,6 +51,9 @@ fn tmpdir() -> PathBuf {
 }
 
 /// Build a C tool once per test process (tests run in parallel threads).
+/// None (the test skips) only when a source file or the compiler is
+/// missing; a compile error of present sources fails the test: a harness
+/// that no longer builds against the C tree must not pass silently.
 fn build(name: &str, srcs: &[PathBuf], extra: &[&str]) -> Option<PathBuf> {
     static LOCK: Mutex<()> = Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -60,15 +63,23 @@ fn build(name: &str, srcs: &[PathBuf], extra: &[&str]) -> Option<PathBuf> {
     if built.lock().unwrap().iter().any(|n| n == name) {
         return Some(exe);
     }
+    if let Some(m) = srcs.iter().find(|s| !s.exists()) {
+        eprintln!("{name}: {} missing", m.display());
+        return None;
+    }
     let cc = std::env::var("CC").unwrap_or_else(|_| "gcc".into());
     let mut cmd = Command::new(&cc);
     cmd.args(["-O2", "-std=gnu11", "-o"]).arg(&exe).args(srcs).args(extra).arg("-lm");
-    match cmd.status() {
-        Ok(s) if s.success() => {
+    match cmd.output() {
+        Ok(o) if o.status.success() => {
             built.lock().unwrap().push(name.to_string());
             Some(exe)
         }
-        _ => None,
+        Ok(o) => panic!("{name}: {cc} failed on {srcs:?}:\n{}", String::from_utf8_lossy(&o.stderr)),
+        Err(e) => {
+            eprintln!("{name}: cannot run {cc}: {e}");
+            None
+        }
     }
 }
 
@@ -322,15 +333,28 @@ fn rx_dump_coefs_vs_dvbs2_rx_c() {
         rx_compare(&exe, &rx_args(sr, &["-r", ro, "-g", &gold.to_string()]), &p);
         n += 1;
     }
+    // the PLS grid's range check
+    for h in [0u32, 32, 63, 64, 100] {
+        let p = RxParams { pls_grid: Some(h), ..Default::default() };
+        assert_eq!(rx_compare(&exe, &rx_args(500e3, &["--pls-grid", &h.to_string()]), &p), h <= 63);
+        n += 1;
+    }
     eprintln!("dvbs2-rx --dump-coefs: {n} option sets identical (output or error message)");
 }
 
 /// dvbs2-rx built with `printf` hooked in its --dump-coefs branch: before
 /// the dump it prints fs, sr (main's own variables, after the ADC-rate
 /// rules), DDC_FINC and the RF bandwidth decision as main computes them.
+/// The hook macro is inserted right before `main` (functions above it,
+/// --detect's output for one, have no fs/sr in scope); `#line` keeps the
+/// compiler's messages pointing into dvbs2_rx.c.
 fn rx_rates_tool() -> Option<PathBuf> {
     let r = fw_root()?;
     let sw = r.join("dvbs2/sw");
+    let c = sw.join("dvbs2_rx.c");
+    let text = std::fs::read_to_string(&c).ok()?;
+    let at = text.find("\nint main(int argc").expect("dvbs2_rx.c: no main(int argc, ...)") + 1;
+    let main_line = text[..at].lines().count() + 1;
     let src = write_tmp(
         "rx_rates_harness.c",
         &format!(
@@ -355,13 +379,17 @@ static int hook(double fs, double sr, double offset, double rolloff, const char 
 	va_end(ap);
 	return n;
 }}
+#line 1 "{path}"
+{head}
 #define printf(...) hook(fs, sr, offset, rolloff, __VA_ARGS__)
-#include "{}/dvbs2_rx.c"
-"#,
-            sw.display()
+#line {main_line} "{path}"
+{tail}"#,
+            path = c.display(),
+            head = &text[..at],
+            tail = &text[at..],
         ),
     );
-    build("rx_rates_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[])
+    build("rx_rates_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &["-I", sw.to_str().unwrap()])
 }
 
 #[test]
@@ -449,20 +477,25 @@ fn rx_vs_rxfixed_py() {
     assert_eq!((tk, ti, pk, pi), (rx::TIMING_KP, rx::TIMING_KI, rx::PLL_KP, rx::PLL_KI));
 }
 
-const STATUS_REGS: [(&str, u32); 20] = [
+const STATUS_REGS: [(&str, u32); 28] = [
     ("fs_state", 0x60), ("fs_found", 0x64), ("fs_flywheel", 0x68), ("fs_lost", 0x6C), ("freq", 0x70),
     ("amp", 0x74), ("energy", 0x78), ("agc_gain", 0x58), ("frames", 0x80), ("ldpc_frames", 0x84),
     ("ldpc_failed", 0x88), ("pkt_dropped", 0x8C), ("carrier_acq", 0x94), ("carrier_retype", 0x98),
     ("bch", 0x9C), ("raw_err", 0xAC), ("raw_bits", 0xB0), ("bch_biterr", 0xB4), ("in_ovf", 0x50),
-    ("ddc_dropped", 0x54),
+    ("ddc_dropped", 0x54), ("pls_last", 0xB8), ("pls_data", 0xBC), ("pls_freq", 0xC0), ("pls_best", 0xC4),
+    ("pls_second", 0xC8), ("pls_diff", 0xCC), ("pls_seen", 0xD0), ("pls_skipped", 0xD8),
 ];
 
-fn regs_from(v: &[u32; 20]) -> StatusRegs {
+fn regs_from(v: &[u32; 28], has_pls: bool) -> StatusRegs {
     StatusRegs {
         fs_state: v[0], fs_found: v[1], fs_flywheel: v[2], fs_lost: v[3], freq: v[4], amp: v[5],
         energy: v[6], agc_gain: v[7], frames: v[8], ldpc_frames: v[9], ldpc_failed: v[10],
         pkt_dropped: v[11], carrier_acq: v[12], carrier_retype: v[13], bch: v[14], raw_err: v[15],
         raw_bits: v[16], bch_biterr: v[17], in_ovf: v[18], ddc_dropped: v[19],
+        pls: has_pls.then_some(rx::PlsRegs {
+            last: v[20], data: v[21], freq: v[22], best: v[23], second: v[24], diff: v[25], seen: v[26],
+            skipped: v[27],
+        }),
     }
 }
 
@@ -476,31 +509,34 @@ fn rx_status_line_vs_dvbs2_rx_c() {
             r#"#define main dvbs2_rx_main
 #include "{}/dvbs2_rx.c"
 #undef main
-/* stdin lines: rate_idx sym_rate ts_pkts crc bad, then 20 "offset value" pairs */
+/* stdin lines: rate_idx pilots has_pls sym_rate ts_pkts crc bad, then {n}
+ * "offset value" pairs */
 static uint32_t fake[0x100 / 4];
 int main(void)
 {{
-	int rate_idx;
+	int rate_idx, pil, hp;
 	double sr;
 	unsigned long ts, crc, bad;
 	regs = fake;
 	dup2(1, 2);
-	while (scanf("%d %lf %lu %lu %lu", &rate_idx, &sr, &ts, &crc, &bad) == 5) {{
-		for (int i = 0; i < 20; i++) {{
+	while (scanf("%d %d %d %lf %lu %lu %lu", &rate_idx, &pil, &hp, &sr, &ts, &crc, &bad) == 7) {{
+		for (int i = 0; i < {n}; i++) {{
 			unsigned off, v;
 			if (scanf("%x %u", &off, &v) != 2)
 				return 1;
 			fake[off / 4] = v;
 		}}
+		has_pls = hp;
 		struct bbdeframer d = {{ 0 }};
 		d.crc_errors = crc;
-		status(rate_idx, sr, ts, &d, bad);
+		status(rate_idx, pil, sr, ts, &d, bad);
 		fprintf(stderr, "\n");
 	}}
 	return 0;
 }}
 "#,
-            sw.display()
+            sw.display(),
+            n = STATUS_REGS.len()
         ),
     );
     let Some(exe) = build("rx_status_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[]) else {
@@ -511,17 +547,24 @@ int main(void)
     let mut expect = Vec::new();
     let mut ber = BerMeter::default();
     let mut prev_bits = 0u32;
-    for k in 0..300 {
+    let (mut n_pls, mut n_pls_none, mut n_bang) = (0, 0, 0);
+    for k in 0..600 {
         let m = Modcod::from_index(rng.below(11) as usize).unwrap();
+        let pilots = rng.below(2) == 1;
+        let has_pls = k % 5 != 0;
         let sr = [125e3, 333e3, 500e3, 1e6, 2e6][rng.below(5) as usize];
         let (ts, crc, bad) = (rng.below(1 << 40), rng.below(1000), rng.below(1000));
-        let mut v = [0u32; 20];
+        let mut v = [0u32; 28];
         for (i, x) in v.iter_mut().enumerate() {
             *x = match (i, rng.below(4)) {
                 (5, _) => rng.below(5000) as u32,                     // amp
                 (6, 0) => 0,                                          // energy: no noise estimate
                 (6, _) => rng.below(5_000_000) as u32,
                 (16, 0) => 0,                                         // raw_bits unchanged -> nan
+                (20 | 21, 0) => rng.next() as u32 & !rx::PLS_VALID,   // no decode yet
+                // the configured code, or a random one
+                (20 | 21, 1) => (m.modcod() | (pilots as u32) << 8 | rx::PLS_VALID | rx::PLS_CONF) | (rng.next() as u32) << 16,
+                (20 | 21, _) => rng.next() as u32 | rx::PLS_VALID,
                 (_, 0) => rng.next() as u32,
                 _ => rng.below(100_000) as u32,
             };
@@ -530,21 +573,27 @@ int main(void)
             v[16] = prev_bits; // no new bits since the last line
         }
         prev_bits = v[16];
-        input += &format!("{} {} {} {} {}", m.index(), sr, ts, crc, bad);
+        input += &format!("{} {} {} {} {} {} {}", m.index(), pilots as u32, has_pls as u32, sr, ts, crc, bad);
         for (i, (_, off)) in STATUS_REGS.iter().enumerate() {
             input += &format!(" {off:x} {}", v[i]);
         }
         input.push('\n');
-        let r = regs_from(&v);
+        let r = regs_from(&v, has_pls);
         let s = RxStatus::decode(&r, sr);
-        expect.push(rx::status_line(m, &s, ber.update(&r), ts, crc, bad));
+        let line = rx::status_line(m, pilots, &s, ber.update(&r), ts, crc, bad);
+        n_pls += line.contains(", PLS ") as u32;
+        n_pls_none += line.contains(", PLS -") as u32;
+        n_bang += line.trim_end().ends_with('!') as u32;
+        expect.push(line);
     }
+    assert!(n_pls > 300 && n_pls_none > 50 && n_bang > 100 && n_pls - n_pls_none - n_bang > 50, "{n_pls} {n_pls_none} {n_bang}");
     let out = String::from_utf8(run(&exe, &[], input.as_bytes()).stdout).unwrap();
     let got: Vec<&str> = out.lines().map(|l| l.trim_start_matches('\r')).collect();
     assert_eq!(got.len(), expect.len());
     for (g, e) in got.iter().zip(&expect) {
         assert_eq!(g, e);
     }
+    eprintln!("dvbs2-rx status line: {} lines identical ({n_pls} with PLS)", expect.len());
 }
 
 // ------------------------------------------------------------------ BBFRAME
