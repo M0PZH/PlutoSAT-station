@@ -14,7 +14,7 @@
 //! * one [`Reg`] constant per register (`dvbs2_rx::CTRL`) and a module of
 //!   its [`Field`]s (`dvbs2_rx::ctrl::ENABLE`), with a module of enum
 //!   values per field that has them (`dvbs2_rx::fs_state::state::LOCKED`),
-//! * one module per register array (`nbiq::ch`) holding `ARRAY` (an
+//! * one module per register array (`nbiq::ch`, `dvbs2_rx::slot`) holding `ARRAY` (an
 //!   [`Array`]) and the element registers with offsets relative to the
 //!   element,
 //! * one [`Window`] constant per memory window (`nbiq::COEF`),
@@ -291,13 +291,23 @@ mod tests {
         assert_eq!(dvbs2_tx::CORE.id_value, 0x4456_5332);
         assert_eq!(dvbs2_tx::ctrl::CARRIER_ONLY.mask(), 1 << 4);
         assert_eq!(dvbs2_tx::map::BUFFER, 2);
-        assert_eq!(dvbs2_rx::RRC_COEF_DATA.offset, 0x34);
-        assert_eq!(dvbs2_rx::ddc_cfg::SHIFT.val(12), 12 << 24);
-        assert_eq!(dvbs2_rx::fs_state::state::LOCKED, 2);
+        assert_eq!(dvbs2_rx::slot::RRC_COEF_DATA.offset, 0x34);
+        assert_eq!(dvbs2_rx::slot::ddc_cfg::SHIFT.val(12), 12 << 24);
+        assert_eq!(dvbs2_rx::slot::fs_state::state::LOCKED, 2);
         assert_eq!(dvbs2_rx::PKT_BYTES, 8192);
         assert_eq!(dvbs2_rx::pkt::hdr::MAGIC.get(0xB500_0000_0000_0000), 0xB5);
         assert_eq!(dvbs2_rx::snap_data::Q.get_signed(0xFFFF_0001), -1);
         assert_eq!(rx_awgn::NSCALE.offset, 0x10);
-        assert_eq!(dvbs2_rx::CORE.resolve("bch").unwrap().0, 0x9C);
+        assert_eq!(dvbs2_rx::CORE.resolve("slot[1].bch").unwrap().0, 0x19C);
+        assert_eq!(dvbs2_rx::slot::at(1, dvbs2_rx::slot::CTRL), 0x110);
+        assert_eq!(dvbs2_rx::slot::COUNT, dvbs2_rx::SLOTS as usize);
+        assert_eq!(dvbs2_rx::CTRL.offset, 0x210);
+        assert_eq!(dvbs2_rx::ctrl::SLOT_EN.mask(), 3 << 8);
+        assert_eq!(dvbs2_rx::LLRQ_BASE.offset, 0x2E0);
+        assert_eq!(dvbs2_rx::map::LLRQ, 3);
+        assert_eq!(dvbs2_rx::pkt::hdr::SLOT.get(1 << 55), 1);
+        // a 1.x core has VERSION / ID at 0x000 / 0x004 only: slot 0's bank
+        assert_eq!(dvbs2_rx::slot::at(0, dvbs2_rx::slot::VERSION), 0);
+        assert_eq!(dvbs2_rx::slot::at(0, dvbs2_rx::slot::ID), 4);
     }
 }

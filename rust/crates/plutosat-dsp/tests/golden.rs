@@ -257,6 +257,13 @@ fn tx_vs_txmodel_py() {
 
 // ------------------------------------------------------------------ DVB-S2 RX
 
+/// Whether the repository's dvbs2_rx.c is the two-slot tool (core 2.0:
+/// `struct rxslot`, per-slot status / configure / detect) rather than the
+/// 1.x one.
+fn rx_c_two_slots(sw: &Path) -> bool {
+    std::fs::read_to_string(sw.join("dvbs2_rx.c")).is_ok_and(|t| t.contains("struct rxslot {"))
+}
+
 fn rx_tool() -> Option<PathBuf> {
     let r = fw_root()?;
     let sw = r.join("dvbs2/sw");
@@ -355,6 +362,9 @@ fn rx_rates_tool() -> Option<PathBuf> {
     let text = std::fs::read_to_string(&c).ok()?;
     let at = text.find("\nint main(int argc").expect("dvbs2_rx.c: no main(int argc, ...)") + 1;
     let main_line = text[..at].lines().count() + 1;
+    // main's own variables in its --dump-coefs branch: the 2.0 tool keeps
+    // them per slot (`x`, the slot dumped)
+    let vars = if rx_c_two_slots(&sw) { "x->fs, x->sr, x->offset, x->rolloff" } else { "fs, sr, offset, rolloff" };
     let src = write_tmp(
         "rx_rates_harness.c",
         &format!(
@@ -381,12 +391,13 @@ static int hook(double fs, double sr, double offset, double rolloff, const char 
 }}
 #line 1 "{path}"
 {head}
-#define printf(...) hook(fs, sr, offset, rolloff, __VA_ARGS__)
+#define printf(...) hook({vars}, __VA_ARGS__)
 #line {main_line} "{path}"
 {tail}"#,
             path = c.display(),
             head = &text[..at],
             tail = &text[at..],
+            vars = vars,
         ),
     );
     build("rx_rates_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &["-I", sw.to_str().unwrap()])
@@ -477,16 +488,18 @@ fn rx_vs_rxfixed_py() {
     assert_eq!((tk, ti, pk, pi), (rx::TIMING_KP, rx::TIMING_KI, rx::PLL_KP, rx::PLL_KI));
 }
 
-const STATUS_REGS: [(&str, u32); 28] = [
+const STATUS_REGS: [(&str, u32); 31] = [
     ("fs_state", 0x60), ("fs_found", 0x64), ("fs_flywheel", 0x68), ("fs_lost", 0x6C), ("freq", 0x70),
     ("amp", 0x74), ("energy", 0x78), ("agc_gain", 0x58), ("frames", 0x80), ("ldpc_frames", 0x84),
     ("ldpc_failed", 0x88), ("pkt_dropped", 0x8C), ("carrier_acq", 0x94), ("carrier_retype", 0x98),
     ("bch", 0x9C), ("raw_err", 0xAC), ("raw_bits", 0xB0), ("bch_biterr", 0xB4), ("in_ovf", 0x50),
     ("ddc_dropped", 0x54), ("pls_last", 0xB8), ("pls_data", 0xBC), ("pls_freq", 0xC0), ("pls_best", 0xC4),
     ("pls_second", 0xC8), ("pls_diff", 0xCC), ("pls_seen", 0xD0), ("pls_skipped", 0xD8),
+    // the LLR queue (core 2.0: shared LLRQ_STAT, LLRQ_AXI_ERR; slot 0's LLRQ_DROPPED)
+    ("llrq_stat", 0x2E8), ("llrq_dropped", 0xEC), ("llrq_axi_err", 0x2F0),
 ];
 
-fn regs_from(v: &[u32; 28], has_pls: bool) -> StatusRegs {
+fn regs_from(v: &[u32; 31], has_pls: bool, llrq: bool) -> StatusRegs {
     StatusRegs {
         fs_state: v[0], fs_found: v[1], fs_flywheel: v[2], fs_lost: v[3], freq: v[4], amp: v[5],
         energy: v[6], agc_gain: v[7], frames: v[8], ldpc_frames: v[9], ldpc_failed: v[10],
@@ -496,6 +509,7 @@ fn regs_from(v: &[u32; 28], has_pls: bool) -> StatusRegs {
             last: v[20], data: v[21], freq: v[22], best: v[23], second: v[24], diff: v[25], seen: v[26],
             skipped: v[27],
         }),
+        llrq: llrq.then_some(rx::LlrqRegs { stat: v[28], dropped: v[29], axi_err: v[30] }),
     }
 }
 
@@ -503,40 +517,64 @@ fn regs_from(v: &[u32; 28], has_pls: bool) -> StatusRegs {
 fn rx_status_line_vs_dvbs2_rx_c() {
     let Some(root) = fw_root() else { return skip("repo") };
     let sw = root.join("dvbs2/sw");
+    // the 2.0 tool: status_str() of slot 0 (the one-slot line), with the LLR
+    // queue's part on a two-slot core; 1.x: status(), 28 registers
+    let two = rx_c_two_slots(&sw);
+    let nregs = if two { STATUS_REGS.len() } else { 28 };
+    let body = if two {
+        r#"	static struct rxslot x;
+	int rate_idx, pil, hp, lq;
+	double sr;
+	unsigned long ts, crc, bad;
+	regs = fake;
+	while (scanf("%d %d %d %d %lf %lu %lu %lu", &rate_idx, &pil, &hp, &lq, &sr, &ts, &crc, &bad) == 8) {
+		READ_REGS
+		has_pls = hp;
+		v2 = llrq = lq;
+		x.rate_idx = rate_idx;
+		x.pilots = pil;
+		x.sr = sr;
+		x.d.crc_errors = crc;
+		x.bad = bad;
+		char buf[1024];
+		status_str(0, &x, ts, 1, buf, sizeof(buf));
+		printf("%s\n", buf);
+	}"#
+    } else {
+        r#"	int rate_idx, pil, hp, lq;
+	double sr;
+	unsigned long ts, crc, bad;
+	regs = fake;
+	dup2(1, 2);
+	while (scanf("%d %d %d %d %lf %lu %lu %lu", &rate_idx, &pil, &hp, &lq, &sr, &ts, &crc, &bad) == 8) {
+		READ_REGS
+		has_pls = hp;
+		struct bbdeframer d = { 0 };
+		d.crc_errors = crc;
+		status(rate_idx, pil, sr, ts, &d, bad);
+		fprintf(stderr, "\n");
+	}"#
+    };
+    let read_regs = format!(
+        "for (int i = 0; i < {nregs}; i++) {{\n\t\t\tunsigned off, v;\n\t\t\tif (scanf(\"%x %u\", &off, &v) != 2)\n\t\t\t\treturn 1;\n\t\t\tfake[off / 4] = v;\n\t\t}}"
+    );
     let src = write_tmp(
         "rx_status_harness.c",
         &format!(
             r#"#define main dvbs2_rx_main
 #include "{}/dvbs2_rx.c"
 #undef main
-/* stdin lines: rate_idx pilots has_pls sym_rate ts_pkts crc bad, then {n}
+/* stdin lines: rate_idx pilots has_pls llrq sym_rate ts_pkts crc bad, then {nregs}
  * "offset value" pairs */
-static uint32_t fake[0x100 / 4];
+static uint32_t fake[0x300 / 4];
 int main(void)
 {{
-	int rate_idx, pil, hp;
-	double sr;
-	unsigned long ts, crc, bad;
-	regs = fake;
-	dup2(1, 2);
-	while (scanf("%d %d %d %lf %lu %lu %lu", &rate_idx, &pil, &hp, &sr, &ts, &crc, &bad) == 7) {{
-		for (int i = 0; i < {n}; i++) {{
-			unsigned off, v;
-			if (scanf("%x %u", &off, &v) != 2)
-				return 1;
-			fake[off / 4] = v;
-		}}
-		has_pls = hp;
-		struct bbdeframer d = {{ 0 }};
-		d.crc_errors = crc;
-		status(rate_idx, pil, sr, ts, &d, bad);
-		fprintf(stderr, "\n");
-	}}
+{}
 	return 0;
 }}
 "#,
             sw.display(),
-            n = STATUS_REGS.len()
+            body.replace("READ_REGS", &read_regs)
         ),
     );
     let Some(exe) = build("rx_status_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[]) else {
@@ -547,14 +585,15 @@ int main(void)
     let mut expect = Vec::new();
     let mut ber = BerMeter::default();
     let mut prev_bits = 0u32;
-    let (mut n_pls, mut n_pls_none, mut n_bang) = (0, 0, 0);
+    let (mut n_pls, mut n_pls_none, mut n_bang, mut n_llrq) = (0, 0, 0, 0);
     for k in 0..600 {
         let m = Modcod::from_index(rng.below(11) as usize).unwrap();
         let pilots = rng.below(2) == 1;
         let has_pls = k % 5 != 0;
+        let llrq = two && k % 3 != 0;
         let sr = [125e3, 333e3, 500e3, 1e6, 2e6][rng.below(5) as usize];
         let (ts, crc, bad) = (rng.below(1 << 40), rng.below(1000), rng.below(1000));
-        let mut v = [0u32; 28];
+        let mut v = [0u32; 31];
         for (i, x) in v.iter_mut().enumerate() {
             *x = match (i, rng.below(4)) {
                 (5, _) => rng.below(5000) as u32,                     // amp
@@ -573,27 +612,92 @@ int main(void)
             v[16] = prev_bits; // no new bits since the last line
         }
         prev_bits = v[16];
-        input += &format!("{} {} {} {} {} {} {}", m.index(), pilots as u32, has_pls as u32, sr, ts, crc, bad);
-        for (i, (_, off)) in STATUS_REGS.iter().enumerate() {
+        input += &format!("{} {} {} {} {} {} {} {}", m.index(), pilots as u32, has_pls as u32, llrq as u32, sr, ts, crc, bad);
+        for (i, (_, off)) in STATUS_REGS.iter().take(nregs).enumerate() {
             input += &format!(" {off:x} {}", v[i]);
         }
         input.push('\n');
-        let r = regs_from(&v, has_pls);
+        let r = regs_from(&v, has_pls, llrq);
         let s = RxStatus::decode(&r, sr);
         let line = rx::status_line(m, pilots, &s, ber.update(&r), ts, crc, bad);
         n_pls += line.contains(", PLS ") as u32;
         n_pls_none += line.contains(", PLS -") as u32;
-        n_bang += line.trim_end().ends_with('!') as u32;
+        n_bang += line.split(", LLRQ ").next().unwrap().trim_end().ends_with('!') as u32;
+        n_llrq += line.contains(", LLRQ ") as u32;
         expect.push(line);
     }
     assert!(n_pls > 300 && n_pls_none > 50 && n_bang > 100 && n_pls - n_pls_none - n_bang > 50, "{n_pls} {n_pls_none} {n_bang}");
+    assert!(!two || n_llrq > 300, "{n_llrq}");
     let out = String::from_utf8(run(&exe, &[], input.as_bytes()).stdout).unwrap();
     let got: Vec<&str> = out.lines().map(|l| l.trim_start_matches('\r')).collect();
     assert_eq!(got.len(), expect.len());
     for (g, e) in got.iter().zip(&expect) {
         assert_eq!(g, e);
     }
-    eprintln!("dvbs2-rx status line: {} lines identical ({n_pls} with PLS)", expect.len());
+    eprintln!("dvbs2-rx status line: {} lines identical ({n_pls} with PLS, {n_llrq} with the LLR queue)", expect.len());
+}
+
+/// dvbs2-rx's LDPC iteration budget of the two-slot receiver (it_budget(),
+/// docs/rx2_design.md 6.2) against [`rx::iteration_budget`], for random
+/// pairs of slots (or one), as it sets LLRQ_CFG.MAX_IT_LO.
+#[test]
+fn rx_iteration_budget_vs_dvbs2_rx_c() {
+    let Some(root) = fw_root() else { return skip("repo") };
+    let sw = root.join("dvbs2/sw");
+    if !rx_c_two_slots(&sw) {
+        // a 1.x tree: no shared decoder, nothing to compare
+        eprintln!("dvbs2_rx.c is the 1.x tool: no iteration budget");
+        return;
+    }
+    let src = write_tmp(
+        "rx_budget_harness.c",
+        &format!(
+            r#"#define main dvbs2_rx_main
+#include "{}/dvbs2_rx.c"
+#undef main
+/* stdin lines: used0 rate_idx0 pilots0 sr0 used1 rate_idx1 pilots1 sr1 */
+int main(void)
+{{
+	static struct rxslot sl[2];
+	for (;;) {{
+		for (int s = 0; s < 2; s++)
+			if (scanf("%d %d %d %lf", &sl[s].used, &sl[s].rate_idx, &sl[s].pilots, &sl[s].sr) != 4)
+				return 0;
+		printf("%d\n", it_budget(sl));
+	}}
+}}
+"#,
+            sw.display()
+        ),
+    );
+    let Some(exe) = build("rx_budget_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[]) else {
+        return skip("budget harness");
+    };
+    let mut rng = Rng(0xB0D6_E7B0_D6E7_0001);
+    let (mut input, mut expect) = (String::new(), Vec::new());
+    for k in 0..2000 {
+        let mut slots = Vec::new();
+        for s in 0..2 {
+            let used = s == 0 || k % 4 != 0;
+            let m = Modcod::from_index(rng.below(11) as usize).unwrap();
+            let pilots = rng.below(2) == 1;
+            let sr = 20e3 + rng.below(2_260_000) as f64;
+            input += &format!("{} {} {} {sr:?} ", used as u32, m.index(), pilots as u32);
+            if used {
+                slots.push((m, pilots, sr));
+            }
+        }
+        input.push('\n');
+        expect.push(rx::iteration_budget(&slots).to_string());
+    }
+    let out = String::from_utf8(run(&exe, &[], input.as_bytes()).stdout).unwrap();
+    let got: Vec<&str> = out.lines().collect();
+    assert_eq!(got.len(), expect.len());
+    for (i, (g, e)) in got.iter().zip(&expect).enumerate() {
+        assert_eq!(g, e, "case {i}");
+    }
+    let capped = expect.iter().filter(|e| *e != "63").count();
+    eprintln!("dvbs2-rx it_budget: {} pairs identical ({capped} below 63)", expect.len());
 }
 
 /// dvbs2-rx's detect() against [`rx::PlsDetector`]: the C function runs on
@@ -611,9 +715,12 @@ fn pls_detect_vs_dvbs2_rx_c() {
     let Some(root) = fw_root() else { return skip("repo") };
     let sw = root.join("dvbs2/sw");
     let text = std::fs::read_to_string(sw.join("dvbs2_rx.c")).unwrap();
-    if !text.contains("static void configure(int modcod, int pilots)") {
+    // 2.0: configure() / detect() take the slot first (slot 0 here)
+    let two = text.contains("static void configure(int s, int modcod, int pilots)");
+    if !two && !text.contains("static void configure(int modcod, int pilots)") {
         return skip("dvbs2_rx.c without the reconfiguring --detect (9af0ee8)");
     }
+    let slot_arg = if two { "0, " } else { "" };
     let src = write_tmp(
         "rx_detect_harness.c",
         &format!(
@@ -637,7 +744,7 @@ static int fake_clock(clockid_t c, struct timespec *ts)
 #define main dvbs2_rx_main
 #include "{}/dvbs2_rx.c"
 #undef main
-static uint32_t fake[0x100 / 4];
+static uint32_t fake[0x300 / 4];
 static int fake_usleep(unsigned us)
 {{
 	long long extra;
@@ -666,7 +773,7 @@ int main(int argc, char **argv)
 	fake[R_MODCOD / 4] = (uint32_t)modcod | (uint32_t)pilots << 8;
 	fake[R_PLS_DATA / 4] = (uint32_t)strtoul(argv[6], NULL, 0);
 	sim_ns += atoll(argv[7]);
-	return detect(atof(argv[1]), 0.0, modcod, pilots, atoi(argv[4]), atof(argv[5]));
+	return detect({slot_arg}atof(argv[1]), 0.0, modcod, pilots, atoi(argv[4]), atof(argv[5]));
 }}
 "#,
             sw.display()

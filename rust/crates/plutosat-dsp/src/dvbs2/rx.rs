@@ -83,6 +83,63 @@ pub const VERSION_TIMING_INTEG: u32 = 0x0001_0200;
 /// First core version with the PLS decoder (PLS_* registers 0xB8..0xD8;
 /// older cores read 0 there).
 pub const VERSION_PLS: u32 = 0x0001_0200;
+/// First core version with two receive slots (VERSION 0x0002_0000, register
+/// map v2: slot s's bank at 0x100 s holds the 1.x map for the slot, the
+/// shared registers are at 0x200; packet header bit 55 = slot; the DDR LLR
+/// queue always in the path, off until LLRQ_BASE is set).
+pub const VERSION_SLOTS: u32 = 0x0002_0000;
+/// The first major version after the two-slot map this code knows.
+pub const VERSION_UNKNOWN: u32 = 0x0003_0000;
+/// The symbol rates of the slots together at most (dvbs2-rx
+/// `SR_TOTAL_MAX`: the shared timing engine takes 42 clocks per symbol of
+/// either slot; a long run at 2.33 MBd overflows, 2.27 MBd is the practical
+/// total, docs/rx2_design.md 5.5).
+pub const SYM_RATE_TOTAL_MAX: f64 = 2.28e6;
+/// Frames per slot ring of the LLR queue (LLRQ_CFG.NFR, the reset value).
+pub const LLRQ_FRAMES: u32 = 16;
+
+/// Receive slots of a core of this VERSION: 2 from 2.0, else 1 (0 for a
+/// major version this code does not know).
+pub fn core_slots(version: u32) -> usize {
+    match version {
+        v if v >= VERSION_UNKNOWN => 0,
+        v if v >= VERSION_SLOTS => 2,
+        _ => 1,
+    }
+}
+
+/// LDPC decoder clocks per iteration per code rate (q x S sub-steps of
+/// 2 deg + 14, dvbs2_ldpc_dec.sv; dvbs2_rx.c `ldpc_clk_it`).
+pub const LDPC_CLK_IT: [u32; 11] = [59400, 57600, 56160, 50400, 51840, 40800, 37800, 36000, 34800, 27200, 26640];
+
+/// docs/rx2_design.md 6.2 (dvbs2_rx.c `it_budget`): the LDPC iterations the
+/// shared decoder can give every frame of the slots in use, each `(MODCOD,
+/// pilots, symbol rate)` (95 % of the 100 MHz clock, per-frame overhead
+/// Kldpc/8 + Kbch/4 + 500 clocks), 1..63.
+pub fn iteration_budget(slots: &[(Modcod, bool, f64)]) -> u32 {
+    let (mut ovh, mut clk) = (0.0, 0.0);
+    for &(m, pilots, sr) in slots {
+        let fps = sr / if pilots { 33282.0 } else { 32490.0 };
+        ovh += fps * (m.kldpc() as f64 / 8.0 + m.kbch_bytes() as f64 * 2.0 + 500.0);
+        clk += fps * LDPC_CLK_IT[m.index()] as f64;
+    }
+    let it = (0.95 * CORE_CLK - ovh) / clk;
+    if it >= 63.0 {
+        63
+    } else if it < 1.0 {
+        1
+    } else {
+        it as u32
+    }
+}
+
+/// LLRQ_CFG as dvbs2-rx writes it for `slots` (the slots in use): 16
+/// frames per slot ring; while more than slots + 1 frames wait (QHI),
+/// frames stop at the [`iteration_budget`] (MAX_IT_LO).
+pub fn llrq_cfg(slots: &[(Modcod, bool, f64)]) -> u32 {
+    LLRQ_FRAMES | ((slots.len() as u32 + 1) & 0x3F) << 8 | (iteration_budget(slots) & 0x3F) << 16
+}
+
 /// PLS_CFG grid step written with `--pls-grid` (turns x 2^16 per symbol,
 /// ~0.004 cycles/symbol, the reset value).
 pub const PLS_GRID_STEP: u32 = 262;
@@ -577,12 +634,21 @@ impl RxSetup {
 pub struct PacketHeader {
     /// BBFRAME length in bytes (bits 15:0).
     pub len: u16,
-    /// Frame counter (bits 31:16).
+    /// Frame counter (bits 31:16; core 2.0: of the slot).
     pub count: u16,
+    /// MODCOD (bits 36:32): the frame's own (core >= 1.5: the tag it went
+    /// through the LLR queue with), before that the configured one.
+    pub modcod: u8,
+    /// Pilots (bit 37).
+    pub pilots: bool,
+    /// LDPC iterations (bits 45:40).
+    pub iterations: u8,
     /// LDPC converged (bit 48).
     pub ldpc_ok: bool,
     /// BCH codeword valid (bit 49); the tool forwards frames with this set.
     pub bch_ok: bool,
+    /// Receive slot (bit 55; 0 on a 1.x core).
+    pub slot: u8,
     /// Magic, 0xB5 in a valid packet (bits 63:56).
     pub magic: u8,
 }
@@ -592,10 +658,19 @@ impl PacketHeader {
         PacketHeader {
             len: h as u16,
             count: (h >> 16) as u16,
+            modcod: ((h >> 32) & 0x1F) as u8,
+            pilots: (h >> 37) & 1 != 0,
+            iterations: ((h >> 40) & 0x3F) as u8,
             ldpc_ok: (h >> 48) & 1 != 0,
             bch_ok: (h >> 49) & 1 != 0,
+            slot: ((h >> 55) & 1) as u8,
             magic: (h >> 56) as u8,
         }
+    }
+
+    /// The frame's QPSK MODCOD, if the header names one (1..11).
+    pub fn qpsk(&self) -> Option<Modcod> {
+        Modcod::from_modcod(self.modcod as u32)
     }
 
     /// From the first 8 bytes of a packet.
@@ -628,11 +703,12 @@ pub enum PacketResult {
     BadHeader,
 }
 
-/// The main loop of dvbs2-rx on DMA packets: header checks, frame counter
-/// gaps, BBFRAME de-adaptation. Statistics as the tool prints them.
-#[derive(Clone)]
+/// The main loop of dvbs2-rx on DMA packets of one receive slot: header
+/// checks (the length must be the Kbch of the header's own MODCOD, as
+/// dvbs2-rx checks it), frame counter gaps, BBFRAME de-adaptation.
+/// Statistics as the tool prints them.
+#[derive(Clone, Default)]
 pub struct FrameTracker {
-    kbch_bytes: usize,
     pub deframer: BbDeframer,
     have_cnt: bool,
     next_cnt: u16,
@@ -645,26 +721,19 @@ pub struct FrameTracker {
 }
 
 impl FrameTracker {
-    pub fn new(modcod: Modcod) -> FrameTracker {
-        FrameTracker {
-            kbch_bytes: modcod.kbch_bytes(),
-            deframer: BbDeframer::new(),
-            have_cnt: false,
-            next_cnt: 0,
-            bad: 0,
-            lost: 0,
-            ts_packets: 0,
-        }
+    pub fn new() -> FrameTracker {
+        FrameTracker::default()
     }
 
     /// Process one DMA packet (at least [`PacketHeader::copy_bytes`] long).
     pub fn packet<S: FnMut(&[u8; TS_LEN])>(&mut self, pkt: &[u8], mut sink: S) -> PacketResult {
         let h = PacketHeader::parse(pkt);
-        if h.magic != 0xB5 || h.len as usize != self.kbch_bytes {
+        let kbch_bytes = h.qpsk().map(|m| m.kbch_bytes());
+        let Some(kbch_bytes) = kbch_bytes.filter(|&k| h.magic == 0xB5 && h.len as usize == k && pkt.len() >= 8 + k) else {
             self.bad += 1;
             self.deframer.gap();
             return PacketResult::BadPacket;
-        }
+        };
         if self.have_cnt && h.count != self.next_cnt {
             self.lost += h.count.wrapping_sub(self.next_cnt) as u64;
             self.deframer.gap();
@@ -677,7 +746,7 @@ impl FrameTracker {
             return PacketResult::Failed;
         }
         let mut n = 0u64;
-        let r = self.deframer.frame(&pkt[8..8 + self.kbch_bytes], |p| {
+        let r = self.deframer.frame(&pkt[8..8 + kbch_bytes], |p| {
             n += 1;
             sink(p)
         });
@@ -718,6 +787,45 @@ pub struct StatusRegs {
     /// The PLS decoder's registers; None on a core older than
     /// [`VERSION_PLS`] (read them only there).
     pub pls: Option<PlsRegs>,
+    /// The LLR queue's registers; None without the queue in use (1.x).
+    pub llrq: Option<LlrqRegs>,
+}
+
+/// Raw LLR queue registers (core 2.0: shared LLRQ_STAT 0x2E8, LLRQ_AXI_ERR
+/// 0x2F0, the slot bank's LLRQ_DROPPED 0xEC).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlrqRegs {
+    pub stat: u32,
+    pub dropped: u32,
+    pub axi_err: u32,
+}
+
+/// The LLR queue's status as the slot sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlrqStatus {
+    /// Frames through the DDR ring (both slots, wraps at 2^16).
+    pub frames: u32,
+    /// Frames waiting now (complete in DDR + the one being read).
+    pub depth: u32,
+    /// The most waiting since the receiver's reset.
+    pub depth_max: u32,
+    /// This slot's frames dropped because its ring was full (since the
+    /// slot's reset).
+    pub dropped: u32,
+    /// AXI error responses.
+    pub axi_errors: u32,
+}
+
+impl LlrqStatus {
+    pub fn decode(r: &LlrqRegs) -> LlrqStatus {
+        LlrqStatus {
+            frames: r.stat >> 16,
+            depth: r.stat & 0x3F,
+            depth_max: (r.stat >> 8) & 0x3F,
+            dropped: r.dropped & 0xFFFF,
+            axi_errors: r.axi_err & 0xFFFF,
+        }
+    }
 }
 
 /// Raw PLS decoder registers (`R_PLS_...`, 0xB8..0xD8).
@@ -1068,6 +1176,8 @@ pub struct RxStatus {
     pub overflows: u32,
     /// The PLS decoder (cores >= [`VERSION_PLS`]).
     pub pls: Option<PlsStatus>,
+    /// The LLR queue (core 2.0).
+    pub llrq: Option<LlrqStatus>,
 }
 
 impl RxStatus {
@@ -1094,6 +1204,7 @@ impl RxStatus {
             carrier_retype: r.carrier_retype,
             overflows: r.in_ovf.wrapping_add(r.ddc_dropped),
             pls: r.pls.as_ref().map(|p| PlsStatus::decode(p, sym_rate)),
+            llrq: r.llrq.as_ref().map(LlrqStatus::decode),
         }
     }
 }
@@ -1102,7 +1213,9 @@ impl RxStatus {
 /// character: `ber` from [`BerMeter::update`], `ts_packets`, `crc_errors`
 /// and `bad` from the [`FrameTracker`]. With the PLS decoder it ends with
 /// the last confident decode of a data header (`, PLS qpsk3/4 pilots`, `!`
-/// when it is not the configured `modcod` / `pilots`, `, PLS -` before one).
+/// when it is not the configured `modcod` / `pilots`, `, PLS -` before one),
+/// with the LLR queue (core 2.0) then `, LLRQ frames/waiting(most)/dropped/AXI
+/// errors`.
 pub fn status_line(
     modcod: Modcod,
     pilots: bool,
@@ -1124,9 +1237,13 @@ pub fn status_line(
         ),
         Some(_) => ", PLS -".to_string(),
     };
+    let lq = match &s.llrq {
+        None => String::new(),
+        Some(q) => format!(", LLRQ {}/{}({})/{}/{}", q.frames, q.depth, q.depth_max, q.dropped, q.axi_errors),
+    };
     format!(
         "{} {}, {} Hz, Es/N0 {} dB, BER {} (after LDPC {}), AGC {}, frames {} (LDPC failed {}, BCH corrected {} failed {}, dropped {}), \
-         TS {} (CRC {}, bad {}), fs {}/{}/{}, acq {} fa {} retype {}, ovf {}{}   ",
+         TS {} (CRC {}, bad {}), fs {}/{}/{}, acq {} fa {} retype {}, ovf {}{}{}   ",
         modcod.name(),
         s.fs_state,
         f(s.freq_hz, 0, true),
@@ -1149,7 +1266,8 @@ pub fn status_line(
         s.false_lock,
         s.carrier_retype,
         s.overflows,
-        pls
+        pls,
+        lq
     )
 }
 
@@ -1269,6 +1387,20 @@ mod tests {
     }
 
     #[test]
+    fn slots_and_budget() {
+        assert_eq!((core_slots(0x0001_0402), core_slots(VERSION_SLOTS), core_slots(0x0002_0105), core_slots(0x0003_0000)), (1, 2, 2, 0));
+        let q = |s: &str| s.parse::<Modcod>().unwrap();
+        // rx2_design.md 6.2 (normal frames with pilots)
+        assert_eq!(iteration_budget(&[(q("qpsk1/4"), true, 2.38e6)]), 22);
+        assert_eq!(iteration_budget(&[(q("qpsk1/4"), true, 2e6), (q("qpsk1/4"), true, 333e3)]), 22);
+        assert_eq!(iteration_budget(&[(q("qpsk1/2"), true, 2e6), (q("qpsk1/2"), true, 333e3)]), 26);
+        assert_eq!(iteration_budget(&[(q("qpsk4/5"), true, 1.5e6), (q("qpsk2/3"), true, 333e3)]), 46);
+        assert_eq!(iteration_budget(&[(q("qpsk1/2"), true, 333e3), (q("qpsk1/2"), true, 333e3)]), 63);
+        let c = llrq_cfg(&[(q("qpsk1/2"), true, 1e6), (q("qpsk3/4"), true, 1e6)]);
+        assert_eq!((c & 0x1F, (c >> 8) & 0x3F, (c >> 16) & 0x3F), (16, 3, 35));
+    }
+
+    #[test]
     fn model_constants() {
         assert_eq!(timing_gains(0.002), (TIMING_KP, TIMING_KI));
         assert_eq!(pll_gains(0.002), (PLL_KP, PLL_KI));
@@ -1341,11 +1473,14 @@ mod tests {
             p
         }).collect();
         let frames = fr.frame_all(&ts);
-        let mut t = FrameTracker::new(m);
+        let mut t = FrameTracker::new();
         let mut out = 0;
+        let hdr = |len: usize, cnt: u64, mc: u32| len as u64 | cnt << 16 | (mc as u64) << 32 | 3 << 48 | 1 << 55 | 0xB5 << 56;
         for (k, f) in frames.chunks_exact(m.kbch_bytes()).enumerate() {
             let cnt = if k >= 3 { k + 2 } else { k } as u64; // two frames lost after the 3rd
-            let h: u64 = m.kbch_bytes() as u64 | cnt << 16 | 3 << 48 | 0xB5 << 56;
+            let h = hdr(m.kbch_bytes(), cnt, m.modcod());
+            assert_eq!(PacketHeader::from_u64(h).slot, 1);
+            assert_eq!(PacketHeader::from_u64(h).qpsk(), Some(m));
             let mut pkt = h.to_le_bytes().to_vec();
             pkt.extend_from_slice(f);
             t.packet(&pkt, |_| out += 1);
@@ -1355,6 +1490,14 @@ mod tests {
         assert_eq!(t.ts_packets, out);
         assert_eq!(t.deframer.stats.crc_errors, 0); // the CRC chain restarts after the gap
         assert_eq!(t.deframer.stats.resyncs, 1);
+        // the length must be the header's own MODCOD's Kbch
+        let other = Modcod::from_modcod(m.modcod() + 1).unwrap();
+        let mut pkt = hdr(m.kbch_bytes(), 0, other.modcod()).to_le_bytes().to_vec();
+        pkt.resize(8 + 8192, 0);
+        assert_eq!(t.packet(&pkt, |_| ()), PacketResult::BadPacket);
+        pkt[..8].copy_from_slice(&hdr(m.kbch_bytes(), 0, 0).to_le_bytes());
+        assert_eq!(t.packet(&pkt, |_| ()), PacketResult::BadPacket);
+        assert_eq!(t.bad, 2);
     }
 
     #[test]
