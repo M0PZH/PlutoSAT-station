@@ -110,7 +110,7 @@ pub struct Plan {
     pub audio_pes_ms: f64,
     /// The decoder delay in force (DTS = capture + delay).
     pub delay_ms: f64,
-    /// The mux queue bound in force: `queue_max_ms`, at least 2.5 frames.
+    /// The mux queue bound in force: `queue_max_ms` + 2 frames.
     pub queue_max_ms: f64,
     pub audio_bps: f64,
     pub audio_codec: String,
@@ -176,9 +176,9 @@ impl Plan {
             max_queued,
             audio_pes_ms,
             delay_ms,
-            // the muxer takes data a frame at a time: at low rates the queue
-            // holds at least 2.5 frames
-            queue_max_ms: c.queue_max_ms.max(2.5 * frame_s * 1e3),
+            // the muxer takes data a frame at a time: the queue swings by a
+            // frame and the muxer holds one; the bound is on top of that
+            queue_max_ms: c.queue_max_ms + 2.0 * frame_s * 1e3,
             audio_bps,
             audio_codec: c.audio_codec.clone(),
             psi_bps,

@@ -398,7 +398,7 @@ impl Pipeline {
     fn produce(&mut self, uplink: &Mutex<Uplink>, now_us: i64, need: usize, preview: &mut Option<&mut TsPath>) {
         {
             let mut u = uplink.lock().unwrap();
-            while self.mux.queued_bytes() < 2 * self.df_bytes {
+            while self.mux.queued_bytes() < self.df_bytes {
                 let Some(it) = u.pop(now_us) else { break };
                 let wait = now_us - it.arrival_us;
                 self.stats.queue_wait_us_sum += wait;
