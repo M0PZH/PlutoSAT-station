@@ -74,9 +74,11 @@ export class TxEncoder extends EventTarget {
     this.sinceKey = Infinity;
     this.keyWanted = true;
     this.maxQueue = 2;
+    this.skip = 1;                 // encode every skip-th frame (the rate control thins the frame rate)
+    this._frameNo = 0;
     this.encodeMs = null;          // capture -> encoded, EMA
     this.rates = { video: new Rate(), audio: new Rate() };
-    this.counters = { videoIn: 0, videoOut: 0, keyFrames: 0, dropped: 0, audioIn: 0, audioOut: 0, errors: 0, keyRequests: 0, reconfigs: 0 };
+    this.counters = { videoIn: 0, videoOut: 0, keyFrames: 0, dropped: 0, audioIn: 0, audioOut: 0, errors: 0, keyRequests: 0, reconfigs: 0, thinned: 0 };
     this.lastError = null;
     this.lastKeyBytes = 0;
     this.avgDeltaBytes = 0;
@@ -122,8 +124,10 @@ export class TxEncoder extends EventTarget {
     const e = this.venc;
     if (!e || e.state !== 'configured') { frame.close(); return false; }
     this.counters.videoIn++;
+    if (this.skip > 1 && (this._frameNo++ % this.skip) !== 0 && !this.keyWanted) { this.counters.thinned++; frame.close(); return false; }
     if (e.encodeQueueSize > this.maxQueue) { this.counters.dropped++; frame.close(); return false; }
-    const key = this.keyWanted || this.sinceKey + 1 >= this.keyint;
+    // the key frame interval stays in time: keyint frames of the capture rate
+    const key = this.keyWanted || this.sinceKey + 1 >= Math.max(1, Math.round(this.keyint / this.skip));
     try {
       e.encode(frame, { keyFrame: key });
       if (key) { this.keyWanted = false; this.sinceKey = 0; } else this.sinceKey++;
@@ -195,7 +199,7 @@ export class TxEncoder extends EventTarget {
     return {
       video: { codec: this.vcfg?.codec ?? null, width: this.vcfg?.width ?? 0, height: this.vcfg?.height ?? 0, bitrate: this.vcfg?.bitrate ?? 0,
         bitrateMode: this.vcfg?.bitrateMode ?? null, hw: this.vcfg?.hardwareAcceleration ?? null, format: this.vcfg?.avc?.format ?? this.vcfg?.hevc?.format ?? (this.vcodec === 'av1' ? 'obu' : 'length-prefixed'),
-        outBps: this.rates.video.bps(t), fps: this.rates.video.fps(t), queue: this.venc?.encodeQueueSize ?? 0, keyint: this.keyint },
+        outBps: this.rates.video.bps(t), fps: this.rates.video.fps(t), queue: this.venc?.encodeQueueSize ?? 0, keyint: this.keyint, skip: this.skip },
       audio: { codec: this.acfg?.codec ?? null, bitrate: this.acfg?.bitrate ?? 0, outBps: this.rates.audio.bps(t), channels: this.acfg?.numberOfChannels ?? 0 },
       encodeMs: this.encodeMs, counters: { ...this.counters }, lastError: this.lastError,
       keyBytes: this.lastKeyBytes, deltaBytes: Math.round(this.avgDeltaBytes),

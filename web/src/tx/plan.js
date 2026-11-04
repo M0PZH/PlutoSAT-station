@@ -131,7 +131,7 @@ export function audioEncoderConfig(codec, s, channels = 1) {
  *   rc.setTarget(bps); rc.noteOutput(bytes, t); const r = rc.update(status, t); if (r) encoder.setBitrate(r);
  */
 export class RateController {
-  constructor({ step = 0.04, minIntervalS = 2, window = 3, floor = 0.4 } = {}) {
+  constructor({ step = 0.04, minIntervalS = 2, window = 3, floor = 0.6 } = {}) {
     Object.assign(this, { step, minIntervalS, window, floor });
     this.target = 0;          // what the daemon wants (after the user's scale)
     this.factor = 1;          // correction, floor .. 1.1
@@ -140,6 +140,11 @@ export class RateController {
     this.out = [];            // [{t, bytes}] encoder output
     this.lastDropped = null;
     this.reason = '';
+    // frame thinning: encode every `skip`-th frame when the encoder cannot get down to the rate
+    // (browser encoders have a floor: 300-500 B per P frame at 320x180)
+    this.skip = 1;
+    this.overSince = null;
+    this.underSince = null;
   }
 
   setTarget(bps) { if (bps > 0 && Math.abs(bps - this.target) > 1) { this.target = bps; this.factor = Math.min(this.factor, 1); } }
@@ -167,13 +172,16 @@ export class RateController {
     const dropped = up ? (up.video_dropped ?? 0) + (up.video_skipped ?? 0) : null;
     const newDrops = this.lastDropped != null && dropped != null && dropped > this.lastDropped;
     if (dropped != null) this.lastDropped = dropped;
-    const qFill = mux?.queue_max_ms ? mux.queue_ms / mux.queue_max_ms : 0;
+    // the muxer takes a PLFRAME's worth at a time, so the queue swings by a frame (1 s at 33 kS/s): only what is above counts
+    const swing = status?.frames?.frame_ms ?? 0;
+    const qFill = mux?.queue_max_ms ? Math.max(0, mux.queue_ms - swing) / mux.queue_max_ms : 0;
     const out = this.outputBps(t);
     if (newDrops) { f *= 0.85; this.reason = 'video dropped at the station'; }
     else if (qFill > 0.5) { f *= 0.95; this.reason = 'station queue over half full'; }
     else if (out != null && out > this.target * 1.08) { f *= Math.max(0.8, this.target / out); this.reason = 'encoder above target'; }
-    else if (qFill < 0.2 && (out == null || out < this.target * 1.02)) { f = Math.min(1, f * 1.02); if (f === 1) this.reason = ''; }
+    else if (qFill < 0.25 && (out == null || out < this.target * 1.02)) { f = Math.min(1, f * 1.02); if (f === 1) this.reason = ''; }
     this.factor = Math.max(this.floor, Math.min(1, f));
+    this._thin(out, t);
     const want = Math.round(this.target * this.factor);
     if (!this.current) { this.current = want; this.lastChange = t; return want; }
     if (t - this.lastChange < this.minIntervalS && !newDrops) return null;
@@ -184,7 +192,21 @@ export class RateController {
     return want;
   }
 
-  reset() { this.current = 0; this.factor = 1; this.out = []; this.lastDropped = null; this.lastChange = -Infinity; this.reason = ''; }
+  /** Halve the frame rate after 3 s above 1.25 x the target at the lowest bit rate; back after 6 s below half. */
+  _thin(out, t) {
+    if (out == null) return;
+    const atFloor = this.factor <= this.floor + 1e-9;
+    if (atFloor && out > this.target * 1.25) { this.overSince ??= t; } else this.overSince = null;
+    if (this.skip > 1 && out < this.target * 0.5) { this.underSince ??= t; } else this.underSince = null;
+    if (this.overSince != null && t - this.overSince >= 3 && this.skip < 4) {
+      this.skip *= 2; this.overSince = null; this.out = [];
+      this.reason = `the encoder cannot reach the rate: every ${this.skip}${this.skip === 2 ? 'nd' : 'th'} frame`;
+    } else if (this.underSince != null && t - this.underSince >= 6) {
+      this.skip /= 2; this.underSince = null; this.out = [];
+    }
+  }
+
+  reset() { this.current = 0; this.factor = 1; this.out = []; this.lastDropped = null; this.lastChange = -Infinity; this.reason = ''; this.skip = 1; this.overSince = null; this.underSince = null; }
 }
 
 /**

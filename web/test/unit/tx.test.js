@@ -118,6 +118,12 @@ test('rate control: follows the target, backs off on station drops / a full queu
   assert.match(rc.reason, /dropped/);
   assert.equal(rc.update(st(3, 400), 3), null, 'queue over half full: lower, but not before the interval');
   assert.ok(rc.update(st(3, 400), 5) < r);
+  // one frame of swing does not count (the muxer takes a frame at a time)
+  const rc3 = new RateController();
+  rc3.setTarget(20000);
+  rc3.update(null, 0);
+  for (let t = 1; t < 30; t++) rc3.update({ mux: { queue_ms: 1300, queue_max_ms: 2371 }, frames: { frame_ms: 1000 }, uplink: { video_dropped: 0, video_skipped: 0 } }, t);
+  assert.equal(rc3.factor, 1);
   // recovery: +2 % per step while the queue is short, reconfigured in >= 4 % steps
   let last = rc.current, t = 5;
   for (let i = 0; i < 60; i++) { t += 1; const x = rc.update(st(3, 10), t); if (x) { assert.ok(x > last); last = x; } }
@@ -132,6 +138,17 @@ test('rate control: follows the target, backs off on station drops / a full queu
   const r2 = rc2.update(null, 2.1);
   assert.ok(r2 < 100000 * 0.9, `${r2}`);
   assert.match(rc2.reason, /encoder above target/);
+  // still above at the lowest rate: thin the frame rate (every 2nd, then 4th frame), back when far below
+  const rc4 = new RateController({ window: 1, minIntervalS: 0 });
+  rc4.setTarget(20000);
+  let t4 = 0;
+  const feed = (bps, secs) => { for (let i = 0; i < secs * 10; i++) { t4 += 0.1; rc4.noteOutput(bps / 80, t4); if (i % 10 === 9) rc4.update(null, t4); } };
+  feed(40000, 12);
+  assert.equal(rc4.factor, rc4.floor);
+  assert.ok(rc4.skip >= 2, `skip ${rc4.skip}`);
+  assert.match(rc4.reason, /cannot reach the rate/);
+  feed(5000, 30);
+  assert.equal(rc4.skip, 1);
   // a new target from the daemon (tx.rate)
   rc2.setTarget(200000);
   assert.ok(rc2.update(null, 10) > 100000);

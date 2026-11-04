@@ -147,7 +147,7 @@ export class TxController {
     this._release = this.station.want(['tx0.status']);
     this.load();
     if (this.state.role === 'admin') this._connect();
-    if (!this.state.txEncoders) probeEncoders().then((e) => this.store.set({ txEncoders: e })).catch(() => this.store.set({ txEncoders: {} }));
+    this._ensureCodecs();
     this._timers.push(setInterval(() => this._tick(), 500));
     this._timers.push(setInterval(() => this._ping(), 5000));
   }
@@ -211,11 +211,28 @@ export class TxController {
 
   // ---------------------------------------------------------------- preferences, sources, encoders
 
+  /** Probe the encoders once; a preferred codec this browser cannot encode falls back to one it can. */
+  _ensureCodecs() {
+    this._probe ??= probeEncoders().catch(() => ({})).then((enc) => {
+      this.store.set({ txEncoders: enc });
+      const p = this.prefs, patch = {};
+      if (enc[p.vcodec] === false) { const v = ['h265', 'h264', 'av1'].find((c) => enc[c]); if (v) patch.vcodec = v; }
+      if (p.acodec !== 'none' && enc[p.acodec] === false) patch.acodec = enc.opus ? 'opus' : enc.aac ? 'aac' : 'none';
+      if (Object.keys(patch).length) this._savePrefs({ ...p, ...patch });
+      return enc;
+    });
+    return this._probe;
+  }
+
+  _savePrefs(p) {
+    this.store.set({ txPrefs: p });
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* private mode */ }
+  }
+
   setPrefs(patch) {
     const old = this.prefs;
     const p = { ...old, ...patch };
-    this.store.set({ txPrefs: p });
-    try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* private mode */ }
+    this._savePrefs(p);
     if (!this.sourcesLive) return Promise.resolve();
     const vChanged = ['video', 'camera'].some((k) => p[k] !== old[k]);
     const encChanged = ['vcodec', 'resolution', 'fps', 'keyint'].some((k) => p[k] !== old[k]);
@@ -247,6 +264,7 @@ export class TxController {
 
   /** Start the picture and the sound with the encoders (from a click: camera, screen and microphone ask for permission). */
   async startSources() {
+    await this._ensureCodecs();
     const errs = [];
     await this._startVideo().catch((e) => errs.push(e.message));
     await this._startAudio().catch((e) => errs.push(e.message));
@@ -272,6 +290,7 @@ export class TxController {
   async _configureVideo(s = this._settings()) {
     this.settings = s;
     this.rc.reset();
+    this.encoder.skip = 1;
     this.rc.setTarget(s.videoBps);
     const cfg = await this.encoder.configureVideo(this.prefs.vcodec, s);
     this.rc.current = cfg.bitrate;
@@ -351,6 +370,7 @@ export class TxController {
     if (this.sourcesLive && this.txState === 'on_air' && this.state.txMine) {
       const r = this.rc.update(this.state.txStatus, t);
       if (r) this.encoder.setVideoBitrate(r);
+      this.encoder.skip = this.rc.skip;
     }
     const st = this.state.txStatus;
     const enc = this.encoder.stats();

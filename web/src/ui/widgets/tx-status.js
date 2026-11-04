@@ -46,7 +46,7 @@ export default {
       const m = st?.mux;
       g.set('queue', m ? `${ms(m.queue_ms, 1)} of ${ms(m.queue_max_ms)} · ${m.queue_items} items · delay ${ms(m.delay_ms)} · late AUs ${m.late_aus}` : '—', m && m.queue_ms > m.queue_max_ms * 0.5 ? 'warn' : '');
       const e = L?.enc;
-      g.set('enc', e?.video.codec ? `${e.video.codec} ${e.video.width}×${e.video.height} · ${formatBitrate(e.video.bitrate)} → ${formatBitrate(e.video.outBps)} · ${e.video.fps.toFixed(1)} fps · keys ${e.counters.keyFrames} · local drops ${e.counters.dropped}${e.audio.codec ? ` · ${e.audio.codec} ${formatBitrate(e.audio.outBps)}` : ''}` : 'not running', e?.counters.dropped ? 'warn' : '');
+      g.set('enc', e?.video.codec ? `${e.video.codec} ${e.video.width}×${e.video.height} · ${formatBitrate(e.video.bitrate)} → ${formatBitrate(e.video.outBps)} · ${e.video.fps.toFixed(1)} fps · keys ${e.counters.keyFrames} · local drops ${e.counters.dropped}${e.video.skip > 1 ? ` · every ${e.video.skip}. frame` : ''}${e.audio.codec ? ` · ${e.audio.codec} ${formatBitrate(e.audio.outBps)}` : ''}` : 'not running', e?.counters.dropped ? 'warn' : '');
       g.set('encLat', e?.encodeMs != null ? `${ms(e.encodeMs, 1)}${L.capture.captureAgeMs ? ` (+ ${ms(L.capture.captureAgeMs, 0)} camera to canvas)` : ''} · key frame ${e.keyBytes} B, others ~${e.deltaBytes} B` : '—');
       g.set('rate', L?.rateTarget ? `target ${formatBitrate(L.rateTarget)} × ${(L.rateFactor * 100).toFixed(0)} %${L.rateReason ? ` (${L.rateReason})` : ''}` : '—', L?.rateFactor < 0.95 ? 'warn' : '');
       const sent = L?.sent;

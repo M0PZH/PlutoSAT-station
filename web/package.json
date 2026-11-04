@@ -16,6 +16,7 @@
     "make-test-ts": "node tools/make-test-ts.mjs test-ts",
     "e2e": "node test/e2e/e2e.mjs",
     "e2e:nb": "node test/e2e/nb.mjs",
+    "e2e:tx": "node test/e2e/tx.mjs",
     "wasm": "node tools/build-ft8-wasm.mjs"
   },
   "dependencies": {
