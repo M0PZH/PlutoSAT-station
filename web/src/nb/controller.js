@@ -189,6 +189,12 @@ export class NbController {
 
   onMessage(m) {
     switch (m.type) {
+      case 'ft8.decodes':
+        this.ft8.onDaemon(m);
+        return true;
+      case 'ft8.status':
+        this.ft8.onDaemonStatus(m);
+        return true;
       case 'nb.config': {
         const { type, ...c } = m;
         this.store.set({ nbConfig: c });

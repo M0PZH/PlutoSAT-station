@@ -490,6 +490,12 @@ impl Worker {
             self.clock.reset();
             self.src = None;
         }
+        if cfg.mode != self.cfg.mode || cfg.passes != self.cfg.passes || cfg.max_candidates != self.cfg.max_candidates {
+            // the CPU figures are those of one setting
+            let mut st = self.sh.stats.lock().unwrap();
+            st.cpu_ms.clear();
+            st.wall_ms.clear();
+        }
         self.dec = decoder_of(&cfg);
         self.cfg = cfg;
     }

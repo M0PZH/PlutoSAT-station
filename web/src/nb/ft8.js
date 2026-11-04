@@ -2,14 +2,16 @@
 // 12 kHz audio (the same kind-5 blocks that go to AudioStreamPlayer) goes,
 // stamped with its UTC (ft8-time.js), into plutosat-ft8's decoding Worker
 // (WebAssembly, ../../../rust/crates/plutosat-ft8/js), which posts the
-// decodes of each slot. The board's ARM decodes one background channel
-// separately (later, in the daemon).
+// decodes of each slot. While this browser's decoder is off, the decodes of
+// the daemon's background decoder (api.md 6.5, WebSocket stream `ft8`, if
+// it runs) go to the same list instead.
 //
 // Store keys: ft8Mode ('off' | 'FT8' | 'FT4', kept in the browser),
 //   ft8State ('off' | 'loading' | 'running' | 'error'), ft8Error (text),
 //   ft8Stats ({slots, decodes, ms, clock: 'daemon' | 'arrival', lastSlot}),
-//   ft8Selected (the selected decode, a DecodeList ham:select detail plus rfHz)
-// Store events: 'ft8.decodes' ({slot, mode, rows}), 'ft8.clear'.
+//   ft8Selected (the selected decode, a DecodeList ham:select detail plus rfHz),
+//   ft8Daemon (the daemon decoder's ft8.status, or null)
+// Store events: 'ft8.decodes' ({slot, mode, rows, source: 'browser' | 'daemon'}), 'ft8.clear'.
 import { Ft8Clock, Ft8Feed, SLOT_SECONDS, pcmToFloat, decodeRow, DecodeDedupe } from './ft8-time.js';
 
 const KEY = 'plutosat-ft8';
@@ -34,8 +36,9 @@ export class NbFt8 {
     const s = load();
     this.store.set({
       ft8Mode: SLOT_SECONDS[s.mode] ? s.mode : 'off', ft8State: 'off', ft8Error: null, ft8Selected: null,
-      ft8Stats: { slots: 0, decodes: 0, ms: null, clock: null, lastSlot: null },
+      ft8Stats: { slots: 0, decodes: 0, ms: null, clock: null, lastSlot: null }, ft8Daemon: null,
     });
+    this._daemonRelease = null; // the `ft8` stream subscription (while the browser decoder is off)
     this.history = [];         // rows, oldest first (a remounted DecodeList refills from here)
     this.worker = null;
     this.clock = new Ft8Clock();
@@ -55,12 +58,17 @@ export class NbFt8 {
     try { localStorage.setItem(KEY, JSON.stringify({ mode: m })); } catch { /* private mode */ }
     this.stop();
     if (m === 'off') this.store.set({ ft8Selected: null });
-    if (m !== 'off' && this.nb.active) this.start();
+    if (this.nb.active) this.start();   // off: the daemon's decodes
   }
 
   /** Start the worker for the current mode (the Narrowband view is shown). */
   start() {
-    if (this.worker || this.mode === 'off') return;
+    if (this.mode === 'off') {
+      // the daemon's decodes instead, if its decoder runs
+      this._daemonRelease ??= this.nb.station?.want?.(['ft8']) ?? null;
+      return;
+    }
+    if (this.worker) return;
     let w;
     try { w = this.createWorker(); } catch (err) { this._fail(err); return; }
     this.worker = w;
@@ -76,6 +84,8 @@ export class NbFt8 {
   }
 
   stop() {
+    this._daemonRelease?.();
+    this._daemonRelease = null;
     this.worker?.terminate();
     this.worker = null;
     this.feed = null;
@@ -120,6 +130,31 @@ export class NbFt8 {
     if (st.clock !== source) this.store.set({ ft8Stats: { ...st, clock: source } });
   }
 
+  /** `ft8.status` of the daemon's decoder. */
+  onDaemonStatus(m) {
+    const { type, ...s } = m;
+    this.store.set({ ft8Daemon: s });
+  }
+
+  /**
+   * `ft8.decodes` of the daemon's decoder: shown while this browser's
+   * decoder is off (its own decodes come first otherwise).
+   */
+  onDaemon(m) {
+    if (this.mode !== 'off' || !Array.isArray(m.decodes)) return;
+    const rows = [];
+    for (const r of m.decodes) {
+      const row = decodeRow(r);
+      row.rfHz = r.downlink_hz ?? null;   // downlink Hz, like the scopes
+      row.source = 'daemon';
+      if (this.dedupe.fresh(row)) rows.push(row);
+    }
+    if (!rows.length) return;
+    this.history.push(...rows);
+    if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
+    this.store.emit('ft8.decodes', { slot: m.slot, mode: m.mode, rows, source: 'daemon' });
+  }
+
   /** The session ended: the feed starts over with the next one. */
   reset() { this.session = null; this.clock.reset(); }
 
@@ -146,6 +181,6 @@ export class NbFt8 {
     if (!rows.length) return;
     this.history.push(...rows);
     if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
-    this.store.emit('ft8.decodes', { slot: m.slot + base, mode: m.mode, rows });
+    this.store.emit('ft8.decodes', { slot: m.slot + base, mode: m.mode, rows, source: 'browser' });
   }
 }

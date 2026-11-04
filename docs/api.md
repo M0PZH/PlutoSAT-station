@@ -327,6 +327,7 @@ data with the header of section 3.4.
 | (session) | NB signal meter of the client's session | binary kind 6 | 10 per s |
 | `radio` | AD9363 settings | JSON `radio` | on change |
 | `events` | log-style events | JSON `event` | on occurrence |
+| `ft8` | the background FT8 / FT4 decoder (section 6.5) | JSON `ft8.decodes` (+ `ft8.status`) | one per slot (15 s / 7.5 s) |
 | `tx0.status` | transmitter status (section 7.5) | JSON `tx.status` | 5 Hz while armed / on air, 1 Hz off |
 | `tx0.video`, `tx0.audio` | preview: the TS being sent, demultiplexed (section 7.6) | binary kinds 1, 2, source 128 (+ JSON `tx.media`) | as sent |
 
@@ -368,7 +369,7 @@ audio and meter messages to that client without subscribing.
 {"type": "hello", "protocol": 1, "protocol_minor": 1, "server": "plutosatd 0.1.0", "role": "user",
  "client": 7,
  "streams": ["rx0.status", "rx0.constellation", "rx0.video", "rx0.audio",
-             "rx1.status", ..., "spectrum", "nb.spectrum", "nb.zoom", "radio", "events"]}
+             "rx1.status", ..., "spectrum", "nb.spectrum", "nb.zoom", "radio", "events", ..., "ft8"]}
 ```
 
 `client`: this connection's id (a narrowband session belongs to it; REST
@@ -790,6 +791,20 @@ recentre_hz = 12000           # fine tuning range before the nbiq channel is mov
 linger_s = 3                  # keep the core this long after the last user
 smeter_cal_db = -24           # station S-meter calibration (front end: dBm = dBFS + this)
 
+[ft8]                         # background FT8 / FT4 decoder (section 6.5; admin: PUT /api/ft8)
+enabled = false
+mode = "FT8"                  # "FT8" or "FT4"
+source = "channel"            # "channel": a narrowband channel of its own; "session": a user's USB session at freq_hz
+freq_hz = 739544000           # USB dial (IF; 10489.544 MHz with the 9750 MHz LNB)
+filter_hz = 3000              # channel source: SSB filter and AGC
+agc = "slow"
+passes = 2                    # decode / subtract passes, 1..3
+max_candidates = 0            # per pass (0: 300 FT8, 200 FT4)
+freq_min_hz = 100             # audio range searched
+freq_max_hz = 3100
+history = 1000                # decodes kept for GET /api/ft8/decodes
+nice = 10                     # of the decoder thread
+
 [tx]                          # DATV transmit (section 7): the slot config, plus
 enabled = true
 freq_hz = 2405500000          # carrier (uplink) centre
@@ -1024,13 +1039,112 @@ session). Audio (kind 5) and meter (kind 6) need no subscription.
   stretch.
 * A retune, mode or filter change is no gap.
 
-### 6.5 Background decoders (later)
+### 6.5 Background FT8 / FT4 decoder
 
-FT8 / FT4 decoders are not in this milestone. The channel allocator knows
-owners of the kind `background` (shown as `"reserved"` in the channel
-table): such a decoder will take one of the four user channels (then three
-users fit) and read its ring the same way, once per period, in the same
-thread; `nb.user_channels` can keep channels out of the users' reach.
+One FT8 or FT4 decoder runs in the daemon, independent of any browser
+(off by default: `[ft8] enabled`, or `PUT /api/ft8` as admin). It
+decodes the USB audio at a dial frequency `ft8.freq_hz` (IF Hz; default
+739.544 MHz = 10489.544 MHz with the 9750 MHz LNB) slot by slot and sends
+the decodes to the clients that subscribed to the WebSocket stream `ft8`;
+the last `ft8.history` (1000) decodes are kept for `GET /api/ft8/decodes`.
+The front end shows them in its decode list while its own (browser)
+decoder is off.
+
+**Audio source** (`ft8.source`):
+
+* `"channel"` (default): a narrowband channel of its own, one of the four
+  user channels (channel table: `"reserved"`, owner
+  `{"kind": "background", "name": "ft8"}`; then three users fit, and
+  `nb.user_channels` can keep channels out of the users' reach). USB at
+  `freq_hz` with `filter_hz` (3000) and `agc` (`"slow"`). It is not a
+  session (not in `nb.sessions`, no client) and keeps the core open while
+  enabled. With all four channels taken it waits (`state: "error"`, the
+  allocator's message) and takes the next one that becomes free (retried
+  every 3 s).
+* `"session"`: no channel of its own; the audio of a user's USB session
+  tuned to `freq_hz` (+-1 Hz) is decoded as well (the user's filter and
+  AGC apply). Without such a session the decoder waits
+  (`state: "waiting"`).
+
+**Timing.** Slots are aligned to UTC by the board's **system clock**, so
+the board must run NTP (`chronyd` or `systemd-timesyncd`): FT8 tolerates
+about +-1 s of clock error (the decoder searches -2.0 .. +2.5 s around the
+nominal start), FT4 about +-0.5 s. `clock` in the status reports what the
+kernel knows (adjtimex: `synchronized`, `esterror_ms`, `maxerror_ms`, a
+`warning` while unsynchronised); the daemon does not set the clock. The
+narrowband thread stamps each 30 ms audio block with the system clock when
+it read the ring data that completed it; the decoder takes the UTC of
+the session's sample counter as the earliest stamp of the last 10 s minus
+the demodulator delay (stamps are only ever late), follows a step of the
+clock of more than 1 s at once, and cuts the slots in integer sample
+numbers (the rules of the browser worker's `ft8-slots.js`: jitter up to
+10 ms is ignored, gaps are silence, a step back of up to 2 s overwrites,
+more starts over). A slot with less than 40 % of its audio (the first one,
+a gap) is not decoded (`slots_skipped`).
+
+**CPU.** Decoding runs in its own thread (`ft8d`, nice `ft8.nice` = 10:
+the receive threads come first) on one A9 core at the end of each slot;
+the narrowband thread only queues the audio (2048 blocks; `blocks_dropped`
+counts what did not fit). `ft8.passes` (2) bounds the decode / subtract
+passes; each pass that finds nothing new ends the decode. Measured on the
+board, section 6.6.
+
+`GET /api/ft8` (user): the status.
+
+```json
+{
+  "enabled": true, "state": "running",         // "off" | "waiting" | "running" | "error"
+  "error": null, "mode": "FT8", "slot_seconds": 15,
+  "freq_hz": 739544000, "downlink_hz": 10489544000,
+  "source": {"kind": "channel", "channel": 0, "session": 1},   // session: the nb session id fed to it
+  "clock": {"source": "system", "synchronized": true, "esterror_ms": 0.5, "maxerror_ms": 12.0, "warning": null},
+  "slots": 240, "slots_skipped": 1, "decodes": 37, "last_slot": 1793785800,
+  "last": {"slot": 1793785800, "decodes": 1, "cpu_ms": 1070.2, "wall_ms": 1083.0, "coverage": 1.0},
+  "cpu_ms": {"mean": 1071.0, "max": 1110.9, "slots": 20},   // CPU time per decoded slot, the last 20 (one setting)
+  "wall_ms": {"mean": 1083.3, "max": 1161.2},
+  "cpu_pct": 7.14,                                          // mean CPU ms / slot length: % of one core
+  "blocks_dropped": 0, "history": 37,
+  "config": { ... the [ft8] keys ... }
+}
+```
+
+`PUT /api/ft8` (admin): any of the `[ft8]` keys (section 5; `mode` and
+`source` in any case); `400` for invalid values. Applied at once (a mode,
+dial or source change drops the slot being collected); returns the status;
+the `ft8` subscribers get it as `ft8.status`. The change is not written to
+the configuration file.
+
+`GET /api/ft8/decodes?since=<UTC s>&limit=<n>` (user): `{"decodes":
+[...], "total": n}`, oldest first: the decodes of slots after `since`
+(default: all), at most the last `limit` (500).
+
+**WebSocket**: subscribe to `ft8`. On subscribing, and after `PUT
+/api/ft8`, `{"type": "ft8.status", ...the status...}`. After each decoded
+slot (also when nothing was decoded):
+
+```json
+{"type": "ft8.decodes", "slot": 1793785800, "mode": "FT8", "freq_hz": 739544000, "downlink_hz": 10489544000,
+ "cpu_ms": 1070.2, "wall_ms": 1083.0, "coverage": 1.0,
+ "decodes": [
+   {"mode": "FT8", "slot": 1793785800, "dt": 0.0, "freq": 1000.0, "snr": -1, "text": "CQ DL1SIM JO62",
+    "kind": "standard", "i3": 1, "n3": 0, "to": "CQ", "de": "DL1SIM", "grid": "JO62",
+    "payload": "00000023446416113f88", "crc_ok": true, "hard_errors": 0, "osd": false, "suspect": false,
+    "nsym": 1, "pass": 1, "sync": 21.4,
+    "rf_hz": 739545000.0, "downlink_hz": 10489545000.0}
+ ]}
+```
+
+`slot`: the UTC of the slot boundary in seconds (FT4: also x.5). A decode
+is plutosat-ft8's JSON object (`crates/plutosat-ft8/README.md`: `dt` s
+relative to 0.5 s into the slot, `freq` the audio frequency of tone 0,
+`snr` dB in 2500 Hz, the message fields) plus `rf_hz` (IF of tone 0:
+dial + `freq`) and `downlink_hz`.
+
+**`--sim`**: the simulated band has three signals around the default
+dial, keyed by the host's wall clock: `CQ DL1SIM JO62` (FT8, even slots,
+-95 dBFS, audio 1000 Hz), `DL1SIM G4SIM IO91` (FT8, odd slots, -97 dBFS,
+1600 Hz) and `CQ DL2SIM JO31` (FT4, every slot, -98 dBFS, 2200 Hz); with
+`mode = "FT4"` the decoder finds the FT4 one.
 
 ### 6.6 Measured on the board
 
@@ -1059,6 +1173,25 @@ overview NAVG 1, both at 30.0 fps, 94.5 % of the FFT in use; the result
 readout over AXI-Lite takes 0.87 ms per frame (60 frames/s: 5 % of the FFT
 time; with the dB conversion and encoding it is the spectrum thread's
 9.3 % of a core).
+
+**FT8 / FT4 decoder** (pluto2, 2026-11-04; the board's clock is not
+NTP-synchronised, it says 2024: real FT8 signals would be missed, the
+simulated ones are keyed by the same clock). CPU time per decoded slot
+(`cpu_ms`, thread CPU time of `ft8d`), threads from /proc (% of one A9
+core):
+
+| | per slot | `ft8d` | narrowband thread |
+|---|---|---|---|
+| board hardware, channel source, rx1 at 739.544 MHz, FT8, 2 passes, no decodes | 0.47 s (max 0.51) | 3.3 % | 3.5 % (the decoder's channel 2.9 %) |
+| `--sim`, FT8, one decode per slot: 1 pass | 0.72 s | | |
+| `--sim`, FT8, one decode per slot: 2 or 3 passes | 1.07 s (max 1.11) | 7.4 % | 15 % (the simulated band) |
+| `--sim`, FT4, one decode per slot: 1 / 2 / 3 passes | 0.65 / 1.02 / 0.93 s | | |
+
+Busier slots cost more: plutosat-ft8's own measurements on this board
+(`crates/plutosat-ft8/README.md`, "Performance") give 3.2 s for a busy
+20 m slot with 27 decodes at 2 passes (1.5 s with 1 pass): about a fifth
+of one core over the 15 s slot; FT4 with 15 signals 2.1 s per 7.5 s slot
+(28 %). The other core stays free. No blocks were dropped.
 
 
 ---
@@ -1585,3 +1718,9 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
   * receive slots: on RX cores >= 1.2 the timing integrator starts at the
     requested rate (section 2, symbol rates);
   * removed a duplicated table fragment in 6.6.
+* Additions after 1.2 (2026-11-04; additions only, `protocol_minor` not
+  yet changed): the background FT8 / FT4 decoder (6.5): `GET` / `PUT
+  /api/ft8`, `GET /api/ft8/decodes`, the stream `ft8` (`ft8.decodes`,
+  `ft8.status`), config `[ft8]`; the narrowband channel table shows its
+  channel as `reserved` (owner `background` / `ft8`); `GET /api/nb`
+  `stats.sessions[].background`; FT8 / FT4 signals in the `--sim` band.

@@ -227,3 +227,35 @@ test('plutosat-ft8 worker with absolute Unix times: one decodes per slot, the sl
   assert.equal(d.slot, T0 + 7.5);
   assert.ok(Math.abs(d.dt) < 0.05, `dt ${d.dt}`);
 });
+
+test('daemon decodes (ft8.decodes) fill the list while the browser decoder is off', async () => {
+  const { NbFt8 } = await import('../../src/nb/ft8.js');
+  const nb = fakeNb();
+  const wanted = [];
+  nb.station.want = (streams) => { wanted.push(streams); return () => wanted.push('released'); };
+  try { globalThis.localStorage?.removeItem?.('plutosat-ft8'); } catch { /* none in node */ }
+  const ft8 = new NbFt8(nb, { createWorker: () => ({ postMessage() {}, terminate() {} }) });
+  ft8.setMode('off');
+  ft8.start();
+  assert.deepEqual(wanted, [['ft8']], 'subscribed to the daemon decoder');
+  const got = [];
+  nb.store.on('ft8.decodes', (d) => got.push(d));
+  const m = { type: 'ft8.decodes', slot: T0, mode: 'FT8', freq_hz: 739.544e6, downlink_hz: 10489.544e6,
+    decodes: [{ mode: 'FT8', slot: T0, dt: 0.04, freq: 1000, snr: -1, text: 'CQ DL1SIM JO62', de: 'DL1SIM', suspect: false,
+      rf_hz: 739.545e6, downlink_hz: 10489.545e6 }] };
+  ft8.onDaemon(m);
+  ft8.onDaemon(m);   // the same slot again: no new rows
+  assert.equal(got.length, 1);
+  assert.equal(got[0].source, 'daemon');
+  const row = got[0].rows[0];
+  assert.deepEqual([row.message, row.time, row.rfHz, row.source], ['CQ DL1SIM JO62', T0 * 1000, 10489.545e6, 'daemon']);
+  assert.ok(ft8.history.includes(row));
+  ft8.onDaemonStatus({ type: 'ft8.status', state: 'running', mode: 'FT8' });
+  assert.equal(nb.store.state.ft8Daemon.state, 'running');
+  // the browser's own decoder on: the subscription goes, daemon decodes are ignored
+  ft8.setMode('FT8');
+  assert.equal(wanted.at(-1), 'released');
+  ft8.onDaemon({ ...m, slot: T0 + 15, decodes: [{ ...m.decodes[0], slot: T0 + 15 }] });
+  assert.equal(got.length, 1);
+  ft8.setMode('off');
+});
