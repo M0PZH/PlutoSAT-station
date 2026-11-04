@@ -152,7 +152,7 @@ try {
       const st2 = await page.evaluate(() => window.plutosat.players.get(0).stats());
       const ev = st2.audio.underruns + st2.audio.drops - st.audio.underruns - st.audio.drops;
       check('audio buffer steady (no underruns / drops over 10 s after start-up)', ev === 0 && st2.audio.fill != null && st2.audio.fill > 0.02,
-        `fill ${((st2.audio.fill ?? NaN) * 1000).toFixed(0)} ms, target ${(st2.audio.target * 1000).toFixed(0)} ms (jitter ${(st2.audio.jitter * 1000).toFixed(0)} ms), ${st2.audio.ppm?.toFixed(0)} ppm, start-up underruns ${st.audio.underruns} drops ${st.audio.drops}`);
+        `fill ${((st2.audio.fill ?? NaN) * 1000).toFixed(0)} ms, target ${(st2.audio.target * 1000).toFixed(0)} ms (jitter ${(st2.audio.jitter * 1000).toFixed(0)} ms), ${st2.audio.ppm?.toFixed(0)} ppm, start-up underruns ${st.audio.underruns} drops ${st.audio.drops}, after ${st2.audio.underruns} / ${st2.audio.drops}`);
       check('A/V offset still within one frame', st2.sync.avOffsetMs != null && Math.abs(st2.sync.avOffsetMs) <= 45, `${st2.sync.avOffsetMs?.toFixed(1)} ms`);
       check('net→screen latency bounded', st.latency.video != null && st.latency.video < 800, `${st.latency.video?.toFixed(0)} ms`);
       check('sound chip gone once audio runs', !(await page.$(chip)));
@@ -195,7 +195,7 @@ try {
     }, before, 40000);
     const after = await page.evaluate(() => window.plutosat.players.get(0).stats());
     check('resync at a PTS jump / discontinuity (TS loop): new timeline, frames again', resumed,
-      `timelines ${before.sync.timelines}→${after.sync.timelines}, shown ${before.video.shown}→${after.video.shown}, A/V ${after.sync.avOffsetMs?.toFixed(1)} ms`);
+      `timelines ${before.sync.timelines}→${after.sync.timelines}, epoch ${before.sync.epoch}→${after.sync.epoch}, kept-audio video drops ${after.sync.videoDrops}, shown ${before.video.shown}→${after.video.shown}, A/V ${after.sync.avOffsetMs?.toFixed(1)} ms`);
   } else {
     const msg = await page.waitForFunction(() => document.querySelector('.ham-video-msg:not([hidden])')?.textContent, null, { timeout: 15000 }).then((h) => h.jsonValue(), () => null);
     check('unsupported codec explained', !!msg && /cannot decode|not supported|secure/i.test(msg), msg ?? '');
@@ -216,10 +216,22 @@ try {
   }
 
   // 3. tune away with the settings form: 10491.0 MHz (no simulated carrier there)
+  check('symbol rate: a dropdown of the standard rates, no free entry, the running rate shown', await page.evaluate(() => {
+    const card = document.querySelector('.hd-card[data-type="datv-control"]');
+    const sel = card.querySelector('select[aria-label="Symbol rate"]');
+    const vals = [...sel.options].filter((o) => !o.hidden).map((o) => +o.value);
+    const help = sel.closest('.ham-field').querySelector('.ham-field-help')?.textContent ?? '';
+    return JSON.stringify(vals) === JSON.stringify([33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000, 2000000])
+      && !card.querySelector('input[aria-label*="ymbol"]') && /333 kS \(running 333\.333/.test(help);
+  }));
   const freq = '.hd-card[data-type="datv-control"] input[aria-label="Downlink frequency in MHz"]';
   await page.fill(freq, '10491.0');
   await page.click('.hd-card[data-type="datv-control"] button[type=submit]');
-  check('form tune applied', await waitFor(page, () => Math.abs((window.plutosat.state.rx0?.config?.offset_hz ?? 0) - 1.25e6) < 1));
+  // (the offset follows the RX LO: 10491.0 MHz - LNB LO - rx_lo_hz; -3.5 MHz with the default LO of 744.5 MHz)
+  check('form tune applied', await waitFor(page, () => {
+    const st = window.plutosat.state;
+    return Math.abs((st.rx0?.config?.offset_hz ?? 0) - (10491.0e6 - st.lnbLo - st.radio.rx_lo_hz)) < 1;
+  }), await page.evaluate(() => `offset ${window.plutosat.state.rx0?.config?.offset_hz}`));
   check('no lock away from the carrier', await waitFor(page, () => !window.plutosat.state.status0?.locked, null, 8000));
   await sleep(1500);
 

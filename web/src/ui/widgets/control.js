@@ -2,7 +2,7 @@
 // pilots, roll-off, start / stop. Fields are edited locally and sent with
 // Apply (the daemon restarts a running slot with the new configuration).
 import { Segmented } from 'hamui';
-import { SYM_RATE_PRESETS, checkSymRate, formatSymRate, offsetFor, downlinkOfSlot, modcodLabel, formatMHz, formatOffset } from '../../freq.js';
+import { SYM_RATE_PRESETS, checkSymRate, symRateLabel, offsetFor, downlinkOfSlot, modcodLabel, formatMHz, formatOffset } from '../../freq.js';
 import { el, showError } from '../util.js';
 
 const field = (label, control, help) => el('div', { class: 'ham-field' }, [el('label', { text: label }), control, help]);
@@ -24,14 +24,16 @@ export default {
     // frequency (downlink MHz)
     const freq = el('input', { class: 'ham-input ham-mono', type: 'text', inputmode: 'decimal', 'aria-label': 'Downlink frequency in MHz' });
     const freqHelp = el('div', { class: 'ham-field-help' });
-    // symbol rate
+    // symbol rate: the standard QO-100 values only (integer kS, as transmitters
+    // name them); the daemon runs the exact rate of the nearest decimation
     const srSel = el('select', { class: 'ham-select', 'aria-label': 'Symbol rate' });
     for (const sr of SYM_RATE_PRESETS) {
       const chk = checkSymRate(sr, info);
-      srSel.append(el('option', { value: String(sr), text: `${formatSymRate(sr)}${chk.ok ? '' : ' (not supported)'}` }));
+      srSel.append(el('option', { value: String(sr), text: `${symRateLabel(sr)}${chk.ok ? '' : ' (not supported)'}`, disabled: !chk.ok }));
     }
-    srSel.append(el('option', { value: 'custom', text: 'Custom…' }));
-    const srCustom = el('input', { class: 'ham-input ham-mono', type: 'text', inputmode: 'decimal', placeholder: 'kS/s', 'aria-label': 'Custom symbol rate in kS/s', hidden: true });
+    // a configured rate that is no preset (config file, REST) is shown as it is, but not offered otherwise
+    const srOther = el('option', { value: '', hidden: true });
+    srSel.append(srOther);
     const srHelp = el('div', { class: 'ham-field-help' });
     // MODCOD
     const mcSel = el('select', { class: 'ham-select', 'aria-label': 'MODCOD' });
@@ -53,7 +55,7 @@ export default {
     const msg = el('div', { class: 'ham-field-error', role: 'alert' });
 
     form.append(
-      el('div', { class: 'ps-form-row' }, [field('Downlink MHz', freq, freqHelp), field('Symbol rate', el('div', { class: 'ps-stack' }, [srSel, srCustom]), srHelp)]),
+      el('div', { class: 'ps-form-row' }, [field('Downlink MHz', freq, freqHelp), field('Symbol rate', srSel, srHelp)]),
       el('div', { class: 'ps-form-row' }, [field('MODCOD', mcSel), field('Roll-off', rollEl), el('div', { class: 'ham-field ps-pilots' }, [el('label', { text: ' ' }), pilotsLbl])]),
       adv,
       el('div', { class: 'ps-form-actions' }, [startBtn, el('span', { class: 'ham-spacer' }), apply]),
@@ -62,19 +64,24 @@ export default {
 
     let dirty = false;
     const markDirty = () => { dirty = true; validate(); };
-    for (const x of [freq, srCustom, gold, iters, ddc]) x.addEventListener('input', markDirty);
+    for (const x of [freq, gold, iters, ddc]) x.addEventListener('input', markDirty);
     for (const x of [srSel, mcSel, pilots]) x.addEventListener('change', markDirty);
     roll.on('change', markDirty);
-    srSel.addEventListener('change', () => { srCustom.hidden = srSel.value !== 'custom'; if (!srCustom.hidden) srCustom.focus(); });
 
-    const symRate = () => (srSel.value === 'custom' ? parseFloat(srCustom.value) * 1e3 : +srSel.value);
+    const symRate = () => +srSel.value;
     const downlink = () => parseFloat(String(freq.value).replace(',', '.')) * 1e6;
 
     function validate() {
       const r = store.state.radio;
       const sr = symRate();
       const chk = checkSymRate(sr, info);
-      srHelp.textContent = chk.ok ? `decimation ${chk.decimation}` : chk.reason;
+      // the rate the daemon runs: the slot status's exact rate for the configured one
+      const st = store.state[`status${n}`], cfg = store.state[`rx${n}`]?.config;
+      const running = st?.running && st.sym_rate && cfg && Math.abs((st.sym_rate_config ?? cfg.sym_rate) - sr) < 1;
+      const dec = st?.decimation?.text;
+      srHelp.textContent = !chk.ok ? chk.reason
+        : running ? `${symRateLabel(sr)} (running ${(st.sym_rate / 1e3).toFixed(3)} kS/s${dec ? `, ${dec}` : ''})`
+          : `runs at ${(chk.nearest / 1e3).toFixed(3)} kS/s (decimation ${chk.decimation})`;
       srHelp.className = chk.ok ? 'ham-field-help' : 'ham-field-error';
       let ok = chk.ok;
       const dl = downlink();
@@ -105,9 +112,9 @@ export default {
       const c = s.config || {};
       if (r) freq.value = formatMHz(downlinkOfSlot(c.offset_hz ?? 0, r.rx_lo_hz, store.state.lnbLo), 4);
       const preset = SYM_RATE_PRESETS.find((p) => Math.abs(p - c.sym_rate) < 1);
-      srSel.value = preset ? String(preset) : 'custom';
-      srCustom.hidden = !!preset;
-      srCustom.value = c.sym_rate ? String(+(c.sym_rate / 1e3).toFixed(3)) : '';
+      srOther.hidden = !!preset || !c.sym_rate;
+      if (!preset && c.sym_rate) { srOther.value = String(c.sym_rate); srOther.textContent = `${symRateLabel(c.sym_rate)} (configured)`; }
+      srSel.value = preset ? String(preset) : String(c.sym_rate ?? '');
       mcSel.value = c.modcod ?? 'auto';
       pilots.checked = !!c.pilots;
       roll.select(String(c.rolloff ?? 0.35), { silent: true });
@@ -148,8 +155,9 @@ export default {
     });
 
     const off = store.watch([`rx${n}`, 'radio', 'lnbLo'], load);
+    const offSt = store.watch([`status${n}`], () => validate());
     load();
     ctx.setStatus(`slot ${n}`);
-    return () => { off(); roll.destroy(); };
+    return () => { off(); offSt(); roll.destroy(); };
   },
 };
