@@ -6,13 +6,17 @@
 //   role, session, info, radio, spectrumCfg, conn {state, retryIn, reason}
 //   slot (selected receive slot), rx0 / rx1 (slot objects: available, running, config),
 //   status0 / status1 (rx.status), media0 / media1 (rx.media), events (newest first)
-//   lnbLo (Hz), audioTarget (s)
-// Store events: 'spectrum', 'constellation', 'video', 'audio' (parsed binary messages)
+//   lnbLo (Hz: the daemon's radio.lnb_lo_hz; the browser's override only when the daemon sends none),
+//   lnbLoSource ('station' | 'browser'), lnbLoOverride (Hz), audioTarget (s), view ('datv' | 'nb'), client (hello.client)
+//   nb* (src/nb/controller.js)
+// Store events: 'spectrum' (wideband), 'nb.spectrum', 'nb.zoom', 'constellation', 'video', 'audio',
+//   'nb.audio', 'nb.meter' (parsed binary messages), 'nb.reset' (the session ended or changed)
 import { createStore } from 'hamui-dashboard';
 import { api, ServerClock, setUnauthorizedHandler } from './api/rest.js';
 import { Socket } from './api/socket.js';
-import { KIND } from './api/frames.js';
+import { KIND, spectrumStream } from './api/frames.js';
 import { DEFAULT_LNB_LO } from './freq.js';
+import { NbController } from './nb/controller.js';
 
 const SETTINGS_KEY = 'plutosat-settings';
 
@@ -27,13 +31,16 @@ export class Station {
       role: 'none', session: null, info: null, radio: null, spectrumCfg: null,
       conn: { state: 'idle' }, slot: s.slot ?? 0,
       rx0: null, rx1: null, status0: null, status1: null, media0: null, media1: null,
-      events: [], lnbLo: s.lnbLo ?? DEFAULT_LNB_LO, audioTarget: s.audioTarget ?? 0.12,
+      events: [], lnbLoOverride: s.lnbLo ?? DEFAULT_LNB_LO, lnbLo: s.lnbLo ?? DEFAULT_LNB_LO, lnbLoSource: 'browser',
+      audioTarget: s.audioTarget ?? 0.12, view: s.view === 'nb' ? 'nb' : 'datv', client: null,
+      sCalDb: s.sCalDb ?? null, ssbPitch: s.ssbPitch ?? null,
     });
     this.store.station = this;
     this.players = new Map();     // slot -> Player (registered by the video widget)
     this.serverClock = new ServerClock();
     this.socket = new Socket({ url: '/ws' });
     this.onLoggedOut = onLoggedOut;
+    this.nb = new NbController(this);
     setUnauthorizedHandler(() => this._checkSession());
     this._bind();
   }
@@ -42,9 +49,20 @@ export class Station {
 
   saveSettings(patch) {
     this.store.set(patch);
-    const { slot, lnbLo, audioTarget } = this.store.state;
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify({ slot, lnbLo, audioTarget })); } catch { /* private mode */ }
+    if ('lnbLoOverride' in patch) this._updateLnbLo();
+    const { slot, lnbLoOverride, audioTarget, view, sCalDb, ssbPitch } = this.store.state;
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify({ slot, lnbLo: lnbLoOverride, audioTarget, view, sCalDb, ssbPitch })); } catch { /* private mode */ }
   }
+
+  /** The LNB LO for display: the daemon's (radio.lnb_lo_hz, protocol 1.1), else the browser's setting. */
+  _updateLnbLo() {
+    const st = this.store.state;
+    const d = st.radio?.lnb_lo_hz ?? st.nbConfig?.lnb_lo_hz;
+    if (Number.isFinite(d) && d > 0) this.store.set({ lnbLo: d, lnbLoSource: 'station' });
+    else this.store.set({ lnbLo: st.lnbLoOverride, lnbLoSource: 'browser' });
+  }
+
+  emitNbReset() { this.store.emit('nb.reset'); }
 
   async start(session) {
     this.store.set({ session, role: session.role });
@@ -58,6 +76,7 @@ export class Station {
     }
     if (patch.rx1 && !patch.rx1.available && this.state.slot === 1) patch.slot = 0;
     this.store.set(patch);
+    this._updateLnbLo();
     api.spectrum().then((c) => this.store.set({ spectrumCfg: c })).catch(() => {});
     this.socket.connect();
     // keep the daemon clock offset fresh (latency figures)
@@ -87,8 +106,9 @@ export class Station {
     let failures = 0;
     sock.addEventListener('state', (e) => {
       store.set({ conn: e.detail });
-      if (e.detail.state === 'open') failures = 0;
+      if (e.detail.state === 'open') { failures = 0; this.nb.onOpen(); }
     });
+    store.watch(['radio', 'nbConfig'], () => this._updateLnbLo());
     sock.addEventListener('disconnect', async (e) => {
       // an upgrade refused before opening is often an expired session (401)
       if (!e.detail.opened && ++failures >= 2) {
@@ -110,7 +130,9 @@ export class Station {
         case KIND.VIDEO: store.emit('video', f); break;
         case KIND.AUDIO: store.emit('audio', f); break;
         case KIND.CONSTELLATION: store.emit('constellation', f); break;
-        case KIND.SPECTRUM: store.emit('spectrum', f); break;
+        case KIND.SPECTRUM: store.emit(spectrumStream(f.source), f); break;
+        case KIND.NB_AUDIO: this.nb.onAudio(f); store.emit('nb.audio', f); break;
+        case KIND.NB_METER: store.emit('nb.meter', f); break;
         default: break;
       }
     });
@@ -118,9 +140,11 @@ export class Station {
 
   _onJson(m) {
     const store = this.store;
+    if (this.nb.onMessage(m)) return;
     switch (m.type) {
       case 'hello':
         if (m.role && m.role !== store.state.role) store.set({ role: m.role });
+        store.set({ client: m.client ?? null, protocolMinor: m.protocol_minor ?? 0 });
         break;
       case 'rx.status':
         store.set({ [`status${m.slot}`]: m });

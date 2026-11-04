@@ -51,6 +51,8 @@ export const api = {
   stats: () => request('GET', '/api/stats'),
   spectrum: () => request('GET', '/api/spectrum'),
   setSpectrum: (patch) => request('PUT', '/api/spectrum', patch),
+  nb: () => request('GET', '/api/nb'),
+  nbSessions: () => request('GET', '/api/nb/sessions'),
 };
 
 /**

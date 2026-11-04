@@ -16,6 +16,7 @@
 // AudioStreamPlayer.noteArrival() when it comes in and pushes the decoded PCM
 // with `arrival: false`.
 import { SyncCore, ArrivalClock, VideoQueue, backlogPolicy, AudioStreamPlayer, ticksToUs, usToTicks, PTS_HZ } from 'hamui/media';
+import { EpochTracker } from './epoch.js';
 import { CODEC, codecName, videoCodecString, GENERIC_VIDEO_CODEC, isDisposable, parseAdts, adtsToAsc, parseMpegAudio, AAC_RATES } from './codecs.js';
 
 const VIDEO_CODECS = new Set([CODEC.H264, CODEC.H265, CODEC.AV1]);
@@ -70,6 +71,8 @@ export class Player extends EventTarget {
     this.serverClock = serverClock;
     this.audioTarget = clampTarget(audioTarget);
     this.core = new SyncCore();
+    // protocol 1.1 timeline epochs: a drop with the same epoch keeps the audio (epoch.js)
+    this.epochs = new EpochTracker();
     // the audio output and master clock; the user's target is its minimum, arrival jitter raises it
     this.asp = new AudioStreamPlayer({ target: this.audioTarget });
     this.asp.addEventListener('statechange', () => this._emit());
@@ -234,6 +237,9 @@ export class Player extends EventTarget {
     this.core.hasVideo = true;
     this.lastVideoAt = t;
     this.rates.video.add(f.payload.length);
+    const ep = this.epochs.adapt(f, 'video', this.core);
+    if (ep.resetDecoder) this.skipToKey = true;     // the server resumes on a key frame: restart the decoder there
+    f = ep.frame;
     const r = this.core.video(f);
     if (r.action !== 'decode') return;
     if (r.timeline) this._newTimeline();
@@ -361,6 +367,7 @@ export class Player extends EventTarget {
     if (!this.asp.ctx || this.aState === 'unsupported' || !this.core.hasAudio) return;
     const t = now();
     const dur = f.samples && f.sampleRate ? (f.samples * PTS_HZ) / f.sampleRate : 0;
+    f = this.epochs.adapt(f, 'audio', this.core).frame;
     const r = this.core.audio(f, dur);
     if (r.timeline) this._newTimeline();
     // the jitter the buffer covers: measured on the encoded frame, as it arrives
@@ -492,7 +499,8 @@ export class Player extends EventTarget {
         bitrate: this.rates.audio.bps, enabled: this.audioEnabled,
         fill: out.fill, target: out.target, minTarget: out.minTarget, jitter: out.jitter, ppm: out.ppm,
         underruns: out.underruns, drops: out.drops, gaps: this.core.stats.audioGaps, dropped: this.core.stats.audioDropped },
-      sync: { clock: this.clockSource ?? '—', avOffsetMs: this.ema.avOffset, timelines: this.core.stats.timelines, jumps: this.core.stats.jumps },
+      sync: { clock: this.clockSource ?? '—', avOffsetMs: this.ema.avOffset, timelines: this.core.stats.timelines, jumps: this.core.stats.jumps,
+        epoch: this.epochs.epoch, epochs: this.epochs.stats.epochs, videoDrops: this.epochs.stats.videoDrops, audioDrops: this.epochs.stats.audioDrops },
       latency: { video: this.ema.videoLatency, audio: this.ema.audioLatency, videoServer: this.ema.videoServerLatency,
         audioServer: this.ema.audioServerLatency, pcrLead: this.ema.pcrLead },
       errors: this.counters.decoderErrors,
@@ -502,6 +510,7 @@ export class Player extends EventTarget {
   /** Forget the stream (slot restarted, retuned). Keeps the audio output. */
   reset() {
     this.core.reset();
+    this.epochs.reset();
     for (const it of this.vq.clear()) it.frame.close();
     this.pendingVideo.length = 0;
     this._flushAudio();

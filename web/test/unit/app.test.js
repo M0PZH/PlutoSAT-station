@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Backoff, Subscriptions } from '../../src/api/socket.js';
 import { ServerClock } from '../../src/api/rest.js';
-import { checkSymRate, offsetFor, downlinkOfSlot, modcodLabel, inSpan, formatOffset } from '../../src/freq.js';
+import { checkSymRate, SYM_RATE_PRESETS, symRateLabel, offsetFor, downlinkOfSlot, modcodLabel, inSpan, formatOffset } from '../../src/freq.js';
 
 test('backoff doubles up to the cap and resets', () => {
   const b = new Backoff({ base: 0.5, max: 8, jitter: 0, random: () => 0.5 });
@@ -46,15 +46,21 @@ test('server clock keeps the sample with the shortest round trip', () => {
   assert.ok(Math.abs(c.toLocal(6_000_000) - 11.055) < 1e-9);
 });
 
-test('symbol rates: 6 MS/s divided by an integer, 0.5 % tolerance, limits', () => {
-  const info = { adc_rate_hz: 12e6, sym_rate: { min: 187500, max: 2.4e6 } };
+test('symbol rates: 6 MS/s divided by an integer decimation (1..1024), 0.5 % tolerance, limits', () => {
+  const info = { adc_rate_hz: 12e6, sym_rate: { min: 5859.375, max: 2.4e6 } };
   assert.equal(checkSymRate(333e3, info).ok, true);         // 333.33 k within 0.5 %
   assert.equal(checkSymRate(333e3, info).decimation, 18);
   assert.equal(checkSymRate(2e6, info).ok, true);
   assert.equal(checkSymRate(1.5e6, info).ok, true);
   assert.equal(checkSymRate(250e3, info).ok, true);
-  assert.equal(checkSymRate(125e3, info).ok, false);
-  assert.match(checkSymRate(125e3, info).reason, /decimator/);
+  // every standard QO-100 rate (integer kS) runs: 33000 -> d 182 (32.967 k), 66000 -> d 91 (65.934 k)
+  for (const sr of SYM_RATE_PRESETS) assert.equal(checkSymRate(sr, info).ok, true, String(sr));
+  assert.equal(checkSymRate(33000, info).decimation, 182);
+  assert.equal(checkSymRate(66000, info).decimation, 91);
+  assert.equal(symRateLabel(333000), '333 kS');
+  assert.equal(symRateLabel(1500000), '1.5 MS');
+  assert.equal(checkSymRate(5000, info).ok, false);
+  assert.match(checkSymRate(5000, info).reason, /below/);
   const odd = checkSymRate(400e3, info);                    // 6e6/400e3 = 15 -> fine
   assert.equal(odd.ok, true);
   const bad = checkSymRate(420e3, info);                    // 14.29

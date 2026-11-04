@@ -1,5 +1,8 @@
-// The station page: HamUI-Dashboard with the DATV widgets, and a toolbar
-// for the receive slot, connection state, login and settings.
+// The station page: two views, each a HamUI-Dashboard ("DATV RX": the DATV
+// widgets; "Narrowband": the NB transponder and this browser's receiver),
+// and a toolbar for the view, the receive slot, connection state, login and
+// settings. Entering the Narrowband view opens a receiver (nb.open), leaving
+// it closes it.
 import { Dashboard, defineWidget } from 'hamui-dashboard';
 import { Segmented, Modal, theme, toast } from 'hamui';
 import { Station } from '../station.js';
@@ -14,20 +17,31 @@ import constellation from './widgets/constellation.js';
 import control from './widgets/control.js';
 import radio from './widgets/radio.js';
 import events from './widgets/events.js';
+import nbOverview from './widgets/nb-overview.js';
+import nbReceiver from './widgets/nb-receiver.js';
+import nbZoom from './widgets/nb-zoom.js';
+import nbUsers from './widgets/nb-users.js';
+import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
-for (const w of [spectrum, video, status, constellation, control, radio, events]) defineWidget(w);
+for (const w of [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers]) defineWidget(w);
 
-const USER_WIDGETS = ['datv-spectrum', 'datv-video', 'datv-status', 'datv-constellation', 'datv-control', 'events'];
-
-// Desktop: 4 columns. Phones: one column, video first.
-const LAYOUT_WIDE = [
-  ['datv-spectrum', 'XL'], ['datv-video', 'L'], ['datv-status', 'L'],
-  ['datv-control', 'L'], ['datv-constellation', 'S'], ['events', 'S'], ['radio', 'M'],
-];
-const LAYOUT_NARROW = [
-  ['datv-video', 'L'], ['datv-status', 'L'], ['datv-spectrum', 'XL'], ['datv-constellation', 'L'],
-  ['datv-control', 'L'], ['events', 'M'], ['radio', 'M'],
-];
+// Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first.
+const VIEWS = {
+  datv: {
+    label: 'DATV RX', subtitle: 'QO-100 DATV receive', storage: 'plutosat-layout',
+    widgets: ['datv-spectrum', 'datv-video', 'datv-status', 'datv-constellation', 'datv-control', 'events'],
+    wide: [['datv-spectrum', 'XL'], ['datv-video', 'L'], ['datv-status', 'L'],
+      ['datv-control', 'L'], ['datv-constellation', 'S'], ['events', 'S'], ['radio', 'M']],
+    narrow: [['datv-video', 'L'], ['datv-status', 'L'], ['datv-spectrum', 'XL'], ['datv-constellation', 'L'],
+      ['datv-control', 'L'], ['events', 'M'], ['radio', 'M']],
+  },
+  nb: {
+    label: 'Narrowband', subtitle: 'QO-100 narrowband receive', storage: 'plutosat-nb-layout',
+    widgets: ['nb-overview', 'nb-receiver', 'nb-zoom', 'nb-users', 'events'],
+    wide: [['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nb-zoom', 'L'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
+    narrow: [['nb-overview', 'M'], ['nb-receiver', 'L'], ['nb-zoom', 'M'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
+  },
+};
 const narrowMq = matchMedia('(max-width: 600px)');
 
 export async function startApp(root, session) {
@@ -43,6 +57,8 @@ export async function startApp(root, session) {
   await station.start(session);
 
   // ---------------------------------------------------------- toolbar
+  const viewEl = el('div', { class: 'ham-seg ham-seg-sm ps-view' });
+  const viewSeg = new Segmented(viewEl, { label: 'View', items: Object.entries(VIEWS).map(([value, v]) => ({ value, label: v.label })), value: store.state.view });
   const slotEl = el('div', { class: 'ham-seg ham-seg-sm' });
   const slotSeg = new Segmented(slotEl, { label: 'Receive slot', items: [{ value: '0', label: 'RX 0' }, { value: '1', label: 'RX 1' }], value: String(store.state.slot) });
   const conn = el('span', { class: 'ham-badge ps-conn', role: 'status' }, [el('span', { class: 'ham-dot' }), el('span', { text: 'Connecting' })]);
@@ -60,6 +76,11 @@ export async function startApp(root, session) {
     }
   };
   slotSeg.on('change', (e) => station.saveSettings({ slot: +e.detail.value }));
+  viewSeg.on('change', (e) => {
+    // the click is a user gesture: start the receiver's sound inside it (autoplay rules)
+    if (e.detail.value === 'nb') station.nb.startAudio().catch(() => {});
+    station.saveSettings({ view: e.detail.value });
+  });
 
   let retryTimer = 0;
   const updateConn = () => {
@@ -104,21 +125,27 @@ export async function startApp(root, session) {
     dash?.destroy();
     const narrow = narrowMq.matches;
     const admin = store.state.role === 'admin';
+    const view = VIEWS[store.state.view] ? store.state.view : 'datv';
+    const v = VIEWS[view];
     dash = new Dashboard(dashEl, {
       store,
       title: 'PlutoSAT',
-      subtitle: 'QO-100 DATV receive',
-      defaultLayout: (narrow ? LAYOUT_NARROW : LAYOUT_WIDE).filter(([t]) => admin || t !== 'radio'),
-      storage: `plutosat-layout-${narrow ? 'narrow' : 'wide'}`,
-      widgets: admin ? [...USER_WIDGETS, 'radio'] : USER_WIDGETS,
+      subtitle: v.subtitle,
+      defaultLayout: (narrow ? v.narrow : v.wide).filter(([t]) => admin || t !== 'radio'),
+      storage: `${v.storage}-${narrow ? 'narrow' : 'wide'}`,
+      widgets: admin ? [...v.widgets, 'radio'] : v.widgets,
     });
-    dash.toolbarExtra.append(slotEl, conn, retry);
+    dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry);
     const right = el('div', { class: 'ps-toolbar-right' }, [roleBadge, loginBtn, settingsBtn, themeBtn]);
     dash.toolbar.querySelector('[data-act=add]').before(right);
     dash.el.classList.toggle('is-narrow', narrow);
+    dash.el.dataset.view = view;
+    // the narrowband receiver lives while its view is shown
+    if (view === 'nb') station.nb.enter(); else station.nb.leave();
   };
   build();
   narrowMq.addEventListener('change', build);
+  store.watch(['view'], () => { viewSeg.select(store.state.view, { silent: true }); build(); });
   let role = store.state.role;
   store.watch(['role'], () => { if (store.state.role !== role) { role = store.state.role; build(); } updateRole(); });
   // a slot change remounts the widgets on the other slot
@@ -145,7 +172,10 @@ export async function startApp(root, session) {
 function openSettings(station) {
   const store = station.store;
   const dlg = el('dialog', { class: 'ham-modal ps-settings' });
-  const lnb = el('input', { class: 'ham-input ham-mono', type: 'text', inputmode: 'decimal', value: String(store.state.lnbLo / 1e6) });
+  const fromStation = store.state.lnbLoSource === 'station';
+  const lnb = el('input', { class: 'ham-input ham-mono', type: 'text', inputmode: 'decimal', value: String(store.state.lnbLo / 1e6), disabled: fromStation });
+  const sCal = el('input', { class: 'ham-input ham-mono', type: 'number', step: 1, min: -80, max: 40, value: String(store.state.sCalDb ?? DEFAULT_S_CAL_DB) });
+  const pitch = el('input', { class: 'ham-input ham-mono', type: 'number', step: 50, min: 300, max: 2500, value: String(store.state.ssbPitch ?? DEFAULT_SSB_PITCH) });
   const themeSel = el('select', { class: 'ham-select' }, [['dark', 'Dark'], ['light', 'Light'], ['auto', 'Follow the system']].map(([v, t]) => el('option', { value: v, text: t })));
   themeSel.value = theme.get();
   const sup = store.support;
@@ -161,7 +191,16 @@ function openSettings(station) {
       el('button', { class: 'ham-btn ham-btn-ghost ham-btn-sm ham-btn-icon', type: 'button', 'data-ham-close': true, 'aria-label': 'Close', text: '×' })]),
     el('div', { class: 'ham-modal-body ham-stack' }, [
       el('div', { class: 'ham-field' }, [el('label', { text: 'LNB LO (MHz)' }), lnb,
-        el('div', { class: 'ham-field-help', text: 'Downlink = IF + LNB LO. 9750 for a standard universal LNB on QO-100. Kept in this browser.' })]),
+        el('div', { class: 'ham-field-help', text: fromStation
+          ? 'Downlink = IF + LNB LO. Set by the station (radio.lnb_lo_hz) for everyone; an admin changes it in the Radio card.'
+          : 'Downlink = IF + LNB LO. 9750 for a standard universal LNB on QO-100. The station does not report one, so it is kept in this browser.' })]),
+      el('h4', { text: 'Narrowband' }),
+      el('div', { class: 'ps-form-row' }, [
+        el('div', { class: 'ham-field' }, [el('label', { text: 'S-meter calibration (dB)' }), sCal,
+          el('div', { class: 'ham-field-help', text: `dBm = dBFS + this. Default ${DEFAULT_S_CAL_DB}: the band noise of the simulated transponder reads S1-S2 in USB 2.7 kHz. Set it so that your empty band reads S1-S2.` })]),
+        el('div', { class: 'ham-field' }, [el('label', { text: 'SSB click pitch (Hz)' }), pitch,
+          el('div', { class: 'ham-field-help', text: 'A click on the waterfall in USB / LSB puts the signal at this audio frequency (CW: at the CW pitch).' })]),
+      ]),
       el('div', { class: 'ham-field' }, [el('label', { text: 'Theme' }), themeSel]),
       el('h4', { text: 'This browser' }),
       el('dl', { class: 'ps-kv ps-kv-small' }, supRows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v, 'data-tone': v === 'no' ? 'warn' : '' })])),
@@ -178,12 +217,19 @@ function openSettings(station) {
   document.body.append(dlg);
   api.stats().then((st) => {
     const l = st?.media_latency;
-    dlg.querySelector('.ps-daemon-lat').textContent = l ? `DMA → WebSocket: mean ${l.mean_ms} ms, p99 ${l.p99_ms} ms, max ${l.max_ms} ms (${st.clients} clients)` : '—';
+    const n = st?.nb_audio_latency;
+    dlg.querySelector('.ps-daemon-lat').textContent = [l ? `DATV DMA → WebSocket: mean ${l.mean_ms} ms, p99 ${l.p99_ms} ms, max ${l.max_ms} ms (${st.clients} clients)` : '',
+      n?.count ? `NB audio ring → WebSocket: mean ${n.mean_ms} ms, p99 ${n.p99_ms} ms` : ''].filter(Boolean).join(' · ') || '—';
   }).catch(() => { dlg.querySelector('.ps-daemon-lat').textContent = 'not available'; });
   const m = new Modal(dlg);
   m.on('close', () => {
     const v = parseFloat(String(lnb.value).replace(',', '.'));
-    if (Number.isFinite(v) && v > 0) station.saveSettings({ lnbLo: v * 1e6 });
+    if (!fromStation && Number.isFinite(v) && v > 0) station.saveSettings({ lnbLoOverride: v * 1e6 });
+    const c = parseFloat(sCal.value), p = parseFloat(pitch.value);
+    station.saveSettings({
+      sCalDb: Number.isFinite(c) && c !== DEFAULT_S_CAL_DB ? Math.max(-80, Math.min(40, c)) : null,
+      ssbPitch: Number.isFinite(p) && p !== DEFAULT_SSB_PITCH ? Math.max(300, Math.min(2500, p)) : null,
+    });
     theme.set(themeSel.value);
     try { localStorage.setItem('plutosat-theme', themeSel.value); } catch { /* */ }
     m.destroy();

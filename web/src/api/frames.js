@@ -5,12 +5,21 @@
 // H is read, never assumed). All values are little-endian. Pure functions:
 // no DOM, usable in workers and in node tests.
 
-export const KIND = Object.freeze({ VIDEO: 1, AUDIO: 2, CONSTELLATION: 3, SPECTRUM: 4 });
+export const KIND = Object.freeze({ VIDEO: 1, AUDIO: 2, CONSTELLATION: 3, SPECTRUM: 4, NB_AUDIO: 5, NB_METER: 6 });
 export const FLAG = Object.freeze({ KEY: 1, DISCONTINUITY: 2, TIMING_LOOP: 4 });
 export const SPECTRUM_FORMAT = Object.freeze({ F32: 1, U8: 2 });
 
 const COMMON = 24;                       // bytes up to and including the i64 timestamp
-const MIN_HEADER = { 1: 32, 2: 32, 3: 24, 4: 56 };
+const MIN_HEADER = { 1: 32, 2: 32, 3: 24, 4: 56, 5: 48, 6: 48 };
+
+/** Spectrum source ids (kind 4, api.md 3.4): 0 = rx0, 1 = rx1, 16 + c = a user's NB zoom (nbiq channel c), 20 = the NB overview. */
+export const SPECTRUM_SOURCE = Object.freeze({ RX0: 0, RX1: 1, NB_ZOOM0: 16, NB_OVERVIEW: 20 });
+/** Which store event a spectrum frame belongs to: 'spectrum' (wideband), 'nb.spectrum' (overview) or 'nb.zoom'. */
+export function spectrumStream(source) {
+  if (source === SPECTRUM_SOURCE.NB_OVERVIEW) return 'nb.spectrum';
+  if (source >= 16 && source < 20) return 'nb.zoom';
+  return 'spectrum';
+}
 
 /** i64 to a Number; -1 (and anything negative) = none. PTS values are 33-bit, server times < 2^53 µs. */
 function i64(dv, off) {
@@ -31,12 +40,16 @@ export class FrameError extends Error {}
  * Parse one binary message.
  * @param {ArrayBuffer|Uint8Array} data
  * @returns {object} { version, kind, source, flags, key, discontinuity, headerLength, seq, ... }
- *   kinds 1/2: codec, pts (90 kHz or null), pcr (90 kHz or null), pid, payload (Uint8Array, a view)
+ *   kinds 1/2: codec, pts (90 kHz or null), pcr (90 kHz or null), pid, payload (Uint8Array, a view),
+ *           recvUs (daemon monotonic µs or null), epoch (timeline epoch, protocol 1.1; null before)
  *   kind 1: dts (null = same as pts)
  *   kind 2: sampleRate, channels, samples (0 = unknown)
  *   kind 3: format, count, time (µs), timingLoop, iq (Int16Array, interleaved I/Q)
  *   kind 4: format, bins, time, centreHz, binHz, offsetDb, stepDb, navg, unit, simulated,
  *           overflow, saturated, db (Float32Array of dB values, lowest frequency first)
+ *   kind 5: channel, gap, format, samples, counter (12 kHz sample index), sampleRate, channels,
+ *           recvUs, session, pcm (Int16Array)
+ *   kind 6: channel, session, counter, levelDb, peakDb, channelDb, agcDb (dB / dBFS), monoUs
  *   unknown kinds: { kind, unknown: true } (clients ignore them)
  * @throws {FrameError} on a malformed message
  */
@@ -76,6 +89,9 @@ export function parseFrame(data) {
       f.pcr = H >= 40 ? i64(dv, 32) : null;
       // daemon receive time (CLOCK_MONOTONIC µs, /api/info clock.mono_us), when the header carries it
       f.recvUs = H >= 48 ? i64(dv, 40) : null;
+      // protocol 1.1: timeline epoch (a new timeline: reset both streams; the
+      // discontinuity flag with the same epoch only means dropped data)
+      f.epoch = H >= 56 ? dv.getUint32(48, true) : null;
       if (kind === KIND.VIDEO) {
         f.dts = i64(dv, 24);
       } else {
@@ -125,6 +141,32 @@ export function parseFrame(data) {
       }
       return f;
     }
+    case KIND.NB_AUDIO: {
+      f.channel = f.source;
+      f.nbGap = !!(flags & FLAG.DISCONTINUITY);
+      f.format = dv.getUint16(6, true);
+      if (f.format !== 1) throw new FrameError(`nb audio: unknown format ${f.format}`);
+      f.counter = i64(dv, 16) ?? 0;
+      f.sampleRate = dv.getUint32(24, true) || 12000;
+      f.channels = dv.getUint16(28, true) || 1;
+      f.recvUs = i64(dv, 32);
+      f.session = dv.getUint32(40, true);
+      const n = Math.min(dv.getUint32(12, true), Math.floor(payloadLen / 2));
+      f.samples = n;
+      f.pcm = typed(Int16Array, buf, H, n);
+      return f;
+    }
+    case KIND.NB_METER: {
+      f.channel = f.source;
+      f.session = dv.getUint32(12, true);
+      f.counter = i64(dv, 16) ?? 0;
+      f.levelDb = dv.getFloat32(24, true);
+      f.peakDb = dv.getFloat32(28, true);
+      f.channelDb = dv.getFloat32(32, true);
+      f.agcDb = dv.getFloat32(36, true);
+      f.monoUs = i64(dv, 40);
+      return f;
+    }
     default:
       return { ...f, unknown: true };
   }
@@ -165,9 +207,10 @@ export class SeqTracker {
 /** Build a binary message (for tests and the mock server). */
 export function buildFrame({ kind, source = 0, flags = 0, codec = 0, format, seq = 0, pid = 0, count, pts = -1, dts = -1, time = 0,
   sampleRate = 0, channels = 0, samples = 0, centreHz = 0, binHz = 0, offsetDb = 0, stepDb = 1, navg = 1, unit = 0,
-  specFlags = 0, pcr = -1, recvUs, headerLength, payload = new Uint8Array(0) }) {
+  specFlags = 0, pcr = -1, recvUs, epoch, headerLength, payload = new Uint8Array(0),
+  counter = 0, session = 0, levelDb = 0, peakDb = 0, channelDb = 0, agcDb = 0 }) {
   const min = MIN_HEADER[kind] ?? COMMON;
-  const H = headerLength ?? (kind === KIND.VIDEO || kind === KIND.AUDIO ? 40 : min);
+  const H = headerLength ?? (kind === KIND.VIDEO || kind === KIND.AUDIO ? (epoch != null ? 56 : 40) : min);
   const p = payload instanceof Uint8Array ? payload : new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
   const out = new Uint8Array(H + p.byteLength);
   const dv = new DataView(out.buffer);
@@ -185,6 +228,23 @@ export function buildFrame({ kind, source = 0, flags = 0, codec = 0, format, seq
     else { dv.setUint32(24, sampleRate, true); dv.setUint16(28, channels, true); dv.setUint16(30, samples, true); }
     if (H >= 40) dv.setBigInt64(32, BigInt(pcr ?? -1), true);
     if (H >= 48) dv.setBigInt64(40, BigInt(recvUs ?? -1), true);
+    if (H >= 56) dv.setUint32(48, (epoch ?? 0) >>> 0, true);
+  } else if (kind === KIND.NB_AUDIO) {
+    dv.setUint16(6, format ?? 1, true);
+    dv.setUint32(12, count ?? p.byteLength / 2, true);
+    dv.setBigInt64(16, BigInt(counter), true);
+    dv.setUint32(24, sampleRate || 12000, true);
+    dv.setUint16(28, channels || 1, true);
+    dv.setBigInt64(32, BigInt(recvUs ?? -1), true);
+    dv.setUint32(40, session, true);
+  } else if (kind === KIND.NB_METER) {
+    dv.setUint32(12, session, true);
+    dv.setBigInt64(16, BigInt(counter), true);
+    dv.setFloat32(24, levelDb, true);
+    dv.setFloat32(28, peakDb, true);
+    dv.setFloat32(32, channelDb, true);
+    dv.setFloat32(36, agcDb, true);
+    dv.setBigInt64(40, BigInt(recvUs ?? -1), true);
   } else if (kind === KIND.CONSTELLATION) {
     dv.setUint16(6, format ?? 1, true);
     dv.setUint32(12, count ?? p.byteLength / 4, true);
