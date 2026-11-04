@@ -6,6 +6,7 @@ import { Panadapter, bandplans } from 'hamui';
 import { spectrumRange, requestBins } from '../../api/frames.js';
 import { offsetFor, downlinkOfSlot, checkSymRate, formatSymRate, formatMHz } from '../../freq.js';
 import { el, showError, slotKeys } from '../util.js';
+import { levelControl, planWhenInSpan, overlayFixes } from '../scope.js';
 
 const PLAN = { ...bandplans.qo100Wideband, select: 'rx' };   // receive only in M3
 
@@ -21,10 +22,6 @@ export default {
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
     { key: 'split', type: 'range', label: 'Spectrum height', min: 30, max: 75, step: 5, unit: '%', default: 55 },
-    { key: 'minDb', type: 'number', label: 'Spectrum floor', unit: 'dBFS', min: -160, max: 0, step: 1, default: -110 },
-    { key: 'maxDb', type: 'number', label: 'Spectrum top', unit: 'dBFS', min: -160, max: 0, step: 1, default: -40 },
-    { key: 'wfMinDb', type: 'number', label: 'Waterfall floor', unit: 'dBFS', min: -160, max: 0, step: 1, default: -102 },
-    { key: 'wfMaxDb', type: 'number', label: 'Waterfall top', unit: 'dBFS', min: -160, max: 0, step: 1, default: -55 },
     { key: 'channels', type: 'toggle', label: 'Channel strip', default: true },
   ],
   mount(ctx) {
@@ -38,14 +35,19 @@ export default {
     const span = st.info?.adc_rate_hz ?? 12e6;
     const pan = new Panadapter(host, {
       centerHz: lo + st.lnbLo, spanHz: span, minSpan: 100e3, tuneStep: 1000,
-      minDb: o.minDb, maxDb: o.maxDb, wfMinDb: o.wfMinDb, wfMaxDb: o.wfMaxDb, dbStep: 10,
-      channels: o.channels ? PLAN : null,
+      minDb: -110, maxDb: -40, wfMinDb: -103, wfMaxDb: -48, dbStep: 10,
       spectrum: { averaging: 0.5, peakHold: false },
       waterfall: { colormap: o.colormap, rows: 300 },
       label: 'Wideband spectrum',
     });
 
     host.psPan = pan;      // for the e2e test (view geometry, bins)
+    // the dB scale (Auto, or a reference level and range; this browser) and
+    // the channel strip only while the plan is in the received span
+    const levels = levelControl(pan, { view: 'datv-spectrum', defaults: { ref: -40, range: 70 } });
+    const strip = planWhenInSpan(pan, PLAN);
+    strip.check(o.channels);
+    overlayFixes(pan);
 
     // spectrum frames: fewer bins on small screens (the server takes the max
     // of adjacent bins), at most the transform length (512..4096); every
@@ -63,6 +65,8 @@ export default {
     let flagsShown = '';
     const offSpec = store.on('spectrum', (f) => {
       pan.push(f.db, spectrumRange(f, store.state.lnbLo));
+      levels.push(f.db);
+      if (strip.check(o.channels)) sync();
       const flags = [f.simulated ? 'sim' : '', f.overflow ? 'FFT overflow' : '', f.saturated ? 'ADC saturated' : ''].filter(Boolean).join(' · ');
       if (flags !== flagsShown) { flagsShown = flags; status(); }
     });
@@ -82,7 +86,7 @@ export default {
       const bw = c.sym_rate * (1 + (c.rolloff ?? 0.35));
       pan.setDial(dl);
       pan.setPassband([-bw / 2, bw / 2]);
-      if (o.channels) {
+      if (strip.on) {
         const ch = pan.selectChannel(dl, { sr: c.sym_rate });
         if (ch && Math.abs(ch.hz - dl) > 2e3) pan.selectChannel(null);
       }
@@ -129,14 +133,12 @@ export default {
       update(n) {
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);
-        pan.spectrum.setLevels(Math.min(n.minDb, n.maxDb - 10), n.maxDb);
-        pan.waterfall.setLevels(Math.min(n.wfMinDb, n.wfMaxDb - 5), n.wfMaxDb);
-        pan.setChannels(n.channels ? PLAN : null);
         o.channels = n.channels;
+        strip.check(n.channels);
         sync();
       },
       resize: () => true,
-      destroy() { offs.forEach((f) => f()); release(); ro.disconnect(); pan.destroy(); },
+      destroy() { offs.forEach((f) => f()); release(); ro.disconnect(); levels.destroy(); pan.destroy(); },
     };
   },
 };

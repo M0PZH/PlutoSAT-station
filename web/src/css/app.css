@@ -51,6 +51,28 @@ html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(
 .ps-pan { flex: 1; min-height: 0; }
 .ps-pan.ham-panadapter > .ham-spectrum { height: auto; flex: 0 0 var(--ps-split, 55%); min-height: 0; }
 .ps-pan.ham-panadapter > .ham-waterfall { height: auto; flex: 1 1 0; min-height: 0; }
+/* the channel strip and the frequency axis (22 px) have a fixed height: the
+   trace keeps at least 56 px of its own on short cards */
+.ps-pan.ham-panadapter > .ham-spectrum.has-channels { flex-basis: max(var(--ps-split, 55%), calc(var(--ham-channel-strip, 0px) + 22px + 56px)); }
+/* the level control (scope.js): top right of the trace; HamUI's pointer
+   readout moves under it */
+.ps-levels { position: absolute; z-index: 1; top: 4px; right: 4px; display: flex; align-items: center; gap: 4px; }
+.ps-pan > .ham-spectrum > .ham-scope-readout { top: 30px; }
+.ps-levels .ham-btn.ham-btn-sm { min-height: 20px; height: 20px; padding: 0 6px; font: 11px var(--ham-font-mono); }
+.ps-lv-toggle.ham-btn { border: 1px solid var(--ham-border); background: color-mix(in srgb, var(--ham-surface) 80%, transparent); color: var(--ham-fg-muted); opacity: 0.75; }
+.ham-spectrum:hover .ps-lv-toggle, .ps-levels.is-open .ps-lv-toggle, .ps-lv-toggle:focus-visible { opacity: 1; }
+.ps-lv-panel { display: flex; align-items: center; gap: 1px; padding: 1px; border: 1px solid var(--ham-border-strong); border-radius: var(--ham-radius-sm);
+  background: var(--ham-surface-2); box-shadow: var(--ham-shadow); }
+.ps-lv-panel[hidden] { display: none; }
+.ps-levels .ps-lv-step { width: 22px; padding: 0; font-size: 9px; }
+.ps-levels .ps-lv-auto[aria-pressed="true"] { color: var(--ham-accent); }
+.ps-levels .ps-lv-auto[aria-pressed="false"] { color: var(--ham-fg-faint); }
+.ps-lv-ref { min-width: 3em; text-align: center; color: var(--ham-fg); font: 11px var(--ham-font-mono); font-variant-numeric: tabular-nums; }
+@media (pointer: coarse) {
+  .ps-levels .ps-lv-panel .ham-btn.ham-btn-sm { min-height: 30px; height: 30px; padding: 0 9px; }
+  .ps-levels .ps-lv-panel .ps-lv-step { width: 32px; padding: 0; }
+  .ps-lv-toggle.ham-btn { opacity: 0.9; }
+}
 
 /* receiver status */
 .ps-status { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; flex: 1; }
@@ -120,7 +142,7 @@ html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(
 /* phones, narrowband view: a taller overview and zoom (the plan strip and the
    axis take a fixed height), and room for the whole receiver card */
 @media (max-width: 600px) {
-  .ps-dash[data-view="nb"] .hd-board > [data-type="nb-overview"][data-size="M"],
+  .ps-dash[data-view="nb"] .hd-board > [data-type="nb-overview"][data-size="M"] { grid-row: span 4; }
   .ps-dash[data-view="nb"] .hd-board > [data-type="nb-zoom"][data-size="M"] { grid-row: span 3; }
   .ps-dash[data-view="nb"] .hd-board > [data-type="nb-receiver"][data-size="L"] { grid-row: span 5; }
   .ps-toolbar-right > .ham-badge { display: none; }

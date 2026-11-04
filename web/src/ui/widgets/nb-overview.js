@@ -10,6 +10,7 @@ import { dialForClick, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { formatMHz } from '../../freq.js';
 import { el } from '../util.js';
 import { receiverMarkers } from './nb-common.js';
+import { levelControl, planWhenInSpan, overlayFixes } from '../scope.js';
 
 // AMSAT-DL's narrowband plan (2020-02-14) as HamUI ships it; region and
 // fixed-channel `data.mode` is the mode a click there suggests
@@ -27,10 +28,6 @@ export default {
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
     { key: 'split', type: 'range', label: 'Spectrum height', min: 25, max: 75, step: 5, unit: '%', default: 50 },
-    { key: 'minDb', type: 'number', label: 'Spectrum floor', unit: 'dBFS', min: -160, max: 0, step: 1, default: -125 },
-    { key: 'maxDb', type: 'number', label: 'Spectrum top', unit: 'dBFS', min: -160, max: 0, step: 1, default: -65 },
-    { key: 'wfMinDb', type: 'number', label: 'Waterfall floor', unit: 'dBFS', min: -160, max: 0, step: 1, default: -110 },
-    { key: 'wfMaxDb', type: 'number', label: 'Waterfall top', unit: 'dBFS', min: -160, max: 0, step: 1, default: -75 },
     { key: 'plan', type: 'toggle', label: 'Band plan strip', default: true },
     { key: 'others', type: 'toggle', label: 'Other users\' receivers', default: true },
   ],
@@ -44,14 +41,17 @@ export default {
     const centre = (st.nbConfig?.centre_hz ?? 739.75e6) + st.lnbLo;
     const pan = new Panadapter(host, {
       centerHz: centre, spanHz: st.nbConfig?.span_hz ?? 600e3, minSpan: 3e3, tuneStep: 10,
-      minDb: o.minDb, maxDb: o.maxDb, wfMinDb: o.wfMinDb, wfMaxDb: o.wfMaxDb, dbStep: 10,
-      channels: o.plan ? PLAN : null,
+      minDb: -125, maxDb: -65, wfMinDb: -119, wfMaxDb: -72, dbStep: 10,
       dragTune: 'press',
       spectrum: { averaging: 0.6, peakHold: false },
       waterfall: { colormap: o.colormap, rows: 400 },
       label: 'Narrowband overview',
     });
     host.psPan = pan;      // for the e2e test (view geometry)
+    const levels = levelControl(pan, { view: 'nb-overview', defaults: { ref: -65, range: 60 } });
+    const strip = planWhenInSpan(pan, PLAN);
+    strip.check(o.plan);
+    overlayFixes(pan);
 
     // 4096 bins = 146 Hz each; fewer on small screens (the server keeps the
     // max of adjacent bins), at most the overview's transform length
@@ -70,6 +70,8 @@ export default {
     let frames = 0, fpsAt = performance.now(), fps = 0;
     const offs = [store.on('nb.spectrum', (f) => {
       pan.push(f.db, spectrumRange(f, store.state.lnbLo));
+      levels.push(f.db);
+      strip.check(o.plan);
       frames++;
     })];
     const statusTimer = setInterval(() => {
@@ -120,14 +122,13 @@ export default {
       update(n) {
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);
-        pan.spectrum.setLevels(Math.min(n.minDb, n.maxDb - 10), n.maxDb);
-        pan.waterfall.setLevels(Math.min(n.wfMinDb, n.wfMaxDb - 5), n.wfMaxDb);
-        pan.setChannels(n.plan ? PLAN : null);
+        o.plan = n.plan;
+        strip.check(n.plan);
         o.others = n.others;
         sync();
       },
       resize: () => true,
-      destroy() { offs.forEach((f) => f()); clearInterval(statusTimer); release(); ro.disconnect(); pan.destroy(); },
+      destroy() { offs.forEach((f) => f()); clearInterval(statusTimer); release(); ro.disconnect(); levels.destroy(); pan.destroy(); },
     };
   },
 };
