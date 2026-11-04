@@ -422,6 +422,8 @@ impl Default for Uplink {
     }
 }
 
+/// Key-frame requests (`tx.keyframe`) at most this often (µs).
+const KEY_REQUEST_MIN_US: i64 = 250_000;
 /// The largest step down of the capture clock offset per access unit (µs).
 const OFF_SLEW_US: i64 = 2000;
 /// A jump of the client's clock beyond this restarts the mapping.
@@ -502,7 +504,7 @@ impl Uplink {
     }
 
     fn request_key(&mut self, now_us: i64) {
-        if now_us - self.last_key_request_us >= 500_000 {
+        if now_us - self.last_key_request_us >= KEY_REQUEST_MIN_US {
             self.last_key_request_us = now_us;
             self.key_request = true;
             self.stats.keyframe_requests += 1;
@@ -579,6 +581,14 @@ impl Uplink {
         let key = m.key();
         if self.need_key && !key {
             self.stats.video_skipped += 1;
+            // the queue has room for a key frame again: ask (again) for one.
+            // The key frame asked for at the drop usually comes while the
+            // queue is still full and is dropped too; without a new request
+            // the skip lasted until the encoder's next periodic key frame
+            // (up to the key frame interval, 2 s and more).
+            if self.backlog() <= self.limit_bytes / 2 {
+                self.request_key(now_us);
+            }
             return;
         }
         let data = conv.convert(m.payload, key);
@@ -824,6 +834,36 @@ mod tests {
         u.push(&parse_up(&v(21, true, t + 40_000, 30_000)).unwrap(), now(t + 40_000));
         u.push(&parse_up(&v(22, false, t + 80_000, 1000)).unwrap(), now(t + 80_000));
         assert_eq!(u.stats.video_accepted, 7);
+    }
+
+    #[test]
+    fn skip_asks_again_for_a_key_frame_once_there_is_room() {
+        let mut u = on_air();
+        let now = |t: i64| 2_000_000 + t;
+        // a key frame and P frames: the queue passes 50 kB, a P frame is dropped, a key frame asked for
+        u.push(&parse_up(&v(0, true, 0, 30_000)).unwrap(), now(0));
+        u.push(&parse_up(&v(1, false, 40_000, 15_000)).unwrap(), now(40_000));
+        u.push(&parse_up(&v(2, false, 80_000, 10_000)).unwrap(), now(80_000));
+        assert_eq!((u.stats.video_dropped, u.stats.keyframe_requests), (1, 1));
+        assert!(u.take_key_request());
+        // the key frame asked for comes while the queue is still full: dropped as well
+        u.push(&parse_up(&v(3, true, 120_000, 30_000)).unwrap(), now(120_000));
+        assert_eq!(u.stats.video_dropped, 2);
+        // the muxer takes the first key frame: room again; the next skipped P frame asks once more
+        assert!(u.pop(now(300_000)).unwrap().key);
+        u.push(&parse_up(&v(4, false, 160_000, 1000)).unwrap(), now(340_000));
+        assert_eq!(u.stats.video_skipped, 1);
+        assert!(u.take_key_request(), "asked again once the queue has room");
+        assert_eq!(u.stats.keyframe_requests, 2);
+        // not more often than every 250 ms
+        u.push(&parse_up(&v(5, false, 200_000, 1000)).unwrap(), now(480_000));
+        assert!(!u.take_key_request());
+        u.push(&parse_up(&v(6, false, 240_000, 1000)).unwrap(), now(600_000));
+        assert!(u.take_key_request());
+        // the key frame ends the skip
+        u.push(&parse_up(&v(7, true, 280_000, 20_000)).unwrap(), now(640_000));
+        u.push(&parse_up(&v(8, false, 320_000, 1000)).unwrap(), now(680_000));
+        assert_eq!(u.stats.video_accepted, 4);
     }
 
     #[test]
