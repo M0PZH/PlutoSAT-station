@@ -1459,9 +1459,51 @@ controller:
   `offset_hz` = `tx.offset_hz`) instead of the simulated test signal, so
   the front end sees its own transmission end to end.
 
-### 7.7 Measured
+### 7.7 Measured on the board
 
-(see below)
+pluto2 (2026-11-04), dvbs2_tx core 0x0001_0001 (TX CIC), dvbs2_rx
+0x0001_0200, AD9363 digital loopback (debugfs `loopback` = 1): the
+daemon transmits on tx0 and receives the same signal on rx0 (`offset_hz`
+1.25 MHz on both, QPSK 2/3, callsign M5TEST). The client
+(`examples/txclient.rs`, as the front end would) runs on a PC and sends
+ffmpeg-made H.265 + Opus elementary streams in real time (looped) over
+`/ws/tx` through an SSH tunnel (round trip 13-14 ms), and watches rx0 on
+`/ws`. CPU: the daemon from /proc (one A9 core = 100 %), TX + rx0 + the
+wideband spectrum at 10 fps, two WebSocket clients.
+
+| | 1 MS/s | 125 kS/s | 33 kS/s (32967) |
+|---|---|---|---|
+| stream | 960x540 25 fps 950 kbit/s + Opus 32 k / 20 ms | 426x240 15 fps 100 k + Opus 16 k / 60 ms | 320x180 8 fps 20 k + Opus 8 k / 60 ms |
+| rx0 video AUs, byte-identical to the sent ones | 749 of 749 | 600 of 600 | 385 of 385 |
+| decoded by ffmpeg (rx0 video file) | 749 frames | 600 | 385 |
+| dropped / skipped / late | 0 / 0 / 2 | 0 / 0 / 0 | 0 / 0 / 0 |
+| uplink -> rx0 video, median / p90 / max | 166 / 206 / 290 ms | 1027 / 1221 / 1372 ms | 3800 / 4353 / 4734 ms |
+| `daemon_to_air_ms` (queue wait + air wait + half a frame) | 115 (34 + 65 + 16) | 859 (214 + 515 + 130) | 3035 (624 + 1919 + 493) |
+| data / dummy PLFRAMEs, DAC underruns | 966 / 3 / 3 | 160 / 1 / 3 | 53 / 1 / 2 |
+| rx0 MER | 40.5 dB | 40.8 dB | |
+| daemon CPU / TX thread | 15 % / 4.7 % | 8.5 % / 3.5 % | 7.5 % / 3.4 % |
+
+(The dummy frames and underruns are those at the start, before the first
+BBFRAME.) rx0 locks 0.3-0.6 s after going on air. MER of rx0 at other
+offsets: 125 kS/s 43.0 dB (+250 kHz, -1.25 MHz), 333 kS/s 39.5 dB,
+pre-LDPC BER 0 throughout.
+
+The uplink -> rx0 time contains the tunnel twice (~14 ms), the time to
+air, the PLFRAME on air and its decoding (one frame each: 32 ms at
+1 MS/s, 260 ms at 125 kS/s, 1 s at 33 kS/s), and the one frame period an
+unbounded video PES waits for the next one in the demultiplexer (3.6).
+**Glass to air** (the browser's capture to the frame leaving the antenna)
+is about: capture + encode in the browser (30-50 ms for realtime
+WebCodecs; not measured here) + the LAN + `daemon_to_air_ms` + the access
+unit's own air time (size / capacity: a 5 kB P frame at 1 MS/s, 30 ms):
+about 0.2 s at 1 MS/s, 1 s at 125 kS/s, 3.2 s at 33 kS/s (the PLFRAME
+duration dominates at low rates).
+
+Heartbeat: with the connection open and the heartbeats stopped (the client
+hangs), TX went off 2.7 s later (3.2 s after the last heartbeat,
+`heartbeat_s` 3), reason `heartbeat`; rx0 lost lock. Tone
+(`carrier_only`): the wideband spectrum's peak at +1250977 Hz (2.93 kHz
+bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
 
 ---
 

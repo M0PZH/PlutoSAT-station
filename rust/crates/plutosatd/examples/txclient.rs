@@ -174,7 +174,8 @@ async fn main() {
     println!("on air: {on}");
     let t_air = Instant::now();
     let mut next_hb = Instant::now();
-    let sent: Mutex<HashMap<Vec<u8>, Instant>> = Mutex::new(HashMap::new());
+    // every send instant of a payload (the file loops)
+    let sent: Mutex<HashMap<Vec<u8>, Vec<Instant>>> = Mutex::new(HashMap::new());
     let (mut seq_v, mut seq_a, mut lap, mut i) = (0u32, 0u32, 0i64, 0usize);
     let mut keyreq = 0;
     let mut hb_stopped_at = None;
@@ -217,7 +218,7 @@ async fn main() {
                 let m = up_msg(kind, codec_id(u.codec), *seq, u.key, tc, u.duration_us, &u.data);
                 *seq += 1;
                 if u.video {
-                    sent.lock().unwrap().insert(u.data.clone(), Instant::now());
+                    sent.lock().unwrap().entry(u.data.clone()).or_default().push(Instant::now());
                 }
                 up.send(Message::Binary(m.into())).await.unwrap();
                 i += 1;
@@ -238,7 +239,9 @@ async fn main() {
     reader.abort();
     let s = seen.lock().unwrap();
     let sent = sent.into_inner().unwrap();
-    let mut lat: Vec<f64> = s.video.iter().filter_map(|(b, t)| sent.get(b).map(|x| (*t - *x).as_secs_f64() * 1e3)).collect();
+    // the latest send of that payload before it came back
+    let mut lat: Vec<f64> =
+        s.video.iter().filter_map(|(b, t)| sent.get(b).and_then(|v| v.iter().rev().find(|x| *x <= t)).map(|x| (*t - *x).as_secs_f64() * 1e3)).collect();
     lat.sort_by(f64::total_cmp);
     let n = lat.len();
     let q = |p: f64| lat.get(((n as f64 * p) as usize).min(n.saturating_sub(1))).copied().unwrap_or(f64::NAN);
