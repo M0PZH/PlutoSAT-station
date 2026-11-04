@@ -1,3 +1,4 @@
 target/
 node_modules/
 dist/
+rust/crates/plutosat-ft8/js/*.wasm

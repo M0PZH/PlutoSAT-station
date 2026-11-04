@@ -1,0 +1,12 @@
+[package]
+name = "plutosat-ft8"
+version = "0.1.0"
+edition = "2021"
+description = "PlutoSAT FT8 / FT4 decoder and encoder: pure Rust, for the board (ARM) and the browser (wasm32)"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]

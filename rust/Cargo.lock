@@ -693,6 +693,10 @@ name = "plutosat-dsp"
 version = "0.1.0"
 
 [[package]]
+name = "plutosat-ft8"
+version = "0.1.0"
+
+[[package]]
 name = "plutosat-hw"
 version = "0.1.0"
 dependencies = [
