@@ -240,11 +240,13 @@ fn a_minute_at_33_ksps() {
 
 #[test]
 fn overshoot_drops_video_to_key_frames_audio_kept_latency_bounded() {
+    // the default mux queue bound (config tx.queue_max_ms)
+    const QMAX: f64 = plutosatd::tx::plan::QUEUE_MAX_MS;
     run(500e3, 30.0, 1.6, 0, |fake, r| {
         fake.with_check(|c| {
             eprintln!(
                 "500 kS/s, encoder at 1.6 x target: {} dropped, {} skipped, {} key-frame requests, audio dropped {}, queue max {:.0} ms (bound {}), on air {} video AUs ({} key)",
-                r.up.video_dropped, r.up.video_skipped, r.up.keyframe_requests, r.up.audio_dropped, r.max_queue_ms, 400, c.video_aus, c.video_keys
+                r.up.video_dropped, r.up.video_skipped, r.up.keyframe_requests, r.up.audio_dropped, r.max_queue_ms, QMAX, c.video_aus, c.video_keys
             );
             assert_eq!(c.cc_errors, 0);
             // every GOP on air starts with a key frame: the decoder never sees a broken reference
@@ -252,7 +254,7 @@ fn overshoot_drops_video_to_key_frames_audio_kept_latency_bounded() {
         });
         assert!(r.up.video_dropped > 0 && r.up.keyframe_requests > 0);
         assert_eq!(r.up.audio_dropped, 0, "audio is never dropped for video");
-        assert!(r.max_queue_ms < 2.0 * 400.0 + 50.0, "latency stays bounded: {}", r.max_queue_ms);
+        assert!(r.max_queue_ms < 2.0 * QMAX + 50.0, "latency stays bounded: {}", r.max_queue_ms);
     });
 }
 

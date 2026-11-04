@@ -713,7 +713,7 @@ impl Default for TxConfig {
             audio_bps: 0.0,
             mux_delay_ms: 200.0,
             keyframe_frames: crate::tx::plan::KEYFRAME_FRAMES,
-            queue_max_ms: 400.0,
+            queue_max_ms: crate::tx::plan::QUEUE_MAX_MS,
             inflight_ms: 50.0,
             rate_margin: 0.05,
             timeout_s: 900.0,

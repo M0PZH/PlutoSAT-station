@@ -1539,8 +1539,8 @@ file's `[tx]` section has the same keys):
   "audio_codec": "opus",     // "opus" | "aac"
   "audio_bps": 0,            // audio bit rate the plan assumes; 0 = the table's (section 7.4)
   "mux_delay_ms": 200,       // decoder delay: DTS = capture time + delay (the least; the plan raises it, 7.4)
-  "keyframe_frames": 5,      // the key frame the delay covers, in average frames at the target video rate, 0 .. 30 (7.4)
-  "queue_max_ms": 400,       // mux queue bound, in channel time (+ 2 frames: the muxer takes a frame at a time), beyond which video is dropped
+  "keyframe_frames": 14,     // the key frame the delay covers, in average frames at the target video rate, 0 .. 30 (7.4)
+  "queue_max_ms": 800,       // mux queue bound, in channel time (+ 2 frames: the muxer takes a frame at a time), beyond which video is dropped
   "inflight_ms": 50,         // BBFRAMEs queued ahead of the one on air, in air time (at least 2)
   "rate_margin": 0.05,       // safety margin of the target video bit rate
   "timeout_s": 900,          // hard limit of one transmission, 10 .. 7200
@@ -1712,8 +1712,8 @@ core sends dummy PLFRAMEs.
   "video_bps": 1111663,              // target of the video encoder (elementary stream)
   "audio_bps": 32000, "audio_codec": "opus",
   "overhead": {"psi_bps": 46125, "pcr_bps": 2133, "audio_ts_bps": 55583, "video_pes_bps": 21661, "ts_header_pct": 2.13, "margin": 0.05},
-  "mux": {"psi_interval_ms": 100.0, "sdt_interval_ms": 100.0, "pcr_interval_ms": 30.0, "audio_pes_ms": 40.0, "keyframe_ms": 182.5,
-          "delay_ms": 364.4, "queue_max_ms": 465.0, "max_queued_frames": 2},
+  "mux": {"psi_interval_ms": 100.0, "sdt_interval_ms": 100.0, "pcr_interval_ms": 30.0, "audio_pes_ms": 40.0, "keyframe_ms": 510.9,
+          "delay_ms": 692.1, "queue_max_ms": 865.0, "max_queued_frames": 2},
   "recommended": {"width": 960, "height": 540, "fps": 25.0, "keyint_s": 2.0, "keyint_frames": 50, "opus_bps": 32000, "opus_frame_ms": 20.0,
                   "table_row_sym_rate": 1000000}
 }
@@ -1769,15 +1769,21 @@ jitter, the TX thread's polling), and then its own air time: for audio
 the PES's gathering (`audio_pes_ms`) and its air time in the media
 share, for a key frame (the largest video AU) its air time in the video
 share (media - audio_ts_bps), `keyframe_ms` = `keyframe_frames` (default
-5) x video_bps / fps / video share. So
+14, 1.5; was 5) x video_bps / fps / video share. So
 
   delay_ms = max(mux_delay_ms, (max_queued_frames + 1) x frame
                  + frame x capacity / media + 50 ms
                  + max(audio_pes_ms + PES air time, keyframe_ms))
 
-A key frame of 5 average frames takes about 5 frame periods at the
-target rate (180 ms at 25 fps, 300 ms at 15 fps); realtime CBR encoders
-make key frames of about 3-6 average frames. With `keyframe_frames` 0
+A key frame of 14 average frames takes about 14 frame periods at the
+target rate (520 ms at 25 fps); browsers' hardware realtime H.264 / H.265
+encoders make key frames of about 8-20 average frames (software AV1 and
+the host test encoder 3.5-4.6: `keyframe_frames` 5 suffices for those and
+saves 300-800 ms; with too small a value every frame for a few hundred ms
+after a key frame leaves the muxer late, which standard receivers show as
+a stutter, and the mux queue runs near its bound, so video is dropped).
+The own web player absorbs late frames (about +40 ms there for 14
+against 5); standard receivers play at PCR + delay. With `keyframe_frames` 0
 the key frame is left out (as up to protocol 1.3, delay 220 ms at
 1 MS/s) and key frames are late at 1 MS/s (`late_aus` grows with every
 key frame); a lower value trades late key frames for less delay.
@@ -1790,9 +1796,9 @@ key frame); a lower value trades late key frames for less delay.
 | SDT interval, ms | 100 | 100 | 100 | 136 | 205 | 273 | 1000 | 1500 | 2000 |
 | PCR interval, ms | 30 | 30 | 30 | 30 | 30 | 30 | 30 | 52 | 104 |
 | audio PES, ms | 40 | 40 | 40 | 40 | 100 | 100 | 250 | 333 | 500 |
-| key frame air time, ms | 184 | 184 | 182 | 179 | 221 | 295 | 279 | 398 | 412 |
-| delay, ms | 332 | 343 | 364 | 492 | 667 | 872 | 1389 | 2474 | 4865 |
-| queue bound, ms | 432 | 443 | 465 | 530 | 595 | 660 | 920 | 1386 | 2371 |
+| key frame air time, ms | 516 | 514 | 511 | 500 | 620 | 825 | 780 | 1117 | 1162 |
+| delay, ms | 664 | 673 | 692 | 814 | 1065 | 1403 | 1886 | 3169 | 5335 |
+| queue bound, ms | 833 | 843 | 865 | 930 | 995 | 1060 | 1320 | 1775 | 2749 |
 
 (QPSK 2/3, the table's Opus rate; a PLFRAME lasts 16 ms at 2 MS/s, 1 s
 at 33 kS/s.) `tx.status.mux.late_aus` counts access units (video AUs and
@@ -1854,7 +1860,7 @@ controller:
   "rates": {"ts_capacity_bps": 1322253, "ts_out_bps": 1322100, "ts_useful_bps": 1250000, "null_pct": 5.4,
             "in_bps": 1150000, "video_bps": 1090000, "audio_bps": 32000,
             "target_video_bps": 1112598, "target_audio_bps": 32000},
-  "mux": {"queue_bytes": 2100, "queue_items": 3, "queue_ms": 12.7, "queue_max_ms": 465, "delay_ms": 364.4,
+  "mux": {"queue_bytes": 2100, "queue_items": 3, "queue_ms": 12.7, "queue_max_ms": 865, "delay_ms": 692.1,
           "psi_interval_ms": 100, "sdt_interval_ms": 100, "pcr_interval_ms": 30, "audio_pes_ms": 40,
           "ts_packets": 11826, "null_packets": 640, "skipped_packets": 0,
           "video_aus": 299, "audio_pes": 301, "late_aus": 0, "late_video": 0,
@@ -2120,6 +2126,10 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     a null-packet TS 1.05 s (was 2.5 s, up to 29 s), a switch of the
     transmitter's pilots 0.9 s (was 6.6 s).
 * v1.5 (2026-11-04), RX false locks. Additions only:
+  * TX defaults `keyframe_frames` 5 -> 14 and `queue_max_ms` 400 -> 800
+    (browsers' hardware H.264 / H.265 key frames; 7.4): the mux delay
+    grows (1 MS/s 364 -> 692 ms, 333 kS/s 667 -> 1065 ms); the uplink asks
+    again for a key frame while video skips to one;
   * `/api/radio` and `tx.status` `radio.tx2_atten_db`: a managed radio
     keeps the unused TX2 output at 89.75 dB attenuation (2);
   * slot configuration `watchdog` (`enabled`, `frames`, `min_s`; 2,

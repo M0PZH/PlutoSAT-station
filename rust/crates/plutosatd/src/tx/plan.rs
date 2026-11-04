@@ -21,9 +21,14 @@ const PSI_SHARE: f64 = 0.05;
 const PAT_PMT_MAX_S: f64 = 0.5;
 const SDT_MAX_S: f64 = 2.0;
 /// The default of `keyframe_frames`: the key frame, in average frames at
-/// the target rate, that the delay covers (realtime CBR encoders make key
-/// frames of about 3-6 average frames; the test encoder 4.6).
-pub const KEYFRAME_FRAMES: f64 = 5.0;
+/// the target rate, that the delay covers. Browsers' hardware realtime
+/// H.264 / H.265 encoders make key frames of about 8-20 average frames
+/// (software AV1 and the test encoder 3.5-4.6); with fewer, every frame for
+/// a few hundred ms after a key frame leaves the muxer late (standard
+/// receivers stutter) and the mux queue runs near its bound.
+pub const KEYFRAME_FRAMES: f64 = 14.0;
+/// The default of `queue_max_ms` (the mux queue bound, channel time).
+pub const QUEUE_MAX_MS: f64 = 800.0;
 /// PES header with a PTS (bytes) and the average stuffing of the last TS
 /// packet of a PES (half a packet's payload).
 const PES_HDR: f64 = 14.0;
@@ -323,10 +328,10 @@ mod tests {
         assert_eq!(p.max_queued, 4);
         assert_eq!(p.audio_pes_ms, 40.0);
         assert_eq!(p.sdt_interval_ms, 100.0);
-        // 5 average frames of 25 fps at ~92 % of the video channel: 184 ms
-        assert!((p.keyframe_ms - 184.3).abs() < 0.5, "{}", p.keyframe_ms);
+        // 14 average frames of 25 fps at ~92 % of the video channel: 516 ms
+        assert!((p.keyframe_ms - 516.0).abs() < 0.5, "{}", p.keyframe_ms);
         // 4 frames ahead + the wait (16.2 ms each) + a frame of PES + 50 ms + the key frame
-        assert!((p.delay_ms - 331.8).abs() < 0.5, "{}", p.delay_ms);
+        assert!((p.delay_ms - 663.8).abs() < 0.5, "{}", p.delay_ms);
         // without the key frame term: the audio PES (~190 ms), under mux_delay_ms
         let p0 = Plan::new(&TxConfig { keyframe_frames: 0.0, ..c.clone() }, fs).unwrap();
         assert_eq!(p0.delay_ms, 200.0, "the configured floor");
@@ -341,7 +346,7 @@ mod tests {
         assert!(p.pcr_interval_ms > 100.0 && p.pcr_interval_ms < 110.0, "{}", p.pcr_interval_ms);
         assert_eq!(p.audio_bps, 8000.0);
         assert_eq!(p.audio_pes_ms, 500.0);
-        assert!(p.delay_ms > 4800.0 && p.delay_ms < 4900.0, "4 frames of ~1 s, the audio PES: {}", p.delay_ms);
+        assert!(p.delay_ms > 5300.0 && p.delay_ms < 5400.0, "4 frames of ~1 s, the key frame: {}", p.delay_ms);
         assert!(p.video_bps > 15e3 && p.video_bps < 25e3, "{}", p.video_bps);
         for sr in crate::config::TX_SYM_RATES {
             let p = Plan::new(&TxConfig { sym_rate: sr, ..Default::default() }, fs).unwrap();
