@@ -147,6 +147,7 @@ Others are rejected with `400`.
   "gain_db": 40,                    // used (and settable) in manual mode; read back otherwise
   "rssi_db": 92.5,                  // read-only, may be null (rx0)
   "rssi1_db": 90.1,                 // read-only, may be null (rx1, the narrowband polarisation)
+  "tx2_atten_db": 89.75,            // read-only, may be null: the unused second TX output (below)
   "loopback": "off",                // read-only: the AD9363 BIST loopback (debugfs loopback), below
   "lnb_lo_hz": 9750000000           // LNB LO: downlink (RF) = IF + lnb_lo_hz; only for display, one plan for all users
 }
@@ -166,6 +167,15 @@ received data are transmitted), `"mode N"` for other values, `null` when
 it cannot be read. The daemon only reads it (it is set for tests, e.g.
 `plutosat selftest -L digital`, or by hand). `--sim` reports
 `"digital"`: the simulated TX core feeds the simulated receiver.
+
+`tx2_atten_db` (protocol 1.4): the attenuation of the AD9363's second TX
+output (`out_voltage1_hardwaregain`, negated), which the station does not
+use. With `radio.manage = true` the daemon sets it to the maximum,
+89.75 dB, at start, on a `PUT` that finds it lower, and every time it sets
+the TX1 attenuation (arming, on air, idle): at the driver's default
+(10 dB) its LO-related spurs raised the noise rx1 sees by about 10 dB even
+with TX1 idle at 89.75 dB. `null` when it cannot be read (1R1T mode);
+`--sim` reports 89.75 when managed.
 
 `PUT` takes any subset of the writable fields and returns the new state.
 Changes are applied immediately and broadcast as a `radio` message.
@@ -1837,7 +1847,7 @@ controller:
   "sym_rate": 1000000.0, "sym_rate_config": 1000000, "sps": {"total": 12, "rrc": 12, "cic": 1, "text": "12 x 1"},
   "modcod": "qpsk2/3", "pilots": false, "rolloff": 0.35, "gold": 0, "atten_db": 30,
   "loopback": "off",                                                        // the AD9363 loopback (section 2, /api/radio)
-  "radio": {"tx_lo_hz": 2404250000, "atten_db": 30, "dac_rate_hz": 12000000, "loopback": "off"},   // read back from the AD9363
+  "radio": {"tx_lo_hz": 2404250000, "atten_db": 30, "tx2_atten_db": 89.75, "dac_rate_hz": 12000000, "loopback": "off"},   // read back from the AD9363
   "on_air_s": 12.4, "timeout_left_s": 887.6, "arm_expires_in_s": null, "heartbeat_age_s": 0.31,
   "frames": {"data": 380, "dummy": 1, "len_errors": 0, "hdr_errors": 0, "underruns": 0, "fifo_level": 32400,
              "fifo_frames": 1, "in_flight": 2, "built": 382, "rate": 30.8, "frame_ms": 32.49},
@@ -2082,6 +2092,8 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
   * `/api/radio` and `tx.status` `loopback` (the AD9363 BIST loopback,
     read only: "off" / "digital" / "rx_to_tx"; `--sim`: "digital"; 2,
     7.5, 7.6); the web preview's Auto rx0 path follows it;
+  * `/api/radio` and `tx.status` `radio.tx2_atten_db`: a managed radio
+    keeps the unused TX2 output at 89.75 dB attenuation (2);
   * `tx.armed` summary `band_min_hz`, `band_max_hz`, `arm_timeout_s`
     (7.3); `tx.status` `arm_expires_in_s` (7.5);
   * the TX muxer keeps PAT / PMT within 0.5 s and the SDT within 2 s at

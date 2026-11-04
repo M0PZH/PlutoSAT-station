@@ -242,6 +242,14 @@ test('glass-to-air estimate and rx0 settings for watching the own signal', () =>
   assert.equal(q.loop, false);
   assert.equal(q.patch.offset_hz, 500000);
   assert.equal(rxForTx(c, { hardware: 'board', loopback: true }).patch.offset_hz, 1250000);
+  // a cable TX -> attenuator -> RX: the uplink frequency from the RX LO (RX LO at 2405.0 MHz -> +500 kHz)
+  const k = rxForTx(c, { hardware: 'board', rxLoHz: 2405e6, loopback: true, cable: true });
+  assert.equal(k.cable, true);
+  assert.equal(k.loop, false);
+  assert.equal(k.patch.offset_hz, 500000);
+  // the LOs as read back: equal ones (both 2 Hz below the setting) give the TX offset exactly
+  assert.equal(rxForTx(c, { hardware: 'board', rxLoHz: 2404249998, txLoHz: 2404249998, cable: true }).patch.offset_hz, 1250000);
+  assert.equal(rxForTx(c, { hardware: 'board', rxLoHz: 2404249998, cable: true }).patch.offset_hz, 1250002);
 });
 
 test('rx0 path: Auto follows the reported AD9363 loopback (tx.status, then /api/radio), the override wins', () => {

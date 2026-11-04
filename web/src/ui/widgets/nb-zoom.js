@@ -9,6 +9,7 @@ import { spectrumRange } from '../../api/frames.js';
 import { dialForClick, rfPassband, fineStep, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { el } from '../util.js';
 import { receiverMarkers } from './nb-common.js';
+import { levelControl, overlayFixes } from '../scope.js';
 
 export default {
   type: 'nb-zoom',
@@ -22,10 +23,6 @@ export default {
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
     { key: 'split', type: 'range', label: 'Spectrum height', min: 25, max: 75, step: 5, unit: '%', default: 45 },
-    { key: 'minDb', type: 'number', label: 'Spectrum floor', unit: 'dBFS', min: -160, max: 0, step: 1, default: -135 },
-    { key: 'maxDb', type: 'number', label: 'Spectrum top', unit: 'dBFS', min: -160, max: 0, step: 1, default: -75 },
-    { key: 'wfMinDb', type: 'number', label: 'Waterfall floor', unit: 'dBFS', min: -160, max: 0, step: 1, default: -126 },
-    { key: 'wfMaxDb', type: 'number', label: 'Waterfall top', unit: 'dBFS', min: -160, max: 0, step: 1, default: -92 },
     { key: 'span', type: 'select', label: 'Initial span', default: '12000', choices: [
       { value: '6000', label: '6 kHz' }, { value: '12000', label: '12 kHz' }, { value: '24000', label: '24 kHz' }, { value: '48000', label: '48 kHz (all)' }] },
   ],
@@ -40,7 +37,7 @@ export default {
     const centre = (st.nbSession?.channel_centre_hz || st.nbWant.freq_hz || st.nbConfig?.centre_hz || 739.75e6) + st.lnbLo;
     const pan = new Panadapter(host, {
       centerHz: centre, spanHz: 48e3, minSpan: 600, tuneStep: 1,
-      minDb: o.minDb, maxDb: o.maxDb, wfMinDb: o.wfMinDb, wfMaxDb: o.wfMaxDb, dbStep: 10,
+      minDb: -135, maxDb: -75, wfMinDb: -129, wfMaxDb: -82, dbStep: 10,
       dragTune: 'always',
       wheelTune: fineStep(st.nbWant.mode),
       spectrum: { averaging: 0.7, peakHold: false },
@@ -48,6 +45,8 @@ export default {
       label: 'Receiver zoom',
     });
     host.psPan = pan;      // for the e2e test (view geometry)
+    const levels = levelControl(pan, { view: 'nb-zoom', defaults: { ref: -75, range: 60 }, minRange: 40 });
+    overlayFixes(pan);
     let zoomed = false;
     const setSpan = () => {
       const span = +o.span;
@@ -67,6 +66,7 @@ export default {
       const s = store.state.nbSession;
       if (!s || f.source !== 16 + s.channel) return;
       pan.push(f.db, spectrumRange(f, store.state.lnbLo));
+      levels.push(f.db);
       if (!zoomed) { zoomed = true; setSpan(); }
     })];
 
@@ -111,12 +111,10 @@ export default {
       update(n) {
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);
-        pan.spectrum.setLevels(Math.min(n.minDb, n.maxDb - 10), n.maxDb);
-        pan.waterfall.setLevels(Math.min(n.wfMinDb, n.wfMaxDb - 5), n.wfMaxDb);
         if (n.span !== o.span) { o.span = n.span; setSpan(); }
       },
       resize: () => true,
-      destroy() { offs.forEach((f) => f()); subscribe(false); host.removeEventListener('keydown', onKey, { capture: true }); pan.destroy(); },
+      destroy() { offs.forEach((f) => f()); subscribe(false); levels.destroy(); host.removeEventListener('keydown', onKey, { capture: true }); pan.destroy(); },
     };
   },
 };

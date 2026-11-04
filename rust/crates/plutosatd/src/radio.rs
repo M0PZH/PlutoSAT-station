@@ -58,6 +58,17 @@ pub fn loopback_json(mode: Option<u32>) -> Value {
     }
 }
 
+/// The AD9363's maximum TX attenuation. The second TX output (TX2, IIO
+/// channel 1) is not used: a managed radio keeps it there, as its LO-related
+/// spurs otherwise reach rx1 (~10 dB more noise at the default -10 dB).
+pub const TX_ATTEN_MAX_DB: f64 = 89.75;
+
+/// TX2 to maximum attenuation (absent in 1R1T mode: the error is returned
+/// for the log, callers ignore it).
+fn tx2_off(ad: &Ad9361) -> Result<(), String> {
+    ad.set_tx_attenuation(1, TX_ATTEN_MAX_DB).map_err(|e| format!("TX2 attenuation: {e}"))
+}
+
 fn gain_mode(s: &str) -> GainMode {
     match s {
         "manual" => GainMode::Manual,
@@ -83,6 +94,7 @@ impl Radio for BoardRadio {
         }
         ad.set_tx_lo(rf.lo_hz).map_err(|e| format!("TX LO: {e}"))?;
         ad.set_tx_attenuation(0, rf.atten_db).map_err(|e| format!("TX attenuation: {e}"))?;
+        let _ = tx2_off(&ad);
         if rf.dac_pl {
             ad.set_dac_source(0, plutosat_hw::DacSource::Dma)
                 .and_then(|_| ad.set_dac_source(1, plutosat_hw::DacSource::Dma))
@@ -96,7 +108,9 @@ impl Radio for BoardRadio {
             return Ok(());
         }
         let ad = Ad9361::open().map_err(|e| e.to_string())?;
-        ad.set_tx_attenuation(0, db).map_err(|e| format!("TX attenuation: {e}"))
+        ad.set_tx_attenuation(0, db).map_err(|e| format!("TX attenuation: {e}"))?;
+        let _ = tx2_off(&ad);
+        Ok(())
     }
 
     fn tx_state(&self) -> Value {
@@ -104,6 +118,7 @@ impl Radio for BoardRadio {
         json!({
             "tx_lo_hz": ad.as_ref().and_then(|a| a.tx_lo().ok()),
             "atten_db": ad.as_ref().and_then(|a| a.tx_attenuation(0).ok()),
+            "tx2_atten_db": ad.as_ref().and_then(|a| a.tx_attenuation(1).ok()),
             "dac_rate_hz": ad.as_ref().and_then(|a| a.tx_sample_rate().ok()),
             "loopback": loopback_json(ad.as_ref().and_then(|a| a.bist_loopback().ok())),
         })
@@ -128,6 +143,12 @@ impl Radio for BoardRadio {
         }
         if old.is_none_or(|o| o.rf_bandwidth_hz != new.rf_bandwidth_hz) {
             ad.set_rx_rf_bandwidth(new.rf_bandwidth_hz).map_err(e("in_voltage_rf_bandwidth"))?;
+        }
+        // TX2 unused: at start (and whenever it was moved) to maximum attenuation
+        if old.is_none() || ad.tx_attenuation(1).ok().is_some_and(|a| a < TX_ATTEN_MAX_DB - 0.1) {
+            if let Err(err) = tx2_off(&ad) {
+                tracing::warn!("{err}");
+            }
         }
         if differs(new.rx_lo_hz, ad.rx_lo().ok()) {
             ad.set_rx_lo(new.rx_lo_hz).map_err(e("RX LO"))?;
@@ -155,6 +176,7 @@ impl Radio for BoardRadio {
             "gain_db": rd(&|a| a.rx_gain(0)).unwrap_or(cfg.gain_db),
             "rssi_db": rd(&|a| a.rssi(0)),
             "rssi1_db": rd(&|a| a.rssi(1)),
+            "tx2_atten_db": rd(&|a| a.tx_attenuation(1)),
             "loopback": loopback_json(ad.as_ref().and_then(|a| a.bist_loopback().ok())),
             "managed": cfg.manage,
             "lnb_lo_hz": cfg.lnb_lo_hz,
@@ -196,7 +218,8 @@ impl Radio for SimRadio {
 
     fn tx_state(&self) -> Value {
         let t = self.tx.lock().unwrap().clone();
-        json!({"tx_lo_hz": t.as_ref().map(|t| t.lo_hz), "atten_db": t.as_ref().map(|t| t.atten_db), "dac_rate_hz": t.as_ref().map(|t| t.fs),
+        json!({"tx_lo_hz": t.as_ref().map(|t| t.lo_hz), "atten_db": t.as_ref().map(|t| t.atten_db),
+               "tx2_atten_db": t.as_ref().map(|_| TX_ATTEN_MAX_DB), "dac_rate_hz": t.as_ref().map(|t| t.fs),
                "loopback": loopback_json(self.loopback())})
     }
 
@@ -213,6 +236,7 @@ impl Radio for SimRadio {
         json!({
             "rx_lo_hz": cfg.rx_lo_hz, "adc_rate_hz": cfg.adc_rate_hz, "rf_bandwidth_hz": cfg.rf_bandwidth_hz,
             "gain_mode": cfg.gain_mode, "gain_db": cfg.gain_db, "rssi_db": null, "rssi1_db": null, "managed": cfg.manage,
+            "tx2_atten_db": if cfg.manage { Some(TX_ATTEN_MAX_DB) } else { None },
             "loopback": loopback_json(self.loopback()), "lnb_lo_hz": cfg.lnb_lo_hz,
         })
     }
@@ -235,5 +259,16 @@ mod tests {
         assert_eq!(r.tx_state()["loopback"], "digital");
         *r.loopback.lock().unwrap() = Some(0);
         assert_eq!(r.state(&RadioCfg::default())["loopback"], "off");
+    }
+
+    #[test]
+    fn tx2_reported_at_max_attenuation() {
+        let r = SimRadio::default();
+        let managed = RadioCfg { manage: true, ..RadioCfg::default() };
+        assert_eq!(r.state(&managed)["tx2_atten_db"], TX_ATTEN_MAX_DB);
+        assert!(r.state(&RadioCfg { manage: false, ..managed })["tx2_atten_db"].is_null());
+        assert!(r.tx_state()["tx2_atten_db"].is_null());
+        r.tx_apply(&TxRf { fs: 12e6, lo_hz: 2.4e9, atten_db: 30.0, dac_pl: true }).unwrap();
+        assert_eq!(r.tx_state()["tx2_atten_db"], TX_ATTEN_MAX_DB);
     }
 }

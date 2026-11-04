@@ -82,8 +82,9 @@ pub struct TxArgs {
     #[arg(short = 'n', long = "no-iio")]
     pub no_iio: bool,
     /// carrier only: an unmodulated test tone at --offset, or at OFFSET_HZ if
-    /// given (needs a non-zero offset; no TS input, no DMA)
-    #[arg(short = 'T', long, num_args = 0..=1, value_name = "OFFSET_HZ", value_parser = parse_hz)]
+    /// given (needs a non-zero offset; no TS input, no DMA; a negative
+    /// OFFSET_HZ as a plain number, e.g. -T -1248500)
+    #[arg(short = 'T', long, num_args = 0..=1, value_name = "OFFSET_HZ", allow_negative_numbers = true, value_parser = parse_hz)]
     pub tone: Option<Option<f64>>,
     /// print the shaping setup and exit (no hardware access): 'P R CIC_SHIFT',
     /// the P x 16 taps in COEF_DATA order, 'GOLD_XA GOLD_XB', NCO_FINC
@@ -521,6 +522,21 @@ mod tests {
         let (p, s) = params(&a).unwrap();
         assert_eq!(p.offset_hz, -1e6);
         assert_eq!(s.nco_finc, (-(1i64 << 32) / 12) as u32);
+    }
+
+    #[test]
+    fn tone_takes_a_negative_offset() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            tx: TxArgs,
+        }
+        let c = Cli::try_parse_from(["tx", "-T", "-1248500", "-o", "-1248500"]).unwrap();
+        assert_eq!((c.tx.tone, c.tx.offset), (Some(Some(-1248500.0)), -1248500.0));
+        // without a value, -T still leaves the next option alone
+        let c = Cli::try_parse_from(["tx", "-T", "-o", "-2k"]).unwrap();
+        assert_eq!((c.tx.tone, c.tx.offset), (Some(None), -2000.0));
     }
 
     #[test]

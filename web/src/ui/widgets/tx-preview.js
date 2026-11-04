@@ -35,10 +35,10 @@ export default {
     const tune = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost', type: 'button', text: 'Tune rx0 to TX' });
     // where rx0 finds the own signal: Auto follows the daemon's report of the AD9363 loopback
     const path = el('select', { class: 'ham-select ham-input-sm ps-tx-path', name: 'rxpath', 'aria-label': 'Downlink path for rx0' }, [
-      ['auto', 'Auto'], ['loopback', 'Loopback'], ['qo100', 'Via QO-100']].map(([v, t]) => el('option', { value: v, text: t })));
+      ['auto', 'Auto'], ['loopback', 'Loopback'], ['cable', 'Cable (RF)'], ['qo100', 'Via QO-100']].map(([v, t]) => el('option', { value: v, text: t })));
     path.value = tx.prefs.rxPath ?? 'auto';
     const autoOpt = path.querySelector('option[value="auto"]');
-    path.title = 'Auto: as the station reports the AD9363 loopback (digital: at the TX offset; off: the QO-100 downlink, uplink + 8089.5 MHz). Loopback / Via QO-100: override.';
+    path.title = 'Auto: as the station reports the AD9363 loopback (digital: at the TX offset; off: the QO-100 downlink, uplink + 8089.5 MHz). Loopback / Cable (RF: TX cabled to RX, rx0 at the uplink frequency) / Via QO-100: override.';
     path.addEventListener('change', () => tx.setPrefs({ rxPath: path.value }));
     const latEl = el('span', { class: 'ps-tx-lat ham-mono', title: 'Glass to screen: the test pattern\'s clock code read back from the shown frame' });
     bar.append(segEl, tune, path, el('span', { class: 'ham-spacer' }), latEl);
@@ -99,11 +99,12 @@ export default {
       if (!c) return;
       const hw = store.state.info?.hardware;
       const loopback = rxPathIsLoopback(path.value, { status: store.state.txStatus, radio: r, hardware: hw });
-      const { loop, patch } = rxForTx(c, { hardware: hw, rxLoHz: r?.rx_lo_hz ?? 0, lnbLo: store.state.lnbLo, loopback });
+      const { loop, cable, patch } = rxForTx(c, { hardware: hw, rxLoHz: r?.rx_lo_hz ?? 0, lnbLo: store.state.lnbLo, loopback,
+        cable: path.value === 'cable', txLoHz: store.state.txStatus?.radio?.tx_lo_hz ?? null });
       try {
         await station.configureSlot(0, patch, { start: true });
         if (which !== 'rx0') seg.select('rx0');
-        ctx.setStatus(`rx0 at ${formatOffset(patch.offset_hz)} (${loop ? 'loopback' : 'via QO-100'})`);
+        ctx.setStatus(`rx0 at ${formatOffset(patch.offset_hz)} (${cable ? 'cable' : loop ? 'loopback' : 'via QO-100'})`);
       } catch (err) { showError(err, 'Tune rx0'); }
     });
 

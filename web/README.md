@@ -39,7 +39,9 @@ HamUI at `6f8f1c9`; `cfe9232` added what this front end still lacked
 `a89e2c3` the narrowband requests (the QO-100 NB band plan, `SyncCore`
 epochs, gap filling and `startReserve` in `AudioStreamPlayer`, wheel
 tuning, shared-receiver markers, the endless knob, narrow fixed channels).
-Nothing is copied here.
+Nothing is copied here; `src/ui/scope.js` and `nb-decodes.js` patch three
+HamUI behaviours on their instances until HamUI has them (see "Spectrum
+views").
 
 * `VideoPanel` (`hamui`): the video card's canvas, title, message and stats
   overlays, the "Turn sound on" chip, and the control bar with mute, volume,
@@ -245,7 +247,12 @@ REST emergency off from a second admin, who sees ON AIR like a user;
 take-over; page hidden; page closed; arm timeout; time limit), each
 shown in the controlling browser; the phone layout. `--rates` measures
 the latency per symbol rate (`--latency-only --url ... --path loopback`
-does only that, e.g. against the board through an SSH tunnel).
+does only that, e.g. against the board through an SSH tunnel). Against a
+board with TX1 cabled to RX1 through an attenuator, `--url ... --path
+cable` runs the whole test over RF (the daemon as the test expects:
+passwords `user` / `admin`, `callsign = "M0TEST"`, `arm_timeout_s = 15`,
+the default TX offset of 1 MHz, `radio.rx_lo_hz` at the TX LO, 2404.5
+MHz, and the loopback off).
 
 ### Simulated daemon
 
@@ -291,6 +298,7 @@ src/nb/
   audio.js, timeline.js  12 kHz PCM into AudioStreamPlayer, the sample-counter / restart rules
   ft8.js                 FT8 / FT4: the session's audio into plutosat-ft8's worker, the decodes
   ft8-time.js            slot timing, sample counter -> UTC, the contiguous stream for the worker (pure)
+  ft8-status.js          what the decodes card says about this browser's and the station's decoder (pure)
 src/api/
   rest.js                REST client, ServerClock (daemon monotonic clock -> performance.now())
   socket.js              /ws: reconnect with backoff, resubscribe, ping, sequence gaps
@@ -305,6 +313,8 @@ src/ui/
   widgets/               dashboard cards: spectrum, video, status, constellation, control, radio, events;
                          nb-overview, nb-receiver, nb-zoom, nb-decodes, nb-users (narrowband);
                          tx-control, tx-preview, tx-source, tx-settings, tx-status, tx-plan (transmit)
+  levels.js              the spectrum views' dB range: Auto, reference level and range, per view (pure)
+  scope.js               level control, channel strip only in span, overlay workarounds for the panadapters
 src/css/app.css          page layout and card internals
 test/unit/               node:test unit tests
 test/e2e/e2e.mjs         headless browser test against plutosatd --sim (DATV)
@@ -376,6 +386,36 @@ messages.
   mapped with `/api/info` `clock` and `pong.mono_us`), PTS minus PCR, server
   queue drops and sequence gaps.
 
+## Spectrum views
+
+The wideband spectrum, the narrowband overview and the receiver zoom share
+`src/ui/scope.js`:
+
+* **dB range.** The small button at the top right of the trace shows the
+  scale in use and opens the level control: **Auto** (default) puts the
+  bottom 10 dB under the noise floor (20th percentile of each frame,
+  smoothed) and the top 5 dB over the strongest signal: at once when a
+  signal rises, back down at 3 dB/s once it has fallen 8 dB; at least
+  50 dB (zoom 40 dB), in 5 dB steps, so the scale (and the waterfall,
+  which repaints its history on a change) does not flicker. ▲ / ▼ set a
+  reference level (top of the scale, 5 dB steps) and the range button
+  cycles 30 .. 120 dB (Shift: back); either switches to manual, starting
+  from the scale shown. Kept per view in this browser (`localStorage`
+  `plutosat-levels`). The waterfall's colour map follows the scale: from
+  10 % above its bottom to 12 % under its top (noise dark, the strongest
+  signals near the top of the map instead of a white block).
+* **Channel strip** (wideband plan, NB band plan): drawn only while the
+  plan has something in the received span (with another RX LO or LNB LO
+  the strip was an empty band between the trace and the frequency axis).
+  With the strip, the trace keeps at least 56 px.
+* **HamUI workarounds** (instance patches; proposed upstream):
+  the waterfall's overlay (dial, passbands, the selected channel) is drawn
+  only over the rows that have data (it ran on below the picture while the
+  history filled); the marker labels are drawn after the dial and the
+  pointer line (the dial crossed the label of a receiver next to it).
+  In the decode list, selecting a row (click, arrow keys) no longer
+  scrolls the page with `scrollIntoView` (`nb-decodes.js`).
+
 ## Narrowband receive
 
 * **Session.** Entering the Narrowband view sends `nb.open` with this
@@ -433,7 +473,12 @@ narrowband session); the daemon can also decode one background channel on
 the board's ARM (`docs/api.md` 6.5, set up by an admin over the REST
 API). While this browser's decoder is off, the decodes card shows the
 daemon's decodes instead (the `ft8` WebSocket stream; nothing if its
-decoder is not running).
+decoder is not running). The card says which: "Showing the station's
+background decoder (FT8 at 10489.5440 USB) ... This browser's decoder is
+off", the list's subtitle "... · station decoder" and the status
+"station decoder · FT8 10489.5440 · n decodes"; with this browser's decoder
+on, "FT8 · in this browser · ...". "Decoding is off" only when neither
+runs; a waiting or failing station decoder is named as such.
 
 * **On / off.** "Decode: Off · FT8 · FT4" in the receiver card (kept in the
   browser). Turning it on switches the receiver to USB if it was in LSB or
@@ -552,8 +597,11 @@ anyway).
   missing) in the same `Player` as the receive view; *Downlink (rx0)*
   plays rx0. *Tune rx0 to TX* sets rx0 to the transmission (rate, MODCOD,
   pilots, roll-off, Gold code) at the TX offset (*Loopback*: `--sim`, or
-  the AD9363 digital loopback) or at the QO-100 downlink (uplink + 8089.5
-  MHz − LNB LO − RX LO); *Auto* takes the loopback in `--sim` only.
+  the AD9363 digital loopback), at the uplink frequency (*Cable (RF)*: TX1
+  cabled to RX1 through an attenuator, uplink − RX LO; the RX LO moved to
+  the uplink band with `PUT /api/radio`) or at the QO-100 downlink (uplink
+  + 8089.5 MHz − LNB LO − RX LO); *Auto* takes the loopback as the daemon
+  reports it (`loopback`, protocol 1.4), else in `--sim` only.
 * **Status.** `tx.status` (5 Hz): PLFRAMEs (data, dummy, underruns,
   errors, in flight), TS capacity / out / useful / null, the media into the
   mux against the targets, the mux queue, the uplink counters and drops,
