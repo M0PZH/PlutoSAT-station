@@ -94,7 +94,7 @@ async fn main() {
 
     // ---- /ws: rx0 (the loopback) and tx0
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws?token={tok}")).await.expect("ws");
-    ws.send(Message::Text(json!({"type": "subscribe", "streams": ["rx0.status", "rx0.video", "rx0.audio", "tx0.status"]}).to_string().into())).await.unwrap();
+    ws.send(Message::Text(json!({"type": "subscribe", "streams": ["rx0.status", "rx0.video", "rx0.audio", "tx0.status", "spectrum"]}).to_string().into())).await.unwrap();
     #[derive(Default)]
     struct Seen {
         video: Vec<(Vec<u8>, Instant)>,
@@ -102,6 +102,8 @@ async fn main() {
         rx: Value,
         tx: Value,
         tx_states: Vec<(f64, String, String)>,
+        /// The spectrum's peak: (offset from the RX LO Hz, dBFS), latest.
+        peak: Option<(f64, f32)>,
     }
     let seen = Arc::new(Mutex::new(Seen::default()));
     let s2 = seen.clone();
@@ -116,6 +118,13 @@ async fn main() {
                         s.video.push((b[h.hdr_len as usize..].to_vec(), Instant::now()));
                     } else if h.source == 0 && h.kind == KIND_AUDIO {
                         s.audio += 1;
+                    } else if h.kind == plutosatd::proto::KIND_SPECTRUM && h.source == 0 && h.codec == 1 {
+                        let n = h.extra as usize;
+                        let bin = f64::from_le_bytes(b[32..40].try_into().unwrap());
+                        let db: Vec<f32> = b[h.hdr_len as usize..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                        if let Some((k, v)) = db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) {
+                            s.peak = Some(((k as f64 - n as f64 / 2.0) * bin, *v));
+                        }
                     }
                 }
                 Message::Text(t) => {
@@ -135,6 +144,21 @@ async fn main() {
     // ---- /ws/tx
     let (mut up, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws/tx?token={tok}")).await.expect("ws/tx");
     let mut log = Vec::new();
+    // the network round trip (the uplink and the /ws downlink each take about half)
+    let mut rtts = Vec::new();
+    for k in 0..5 {
+        let t = Instant::now();
+        up.send(Message::Text(json!({"type": "ping", "id": 100 + k}).to_string().into())).await.unwrap();
+        while let Ok(Some(Ok(Message::Text(m)))) = tokio::time::timeout(Duration::from_secs(3), up.next()).await {
+            let v: Value = serde_json::from_str(m.as_str()).unwrap_or_default();
+            if v["type"] == "pong" && v["id"] == 100 + k {
+                break;
+            }
+        }
+        rtts.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    rtts.sort_by(f64::total_cmp);
+    println!("network round trip (ping on /ws/tx): median {:.1} ms", rtts[2]);
     let vcodec = units.iter().find(|u| u.video).map(|u| plutosatd::media::codec_name(u.codec)).unwrap_or("h265");
     let acodec = units.iter().find(|u| !u.video).map(|u| plutosatd::media::codec_name(u.codec)).unwrap_or("opus");
     up.send(Message::Text(json!({"type": "tx.stream", "id": 1, "video": {"codec": vcodec}, "audio": {"codec": acodec, "sample_rate": 48000, "channels": 2}}).to_string().into()))
@@ -206,6 +230,7 @@ async fn main() {
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let st = seen.lock().unwrap().tx.clone();
+    let peak = seen.lock().unwrap().peak;
     up.send(Message::Text(json!({"type": "tx.off", "id": 9}).to_string().into())).await.unwrap();
     let off = reply(&mut up, 9, &mut log).await;
     println!("off: {off}");
@@ -229,6 +254,9 @@ async fn main() {
     println!("rx0.status: state {} locked {} modcod {} esn0 {} service {} ts_bitrate {}", s.rx["state"], s.rx["locked"], s.rx["modcod"], s.rx["esn0_db"], s.rx["service"], s.rx["ts_bitrate"]);
     println!("tx0.status: {st}");
     println!("tx states: {:?}", s.tx_states);
+    if let Some((f, db)) = peak {
+        println!("spectrum peak (on air): {f:+.0} Hz from the RX LO, {db:.1} dBFS");
+    }
     if let Some(p) = arg(&a, "--out") {
         let mut f = std::fs::File::create(p).unwrap();
         for (b, _) in &s.video {
