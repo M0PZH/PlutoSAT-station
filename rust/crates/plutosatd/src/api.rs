@@ -187,13 +187,13 @@ async fn radio_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): 
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let fps = {
+    let spec = {
         let mut c = app.cfg.lock().unwrap();
         c.radio = new.clone();
-        c.spectrum.fps
+        c.spectrum.clone()
     };
     if new.rx_lo_hz != old.rx_lo_hz {
-        app.spectrum.configure(fps, new.adc_rate_hz, new.rx_lo_hz);
+        app.spectrum.configure(&spec, new.adc_rate_hz, new.rx_lo_hz);
         if let Some(f) = &app.fake_nbiq {
             f.set_lo(new.rx_lo_hz);
         }
@@ -307,7 +307,7 @@ async fn spectrum_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body
     let cur = app.cfg.lock().unwrap().spectrum.clone();
     let mut patch = body.clone();
     if let Some(o) = patch.as_object_mut() {
-        o.retain(|k, _| k == "source" || k == "fps");
+        o.retain(|k, _| k == "source" || k == "fps" || k == "fft_len");
     }
     let new: SpectrumCfg = patched(&cur, &patch).map_err(bad)?;
     new.validate().map_err(bad)?;
@@ -316,10 +316,11 @@ async fn spectrum_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body
         c.spectrum = new.clone();
         c.radio.clone()
     };
-    app.spectrum.configure(new.fps, radio.adc_rate_hz, radio.rx_lo_hz);
+    app.spectrum.configure(&new, radio.adc_rate_hz, radio.rx_lo_hz);
     // the thread applies it; report what was asked for
     let mut v = info_json(&app.spectrum.info.lock().unwrap());
     v["fps"] = json!(new.fps);
+    v["fft_len"] = json!(new.fft_len);
     v.as_object_mut().unwrap().remove("type");
     ok(v)
 }
@@ -386,7 +387,7 @@ async fn nb_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
     let cur = app.cfg.lock().unwrap().nb.clone();
     let mut patch = body.clone();
     if let Some(o) = patch.as_object_mut() {
-        o.retain(|k, _| ["source", "centre_hz", "fps", "zoom_fps", "smeter_cal_db"].contains(&k.as_str()));
+        o.retain(|k, _| ["source", "centre_hz", "fps", "fft_len", "zoom_fps", "smeter_cal_db"].contains(&k.as_str()));
     }
     let new: crate::config::NbCfg = patched(&cur, &patch).map_err(bad)?;
     new.validate().map_err(bad)?;

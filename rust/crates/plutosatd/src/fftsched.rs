@@ -9,8 +9,8 @@
 //!   the per-frame overhead (register writes, reading the 4096 result
 //!   words: measured, [`Scheduler::overhead_s`]) into its share at its
 //!   target rate: `navg = floor((share / fps - overhead) / T)`, `T` = one
-//!   FFT frame at the source's sample rate (`4096 / fs + 533 us`,
-//!   fft/README). What a source cannot use (the 600 kS/s overview needs
+//!   FFT frame of the source's length N at its sample rate (`N / fs` + the
+//!   transform, 533 us at N = 4096, fft/README). What a source cannot use (the 600 kS/s overview needs
 //!   7.4 ms per frame: at 30 fps NAVG 1 or 2 leaves time over) goes to the
 //!   others. A source whose single frame at its target rate needs more
 //!   than its share (a 48 kS/s channel: 86 ms per frame) runs with NAVG 1
@@ -57,9 +57,13 @@ impl SrcKey {
     }
 }
 
-/// One FFT frame (4096 samples + processing and unloading) at `fs`.
-pub fn fft_frame_s(fs: f64) -> f64 {
-    4096.0 / fs + 533e-6
+/// One FFT frame of `n` points at `fs`: the samples + processing and
+/// unloading, `n log2 n + n` clocks at 100 MHz + a little (fft/README: 535
+/// / 248 / 114 / 53 us for 4096 / 2048 / 1024 / 512; 533 us at 4096 as
+/// before the run-time length).
+pub fn fft_frame_s(fs: f64, n: u32) -> f64 {
+    let n = n.clamp(512, 4096) as f64;
+    n / fs + (n * n.log2() + n + 52.0) * 1e-8
 }
 
 /// What a source asks for.
@@ -70,6 +74,8 @@ pub struct Demand {
     pub fps: f64,
     /// Input sample rate.
     pub fs: f64,
+    /// Transform length.
+    pub n: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +129,7 @@ impl Default for Scheduler {
 
 /// NAVG and cost (fraction of the FFT time) of a demand in a share.
 fn fit(d: &Demand, share: f64, ovh: f64) -> Option<(u32, f64)> {
-    let t = fft_frame_s(d.fs);
+    let t = fft_frame_s(d.fs, d.n);
     let n = ((share / d.fps - ovh) / t).floor();
     (n >= 1.0).then(|| {
         let n = (n as u32).min(NAVG_MAX);
@@ -155,7 +161,7 @@ impl Scheduler {
             let share = budget / free.len() as f64;
             // a source that cannot fit one frame at its rate: its share, lower rate
             if let Some(&i) = free.iter().find(|&&i| fit(&demands[i], share, ovh).is_none()) {
-                let t = fft_frame_s(demands[i].fs);
+                let t = fft_frame_s(demands[i].fs, demands[i].n);
                 out[i] = Some((1, share / (t + ovh)));
                 budget -= share;
                 continue;
@@ -243,7 +249,7 @@ impl Scheduler {
         if ok {
             // the overhead beyond the averaging itself (EWMA); re-plan when it
             // moved by more than 10 %
-            let ovh = (now - start - e.navg as f64 * fft_frame_s(e.d.fs)).clamp(0.0, 0.05);
+            let ovh = (now - start - e.navg as f64 * fft_frame_s(e.d.fs, e.d.n)).clamp(0.0, 0.05);
             self.overhead_s += 0.05 * (ovh - self.overhead_s);
             if (self.overhead_s / self.planned_ovh - 1.0).abs() > 0.1 {
                 self.reallocate();
@@ -299,7 +305,7 @@ mod tests {
                 Pick::Run { key, navg } => {
                     let d = active.iter().find(|d| d.key == key).unwrap();
                     let start = t;
-                    t += navg as f64 * fft_frame_s(d.fs) + overhead;
+                    t += navg as f64 * fft_frame_s(d.fs, d.n) + overhead;
                     s.done(key, start, t, true);
                     let l = last.iter_mut().find(|l| l.0 == key).unwrap();
                     if t > 5.0 && !l.1.is_nan() {
@@ -320,9 +326,9 @@ mod tests {
         v.iter().find(|x| x.0 == k).unwrap().1
     }
 
-    const WIDE: Demand = Demand { key: SrcKey::Wide, fps: 30.0, fs: 12e6 };
-    const OVERVIEW: Demand = Demand { key: SrcKey::Overview, fps: 30.0, fs: 600e3 };
-    const ZOOM: Demand = Demand { key: SrcKey::Zoom(1), fps: 11.0, fs: 48e3 };
+    const WIDE: Demand = Demand { key: SrcKey::Wide, fps: 30.0, fs: 12e6, n: 4096 };
+    const OVERVIEW: Demand = Demand { key: SrcKey::Overview, fps: 30.0, fs: 600e3, n: 4096 };
+    const ZOOM: Demand = Demand { key: SrcKey::Zoom(1), fps: 11.0, fs: 48e3, n: 4096 };
 
     #[test]
     fn navg_shares() {
@@ -339,6 +345,24 @@ mod tests {
         assert_eq!((a[0].1, a[1].1), (30.0, 30.0));
         assert!(a[0].0 >= 10 && a[1].0 == 1, "{a:?}");
         assert!(a[2].0 == 1 && a[2].1 < 4.0, "{a:?}");
+    }
+
+    #[test]
+    fn frame_time_per_length() {
+        for (n, us) in [(4096, 535.0), (2048, 248.0), (1024, 114.0), (512, 53.0)] {
+            let t = (fft_frame_s(1e12, n) * 1e6 - us).abs();
+            assert!(t < 3.0, "N {n}: {} us", fft_frame_s(1e12, n) * 1e6);
+        }
+        // the overview at N = 1024: 1.82 ms a frame, NAVG 4x that of 4096
+        assert!((fft_frame_s(600e3, 1024) - 1.82e-3).abs() < 2e-5);
+        let o1k = Demand { n: 1024, ..OVERVIEW };
+        let a = Scheduler::allocate(&[WIDE, o1k], 2e-3);
+        assert_eq!(a[1].1, 30.0);
+        assert!(a[1].0 >= 4, "{a:?}");
+        // a 48 kS/s channel at N = 1024: 21.45 ms, 30 fps would fit alone
+        let z = Demand { key: SrcKey::Zoom(0), fps: 30.0, fs: 48e3, n: 1024 };
+        assert!((fft_frame_s(48e3, 1024) - 21.45e-3).abs() < 1e-4);
+        assert_eq!(Scheduler::allocate(&[z], 2e-3), vec![(1, 30.0)]);
     }
 
     #[test]
@@ -382,8 +406,8 @@ mod tests {
     #[test]
     fn overloaded_sources_share_fairly() {
         // two zooms at 10 fps each cannot both fit (2 x 0.86 s/s): equal rates
-        let z0 = Demand { key: SrcKey::Zoom(0), fps: 10.0, fs: 48e3 };
-        let z1 = Demand { key: SrcKey::Zoom(1), fps: 10.0, fs: 48e3 };
+        let z0 = Demand { key: SrcKey::Zoom(0), fps: 10.0, fs: 48e3, n: 4096 };
+        let z1 = Demand { key: SrcKey::Zoom(1), fps: 10.0, fs: 48e3, n: 4096 };
         let (st, _) = simulate(&[z0, z1], 30.0, 2e-3);
         let (a, b) = (get(&st, SrcKey::Zoom(0)), get(&st, SrcKey::Zoom(1)));
         assert!((a.fps - b.fps).abs() < 0.5, "{a:?} {b:?}");
@@ -417,7 +441,7 @@ mod tests {
         for _ in 0..200 {
             let start = t;
             let n = s.navg(SrcKey::Wide).unwrap();
-            t += n as f64 * fft_frame_s(12e6) + 6e-3;
+            t += n as f64 * fft_frame_s(12e6, 4096) + 6e-3;
             s.done(SrcKey::Wide, start, t, true);
         }
         assert!((s.overhead_s - 6e-3).abs() < 1e-4, "{}", s.overhead_s);

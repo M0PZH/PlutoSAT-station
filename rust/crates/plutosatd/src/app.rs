@@ -50,7 +50,7 @@ impl Hardware {
             tracing::warn!("no dvbs2-rx UIO device: rx0 not available");
             None
         };
-        let spectrum: Box<dyn SpectrumSource> = match BoardFft::open() {
+        let spectrum: Box<dyn SpectrumSource> = match BoardFft::open(cfg.spectrum.dma) {
             Ok(f) => Box::new(f),
             Err(e) => {
                 tracing::warn!("PL FFT not available ({e}): simulated spectrum");
@@ -235,7 +235,7 @@ impl App {
         let spectrum = Spectrum::spawn(
             hw.spectrum,
             hub.clone(),
-            cfg.spectrum.fps,
+            &cfg.spectrum,
             cfg.radio.adc_rate_hz,
             cfg.radio.rx_lo_hz,
             Some(nb.shared.clone()),

@@ -13,7 +13,7 @@ use crate::nb::NbShared;
 use crate::proto;
 use crate::util::{round, unix_us};
 use axum::extract::ws::Message;
-use plutosat_hw::{CoreDev, RegIo, RegIoExt, UioMap};
+use plutosat_hw::{AxiDmac, CoreDev, DmaBuf, RegIo, RegIoExt, RxRing, UioMap};
 use plutosat_regs::fft as reg;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,6 +85,9 @@ pub struct Job {
     /// Frequency of its DC bin.
     pub centre_hz: f64,
     pub navg: u32,
+    /// Transform length (512..4096; the source may only do 4096, see
+    /// [`SpectrumSource::lengths`]).
+    pub n: u32,
 }
 
 /// A source of spectra (the PL FFT, a simulation).
@@ -99,6 +102,14 @@ pub trait SpectrumSource: Send {
     fn readout_s(&self) -> Option<f64> {
         None
     }
+    /// How the PL FFT's results are read.
+    fn readout(&self) -> Option<ReadoutKind> {
+        None
+    }
+    /// Transform lengths it computes.
+    fn lengths(&self) -> &'static [u32] {
+        &[512, 1024, 2048, 4096]
+    }
 }
 
 // ------------------------------------------------------------------ PL FFT
@@ -108,52 +119,109 @@ pub const WINDOW_SUM: f64 = 1469.1;
 /// Full-scale amplitude of the 12-bit ADC sources.
 pub const A_FS_ADC: f64 = 2048.0;
 
-/// How the 4096 result words get to the ARM. Now: AXI-Lite reads of the
-/// RESULT window ([`AxiLiteReadout`]); later a result DMA over an HP port
-/// (a ring the core writes) can implement this instead.
-pub trait Readout<R: RegIo>: Send {
-    /// Copy the published result (DONE is set) into `out` (4096 words).
-    fn read(&mut self, regs: &R, out: &mut [u32]) -> Result<(), String>;
+/// How the results get to the ARM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadoutKind {
+    /// N single-word reads of the RESULT window after DONE (~1 ms for 4096).
+    AxiLite,
+    /// The result stream (core >= 1.1): axi_fft_dma writes each result as
+    /// one packet into the `ring` map ([`DmaReadout`]).
+    Dma,
 }
 
-/// The RESULT window over AXI-Lite: 4096 single-word reads (~1-2 ms).
-pub struct AxiLiteReadout;
-
-impl<R: RegIo> Readout<R> for AxiLiteReadout {
-    fn read(&mut self, regs: &R, out: &mut [u32]) -> Result<(), String> {
-        for (j, w) in out.iter_mut().enumerate() {
-            *w = regs.read32(reg::RESULT.offset + 4 * j);
-        }
-        Ok(())
+/// Transform length N = 4096 >> CTRL.LEN (core >= 1.1; 1.0: 4096 only).
+pub fn len_field(n: u32) -> Option<u32> {
+    match n {
+        4096 => Some(reg::ctrl::len::N4096),
+        2048 => Some(reg::ctrl::len::N2048),
+        1024 => Some(reg::ctrl::len::N1024),
+        512 => Some(reg::ctrl::len::N512),
+        _ => None,
     }
 }
 
-/// Driver of the PL spectrum analyser on any register region.
-pub struct PlFft<R: RegIo> {
+/// The result stream reader: an [`RxRing`] of [`reg::PKT_BYTES_MAX`]-byte
+/// slots in the `ring` map; axi_dmac holds two transfers (one active, one
+/// queued), both kept queued. A packet shorter than its slot (N < 4096)
+/// ends its transfer at TLAST.
+pub struct DmaReadout<D: RegIo, B: RegIo> {
+    ring: RxRing<D, B>,
+    /// The ring runs (reset and queued again after an idle period or an error).
+    started: bool,
+    beats: Vec<u64>,
+    /// Packets dropped: older than the average asked for / not a packet.
+    pub stale: u64,
+    pub bad: u64,
+}
+
+/// Slots of the result ring (the board's ring map has room for 63).
+pub const DMA_SLOTS: usize = 8;
+
+impl<D: RegIo, B: RegIo> DmaReadout<D, B> {
+    pub fn new(dmac: D, ring: B, ring_phys: u64) -> Result<Self, String> {
+        let dmac = AxiDmac::probe(dmac).map_err(|e| format!("FFT DMA: {e}"))?;
+        let slot = reg::PKT_BYTES_MAX as usize;
+        let slots = (ring.size() / slot).min(DMA_SLOTS);
+        let ring = RxRing::new(dmac, DmaBuf::new(ring, ring_phys), slot, slots).map_err(|e| format!("FFT DMA: {e}"))?;
+        Ok(DmaReadout { ring, started: false, beats: vec![0; 2 + reg::N as usize / 2], stale: 0, bad: 0 })
+    }
+
+    /// Transfers in the controller's queue.
+    pub fn queued(&self) -> usize {
+        self.ring.queued()
+    }
+}
+
+/// Driver of the PL spectrum analyser on any register regions: core
+/// registers `R`, and for the result stream the axi_dmac `D` and the ring
+/// `B`.
+pub struct PlFft<R: RegIo, D: RegIo = R, B: RegIo = R> {
     regs: R,
     _uio: Option<plutosat_hw::Uio>,
-    /// What the core is set to (input, NAVG).
-    cur: Option<(Input, u32)>,
-    readout: Box<dyn Readout<R>>,
+    version: u32,
+    /// What the core is set to (input, NAVG, N).
+    cur: Option<(Input, u32, u32)>,
+    dma: Option<DmaReadout<D, B>>,
     words: Vec<u32>,
     /// Time of the last result readout, s (statistics).
     pub readout_s: f64,
 }
 
-pub type BoardFft = PlFft<UioMap>;
+pub type BoardFft = PlFft<UioMap, UioMap, UioMap>;
+
+/// First core version with the run-time length and the result stream.
+pub const VERSION_STREAM: u32 = 0x0001_0100;
 
 impl BoardFft {
-    /// Open and lock the `fft` UIO device (absent in bitstreams without it).
-    pub fn open() -> Result<BoardFft, String> {
+    /// Open and lock the `fft` UIO device (absent in bitstreams without
+    /// it); with `dma` the result stream when the core and the device tree
+    /// have it (else the AXI-Lite readout).
+    pub fn open(dma: bool) -> Result<BoardFft, String> {
         let dev = CoreDev::open(&reg::CORE).map_err(|e| e.to_string())?;
+        let parts = if dma {
+            match (dev.map("dmac"), dev.map("ring")) {
+                (Ok(d), Ok(b)) => {
+                    let phys = b.phys();
+                    Some((d, b, phys))
+                }
+                (d, b) => {
+                    let e = d.err().or(b.err()).map(|e| e.to_string()).unwrap_or_default();
+                    tracing::warn!("FFT result DMA not available ({e}): AXI-Lite readout");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let CoreDev { uio, regs, .. } = dev;
-        PlFft::new(regs, Some(uio))
+        PlFft::with_dma(regs, parts, Some(uio))
     }
 }
 
 /// Spectra per second at an input rate (fft/README "Performance").
-pub fn fft_frame_s(fs: f64) -> f64 {
-    crate::fftsched::fft_frame_s(fs)
+pub fn fft_frame_s(fs: f64, n: u32) -> f64 {
+    crate::fftsched::fft_frame_s(fs, n)
 }
 
 /// Full-scale amplitude of the nbiq channels at their default gain 8.
@@ -162,59 +230,125 @@ pub const A_FS_NBIQ: f64 = 16384.0;
 /// dB of a result word: `10 log10(w * k)` with `k` from [`db_scale`];
 /// `a_fs`: the input's full-scale amplitude ([`A_FS_ADC`] for rx0 / rx1,
 /// [`A_FS_NBIQ`] for the nbiq channels), so 0 dB is a full-scale ADC tone
-/// for every source.
-pub fn db_scale(rshift: u32, navg: u32, scale: u32, a_fs: f64) -> f32 {
-    let shift: u32 = (0..12).map(|s| (scale >> (2 * s)) & 3).sum();
-    let r = a_fs * WINDOW_SUM / 2f64.powi(shift as i32);
+/// for every source and N (the window sum scales with N, the default
+/// schedules shift log2 N - 5 bits less: the two cancel).
+pub fn db_scale(rshift: u32, navg: u32, scale: u32, a_fs: f64, n: u32) -> f32 {
+    let log2n = n.max(512).trailing_zeros();
+    let shift: u32 = (0..log2n).map(|s| (scale >> (2 * s)) & 3).sum();
+    let r = a_fs * WINDOW_SUM * n as f64 / 4096.0 / 2f64.powi(shift as i32);
     (2f64.powi(rshift as i32) / navg.max(1) as f64 / (r * r)) as f32
 }
 
-impl<R: RegIo> PlFft<R> {
+/// `10 log10(x)` for x >= 1, within 0.0002 dB: the float's exponent plus a
+/// 5th-order polynomial of its mantissa for log2 (exact at powers of 2).
+/// Four times faster than `log10` on the A9 (4096 bins: ~0.8 ms there, a
+/// third of the spectrum thread's CPU before).
+#[inline]
+pub fn db10_u32(x: u32) -> f32 {
+    const C: [f32; 5] = [1.441_704, -0.708_054_3, 0.414_745_2, -0.194_754_29, 0.046_409_44];
+    let b = (x as f32).to_bits();
+    let e = ((b >> 23) as i32 - 127) as f32;
+    let t = f32::from_bits((b & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
+    let p = ((((C[4] * t + C[3]) * t + C[2]) * t + C[1]) * t + C[0]) * t;
+    3.010_299_9 * (e + p)
+}
+
+/// dB of the result words: `10 log10(x k)` (0: -200 dB).
+fn to_db(w: impl Iterator<Item = u32>, k: f32, out: &mut Vec<f32>) {
+    let kdb = 10.0 * k.log10();
+    out.clear();
+    out.extend(w.map(|x| if x == 0 { -200.0 } else { db10_u32(x) + kdb }));
+}
+
+impl<R: RegIo> PlFft<R, R, R> {
+    /// AXI-Lite readout only.
     pub fn new(regs: R, uio: Option<plutosat_hw::Uio>) -> Result<Self, String> {
+        PlFft::with_dma(regs, None, uio)
+    }
+}
+
+impl<R: RegIo, D: RegIo, B: RegIo> PlFft<R, D, B> {
+    /// With `dma` (axi_dmac, ring, its physical address): the result stream
+    /// on a core >= 1.1 that has it (INFO.STREAM), else AXI-Lite.
+    pub fn with_dma(regs: R, dma: Option<(D, B, u64)>, uio: Option<plutosat_hw::Uio>) -> Result<Self, String> {
         let id = regs.read32(reg::CORE.id_offset);
         if id != reg::CORE.id_value {
             return Err(format!("fft core not found (ID {id:08x})"));
         }
-        Ok(PlFft { regs, _uio: uio, cur: None, readout: Box::new(AxiLiteReadout), words: vec![0; reg::N as usize], readout_s: 0.0 })
+        let version = regs.read32(reg::CORE.version_offset);
+        let stream = version >= VERSION_STREAM && reg::info::STREAM.get(regs.read32(reg::INFO.offset)) != 0;
+        let dma = match dma {
+            Some((d, b, phys)) if stream => match DmaReadout::new(d, b, phys) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    tracing::warn!("{e}: AXI-Lite readout");
+                    None
+                }
+            },
+            Some(_) => {
+                tracing::warn!("FFT core {version:08x} has no result stream: AXI-Lite readout");
+                None
+            }
+            None => None,
+        };
+        Ok(PlFft { regs, _uio: uio, version, cur: None, dma, words: vec![0; reg::N as usize], readout_s: 0.0 })
     }
 
-    /// Set the input and NAVG; a source switch aborts whatever runs
-    /// (fft/README: CTRL, then CMD.ABORT).
-    fn configure(&mut self, input: Input, navg: u32) {
-        if self.cur == Some((input, navg)) {
+    pub fn readout(&self) -> ReadoutKind {
+        if self.dma.is_some() {
+            ReadoutKind::Dma
+        } else {
+            ReadoutKind::AxiLite
+        }
+    }
+
+    /// The core takes CTRL.LEN (N < 4096).
+    pub fn run_time_len(&self) -> bool {
+        self.version >= VERSION_STREAM
+    }
+
+    /// The DMA path's statistics (stale, bad packets), if it is used.
+    pub fn dma_stats(&self) -> Option<(u64, u64, usize)> {
+        self.dma.as_ref().map(|d| (d.stale, d.bad, d.queued()))
+    }
+
+    /// Set the input, NAVG and N; a source switch aborts whatever runs
+    /// (fft/README: CTRL, then CMD.ABORT). With the stream CTRL.STREAM is
+    /// set (single averages: START per result, RUN = 0).
+    fn configure(&mut self, input: Input, navg: u32, n: u32) {
+        if self.cur == Some((input, navg, n)) {
             return;
         }
         let d = &self.regs;
         let (src, scale) = match input {
-            Input::Rx(n) => (reg::ctrl::SRC.val(n as u32), reg::SCALE_RX),
+            Input::Rx(k) => (reg::ctrl::SRC.val(k as u32), reg::SCALE_RX),
             Input::Nbiq(c) => (reg::ctrl::SRC.val(reg::ctrl::src::NBIQ) | reg::ctrl::NB_CH.val(c as u32), reg::SCALE_NBIQ),
         };
+        let len = if self.run_time_len() { reg::ctrl::LEN.val(len_field(n).unwrap_or(0)) } else { 0 };
+        let stream = if self.dma.is_some() { reg::ctrl::STREAM.val(1) } else { 0 };
         let rshift = (31 - navg.max(1).leading_zeros()).min(reg::RSHIFT_MAX);
-        d.wr(reg::CTRL, src);
+        d.wr(reg::CTRL, src | len | stream);
         if self.cur.map(|c| c.0) != Some(input) {
             d.wr(reg::CMD, reg::cmd::ABORT.val(1));
         }
         d.wr(reg::NAVG, navg);
         d.wr(reg::SCALE, scale);
         d.wr(reg::RSHIFT, rshift);
-        d.wr(reg::FLAGS, 0xF);
-        self.cur = Some((input, navg));
-    }
-}
-
-impl<R: RegIo + Send + 'static> SpectrumSource for PlFft<R> {
-    fn kind(&self) -> &'static str {
-        "pl"
+        d.wr(reg::FLAGS, 0x1F);
+        self.cur = Some((input, navg, n));
     }
 
-    fn readout_s(&self) -> Option<f64> {
-        Some(self.readout_s)
+    fn want_src(input: Input) -> (u32, u32) {
+        match input {
+            Input::Rx(k) => (k as u32, 0),
+            Input::Nbiq(c) => (reg::ctrl::src::NBIQ, c as u32),
+        }
     }
 
-    fn frame(&mut self, job: &Job) -> Result<SpectrumFrame, String> {
-        let navg = job.navg.clamp(1, reg::NAVG_MAX);
-        self.configure(job.input, navg);
-        let avg_s = navg as f64 * fft_frame_s(job.fs);
+    /// One average over AXI-Lite: START, wait for DONE, read RES_CFG and
+    /// the N RESULT words.
+    fn frame_lite(&mut self, job: &Job, navg: u32, n: u32) -> Result<(u32, u32, u32, Vec<f32>), String> {
+        let avg_s = navg as f64 * fft_frame_s(job.fs, n);
         let d = &self.regs;
         d.wr(reg::CMD, reg::cmd::START.val(1));
         std::thread::sleep(Duration::from_secs_f64(avg_s));
@@ -233,37 +367,128 @@ impl<R: RegIo + Send + 'static> SpectrumSource for PlFft<R> {
         if flags != 0 {
             d.wr(reg::FLAGS, flags);
         }
-        let want_src = match job.input {
-            Input::Rx(n) => n as u32,
-            Input::Nbiq(_) => reg::ctrl::src::NBIQ,
-        };
-        if reg::res_cfg::SRC.get(cfg) != want_src {
-            return Err(format!("FFT: result of source {} (wanted {want_src})", reg::res_cfg::SRC.get(cfg)));
+        if reg::res_cfg::SRC.get(cfg) != Self::want_src(job.input).0 {
+            return Err(format!("FFT: result of source {} (wanted {})", reg::res_cfg::SRC.get(cfg), Self::want_src(job.input).0));
         }
-        let n = reg::N as usize;
+        // (core 1.0: no LOG2N field, 4096 words)
+        let log2n = reg::res_cfg::LOG2N.get(cfg);
+        let rn = if self.run_time_len() && (reg::LOG2N_MIN..=12).contains(&log2n) { 1 << log2n } else { reg::N };
         let t_read = Instant::now();
         let mut w = std::mem::take(&mut self.words);
-        let r = self.readout.read(&self.regs, &mut w);
+        for (j, x) in w[..rn as usize].iter_mut().enumerate() {
+            *x = d.read32(reg::RESULT.offset + 4 * j);
+        }
         self.readout_s = t_read.elapsed().as_secs_f64();
-        // the result is read: DONE can be cleared by the next START
         let a_fs = if matches!(job.input, Input::Nbiq(_)) { A_FS_NBIQ } else { A_FS_ADC };
-        let k = db_scale(reg::res_cfg::RSHIFT.get(cfg), reg::res_cfg::NAVG.get(cfg), scale, a_fs);
-        let db: Vec<f32> = w.iter().map(|&x| if x == 0 { -200.0 } else { 10.0 * (x as f32 * k).log10() }).collect();
+        let k = db_scale(reg::res_cfg::RSHIFT.get(cfg), reg::res_cfg::NAVG.get(cfg), scale, a_fs, rn);
+        let mut db = Vec::with_capacity(rn as usize);
+        to_db(w[..rn as usize].iter().copied(), k, &mut db);
         self.words = w;
-        r?;
-        let mut fl = 0;
-        if reg::flags::FFT_OVF.get(flags) != 0 {
-            fl |= 2;
+        let fl = ((reg::flags::FFT_OVF.get(flags) != 0) as u32 * 2) | ((reg::flags::SAT.get(flags) != 0) as u32 * 4);
+        Ok((reg::res_cfg::NAVG.get(cfg), fl, rn, db))
+    }
+
+    /// One average through the result stream: START (the SEQ of the new
+    /// result is above AVGS now), wait for its packet in the ring, check the
+    /// header, convert the words.
+    fn frame_dma(&mut self, job: &Job, navg: u32, n: u32) -> Result<(u32, u32, u32, Vec<f32>), String> {
+        let avg_s = navg as f64 * fft_frame_s(job.fs, n);
+        let d = &self.regs;
+        let dma = self.dma.as_mut().unwrap();
+        if !dma.started {
+            // nothing may wait for or be in the stream from before (the DMA is stopped)
+            d.wr(reg::CMD, reg::cmd::STR_ABORT.val(1));
+            dma.ring.start().map_err(|e| format!("FFT DMA: {e}"))?;
+            dma.started = true;
+        } else {
+            dma.ring.fill().map_err(|e| format!("FFT DMA: {e}"))?;
         }
-        if reg::flags::SAT.get(flags) != 0 {
-            fl |= 4;
+        let seq0 = d.rd(reg::AVGS);
+        d.wr(reg::CMD, reg::cmd::START.val(1));
+        std::thread::sleep(Duration::from_secs_f64(avg_s));
+        let deadline = Instant::now() + Duration::from_secs_f64(1.0 + 2.0 * avg_s);
+        let (want_src, want_ch) = Self::want_src(job.input);
+        loop {
+            let Some(off) = dma.ring.poll() else {
+                if Instant::now() > deadline {
+                    self.cur = None;
+                    dma.started = false;
+                    return Err(format!("FFT: no result packet (timeout, STR_SENT {})", d.rd(reg::STR_SENT)));
+                }
+                std::thread::sleep(Duration::from_micros(150));
+                continue;
+            };
+            let t_read = Instant::now();
+            let buf = &dma.ring.buf;
+            let h0 = buf.read_u64(off);
+            let h1 = buf.read_u64(off + 8);
+            use reg::pkt::{hdr0, hdr1};
+            let log2n = hdr0::LOG2N.get(h0) as u32;
+            let seq = hdr0::SEQ.get(h0) as u32;
+            if hdr0::MAGIC.get(h0) as u32 != reg::PKT_MAGIC || !(reg::LOG2N_MIN..=12).contains(&log2n) {
+                dma.bad += 1;
+                dma.ring.release().map_err(|e| e.to_string())?;
+                continue;
+            }
+            // an older result (an average whose packet came late) or one of
+            // another configuration: not this one
+            let rn = 1u32 << log2n;
+            if (seq.wrapping_sub(seq0) as i32) <= 0
+                || hdr0::SRC.get(h0) as u32 != want_src
+                || (want_src == reg::ctrl::src::NBIQ && hdr0::NB_CH.get(h0) as u32 != want_ch)
+                || rn != n
+            {
+                dma.stale += 1;
+                dma.ring.release().map_err(|e| e.to_string())?;
+                continue;
+            }
+            let beats = &mut dma.beats[..rn as usize / 2];
+            buf.copy_out_u64(off + 16, beats);
+            self.readout_s = t_read.elapsed().as_secs_f64();
+            dma.ring.release().map_err(|e| e.to_string())?;
+            let a_fs = if matches!(job.input, Input::Nbiq(_)) { A_FS_NBIQ } else { A_FS_ADC };
+            let pnavg = hdr1::NAVG.get(h1) as u32;
+            let k = db_scale(hdr0::RSHIFT.get(h0) as u32, pnavg, hdr1::SCALE.get(h1) as u32, a_fs, rn);
+            let mut db = Vec::with_capacity(rn as usize);
+            to_db(beats.iter().flat_map(|&b| [b as u32, (b >> 32) as u32]), k, &mut db);
+            let fl = ((hdr0::FFT_OVF.get(h0) != 0) as u32 * 2) | ((hdr0::SAT.get(h0) != 0) as u32 * 4);
+            return Ok((pnavg, fl, rn, db));
         }
+    }
+}
+
+impl<R: RegIo + Send + 'static, D: RegIo + Send + 'static, B: RegIo + Send + 'static> SpectrumSource for PlFft<R, D, B> {
+    fn kind(&self) -> &'static str {
+        "pl"
+    }
+
+    fn readout_s(&self) -> Option<f64> {
+        Some(self.readout_s)
+    }
+
+    fn readout(&self) -> Option<ReadoutKind> {
+        Some(PlFft::readout(self))
+    }
+
+    fn lengths(&self) -> &'static [u32] {
+        if self.run_time_len() {
+            &[512, 1024, 2048, 4096]
+        } else {
+            &[4096]
+        }
+    }
+
+    fn frame(&mut self, job: &Job) -> Result<SpectrumFrame, String> {
+        let navg = job.navg.clamp(1, reg::NAVG_MAX);
+        let n = if self.run_time_len() && len_field(job.n).is_some() { job.n } else { reg::N };
+        self.configure(job.input, navg, n);
+        let (navg, flags, rn, db) = if self.dma.is_some() { self.frame_dma(job, navg, n)? } else { self.frame_lite(job, navg, n)? };
         Ok(SpectrumFrame {
             source_id: job.input.source_id(),
             centre_hz: job.centre_hz,
-            bin_hz: job.fs / n as f64,
-            navg: reg::res_cfg::NAVG.get(cfg) as u16,
-            flags: fl,
+            bin_hz: job.fs / rn as f64,
+            navg: navg as u16,
+            flags: flags as u8,
             power: Power::Db(db),
         })
     }
@@ -271,14 +496,27 @@ impl<R: RegIo + Send + 'static> SpectrumSource for PlFft<R> {
     fn idle(&mut self) {
         self.regs.wr(reg::CTRL, 0);
         self.regs.wr(reg::CMD, reg::cmd::ABORT.val(1));
+        if let Some(dma) = self.dma.as_mut() {
+            // a packet in progress completes into its transfer (~41 us), then
+            // the DMA stops and a waiting result is dropped
+            std::thread::sleep(Duration::from_millis(1));
+            dma.ring.dmac.stop();
+            self.regs.wr(reg::CMD, reg::cmd::STR_ABORT.val(1));
+            dma.started = false;
+        }
         self.cur = None;
     }
 }
 
-impl<R: RegIo> Drop for PlFft<R> {
+impl<R: RegIo, D: RegIo, B: RegIo> Drop for PlFft<R, D, B> {
     fn drop(&mut self) {
         self.regs.write32(reg::CTRL.offset, 0);
         self.regs.write32(reg::CMD.offset, reg::cmd::ABORT.val(1));
+        if let Some(dma) = self.dma.as_ref() {
+            std::thread::sleep(Duration::from_millis(1));
+            dma.ring.dmac.stop();
+            self.regs.write32(reg::CMD.offset, reg::cmd::STR_ABORT.val(1));
+        }
     }
 }
 
@@ -355,8 +593,8 @@ impl SimSpectrum {
     }
 
     fn frame(&mut self, job: &Job) -> SpectrumFrame {
-        std::thread::sleep(Duration::from_secs_f64(job.navg as f64 * fft_frame_s(job.fs)));
-        let n = 4096;
+        std::thread::sleep(Duration::from_secs_f64(job.navg as f64 * fft_frame_s(job.fs, job.n)));
+        let n = job.n.clamp(512, 4096) as usize;
         if self.fs != job.fs || self.shape.len() != n {
             self.fs = job.fs;
             self.shape = self.model(n, job.fs / n as f64);
@@ -450,6 +688,14 @@ impl SimFft {
     pub fn new(nbiq: Option<FakeNbiq>) -> SimFft {
         SimFft { wide: SimSpectrum::default(), nbiq, fft: Fft::new(4096), win: blackman_harris(4096) }
     }
+
+    /// The transform and window for N points.
+    fn set_len(&mut self, n: usize) {
+        if self.win.len() != n {
+            self.fft = Fft::new(n);
+            self.win = blackman_harris(n);
+        }
+    }
 }
 
 impl SpectrumSource for SimFft {
@@ -460,7 +706,8 @@ impl SpectrumSource for SimFft {
     fn frame(&mut self, job: &Job) -> Result<SpectrumFrame, String> {
         let Input::Nbiq(c) = job.input else { return Ok(self.wide.frame(job)) };
         let t0 = Instant::now();
-        let n = 4096;
+        let n = job.n.clamp(512, 4096) as usize;
+        self.set_len(n);
         let (iq, _, _) = self.nbiq.as_ref().and_then(|f| f.capture(c as usize, n * job.navg as usize)).ok_or("FFT: nbiq channel off")?;
         let mut acc = vec![0f64; n];
         let mut x = vec![[0f32; 2]; n];
@@ -477,7 +724,7 @@ impl SpectrumSource for SimFft {
         let r = crate::nb::band::FS_AMP * wsum;
         let db: Vec<f32> = acc.iter().map(|&p| (10.0 * (p / job.navg as f64 / (r * r)).max(1e-30).log10()) as f32).collect();
         // as long as the core would take
-        let t = job.navg as f64 * fft_frame_s(job.fs);
+        let t = job.navg as f64 * fft_frame_s(job.fs, job.n);
         if let Some(d) = Duration::from_secs_f64(t).checked_sub(t0.elapsed()) {
             std::thread::sleep(d);
         }
@@ -524,10 +771,14 @@ pub struct SpectrumInfo {
     pub readout_ms: Option<f64>,
     /// CPU time of the spectrum thread, % of one core (readout, dB, encoding).
     pub cpu_pct: f64,
+    /// How the PL FFT's results are read ("dma", "axi-lite"; null: simulated).
+    pub readout: Option<ReadoutKind>,
+    /// Transform lengths the FFT computes.
+    pub fft_lens: &'static [u32],
 }
 
 enum SpecCmd {
-    Setup { fps: f64, fs: f64, centre_hz: f64 },
+    Setup { fps: f64, n: u32, fs: f64, centre_hz: f64 },
     Shutdown,
 }
 
@@ -538,18 +789,26 @@ pub struct Spectrum {
 }
 
 impl Spectrum {
-    /// The spectrum thread: the wideband view of rx0 at `fps` (`fs`,
-    /// `centre_hz`: the ADC rate and the LO) and, with `nb`, the
-    /// narrowband overview and zooms.
-    pub fn spawn(mut src: Box<dyn SpectrumSource>, hub: Arc<Hub>, fps: f64, fs: f64, centre_hz: f64, nb: Option<Arc<NbShared>>) -> Spectrum {
+    /// The spectrum thread: the wideband view of rx0 at `cfg.fps` with
+    /// `cfg.fft_len` points (`fs`, `centre_hz`: the ADC rate and the LO)
+    /// and, with `nb`, the narrowband overview and zooms.
+    pub fn spawn(
+        mut src: Box<dyn SpectrumSource>,
+        hub: Arc<Hub>,
+        cfg: &crate::config::SpectrumCfg,
+        fs: f64,
+        centre_hz: f64,
+        nb: Option<Arc<NbShared>>,
+    ) -> Spectrum {
         src.idle();
-        let navg = Scheduler::navg_for(&Demand { key: SrcKey::Wide, fps, fs }, 1);
+        let wide = Wide { fps: cfg.fps, n: fit_len(cfg.fft_len, src.lengths()), fs, centre_hz };
+        let navg = Scheduler::navg_for(&wide.demand(), 1);
         let info = Arc::new(Mutex::new(SpectrumInfo {
             source: "rx0".into(),
-            fps,
+            fps: wide.fps,
             navg: navg as u16,
-            bins: reg::N as usize,
-            bin_hz: fs / reg::N as f64,
+            bins: wide.n as usize,
+            bin_hz: fs / wide.n as f64,
             centre_hz,
             kind: src.kind(),
             sources: Vec::new(),
@@ -557,19 +816,21 @@ impl Spectrum {
             overhead_ms: 0.0,
             readout_ms: None,
             cpu_pct: 0.0,
+            readout: src.readout(),
+            fft_lens: src.lengths(),
         }));
         let (tx, rx) = mpsc::channel();
         let inf = info.clone();
         let t = std::thread::Builder::new()
             .name("spectrum".into())
-            .spawn(move || spectrum_thread(src, hub, inf, rx, nb, Wide { fps, fs, centre_hz }))
+            .spawn(move || spectrum_thread(src, hub, inf, rx, nb, wide))
             .expect("spawn spectrum thread");
         Spectrum { info, tx: Mutex::new(Some(tx)), thread: Mutex::new(Some(t)) }
     }
 
-    pub fn configure(&self, fps: f64, fs: f64, centre_hz: f64) {
+    pub fn configure(&self, cfg: &crate::config::SpectrumCfg, fs: f64, centre_hz: f64) {
         if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-            let _ = tx.send(SpecCmd::Setup { fps, fs, centre_hz });
+            let _ = tx.send(SpecCmd::Setup { fps: cfg.fps, n: cfg.fft_len, fs, centre_hz });
         }
     }
 
@@ -598,8 +859,21 @@ pub fn info_json(i: &SpectrumInfo) -> serde_json::Value {
 #[derive(Debug, Clone, Copy)]
 struct Wide {
     fps: f64,
+    n: u32,
     fs: f64,
     centre_hz: f64,
+}
+
+impl Wide {
+    fn demand(&self) -> Demand {
+        Demand { key: SrcKey::Wide, fps: self.fps, fs: self.fs, n: self.n }
+    }
+}
+
+/// The transform length used for a configured one: the largest the source
+/// computes up to it (a 1.0 core: 4096 only).
+pub fn fit_len(n: u32, lens: &[u32]) -> u32 {
+    lens.iter().copied().filter(|&l| l <= n).max().or_else(|| lens.iter().copied().min()).unwrap_or(reg::N)
 }
 
 /// Where a source's frames go.
@@ -608,6 +882,7 @@ struct Target {
     input: Input,
     fs: f64,
     centre_hz: f64,
+    n: u32,
     stream: Stream,
     client: Option<u64>,
 }
@@ -621,24 +896,27 @@ fn stream_name(k: SrcKey) -> &'static str {
 }
 
 /// The sources someone watches now.
-fn demands(hub: &Hub, nb: Option<&NbShared>, wide: &Wide) -> Vec<(Demand, Target)> {
+fn demands(hub: &Hub, nb: Option<&NbShared>, wide: &Wide, lens: &[u32]) -> Vec<(Demand, Target)> {
     let mut v = Vec::new();
     if hub.subscribed(Stream::Spectrum) {
         v.push((
-            Demand { key: SrcKey::Wide, fps: wide.fps, fs: wide.fs },
-            Target { input: Input::Rx(0), fs: wide.fs, centre_hz: wide.centre_hz, stream: Stream::Spectrum, client: None },
+            wide.demand(),
+            Target { input: Input::Rx(0), fs: wide.fs, centre_hz: wide.centre_hz, n: wide.n, stream: Stream::Spectrum, client: None },
         ));
     }
     if let Some(nb) = nb {
-        let fps = nb.cfg.lock().unwrap().fps;
+        let (fps, n) = {
+            let c = nb.cfg.lock().unwrap();
+            (c.fps, fit_len(c.fft_len, lens))
+        };
         for f in nb.fft_sources() {
-            let t = Target { input: Input::Nbiq(f.ch), fs: f.fs, centre_hz: f.centre_hz, stream: Stream::NbSpectrum, client: f.client };
+            let t = Target { input: Input::Nbiq(f.ch), fs: f.fs, centre_hz: f.centre_hz, n, stream: Stream::NbSpectrum, client: f.client };
             // the user channels' zooms are computed on the ARM from the
             // session's samples (nb::Engine): one 48 kS/s frame would hold
             // the PL FFT for 86 ms and break the 30 fps of the other views.
             // SrcKey::Zoom stays for a later shorter PL transform.
             if f.client.is_none() && hub.subscribed(Stream::NbSpectrum) {
-                v.push((Demand { key: SrcKey::Overview, fps, fs: f.fs }, t));
+                v.push((Demand { key: SrcKey::Overview, fps, fs: f.fs, n }, t));
             }
         }
     }
@@ -672,7 +950,7 @@ fn spectrum_thread(
             cpu_t = Instant::now();
             cpu_last = c;
         }
-        let d = demands(&hub, nb.as_deref(), &wide);
+        let d = demands(&hub, nb.as_deref(), &wide, src.lengths());
         let now = clock();
         sched.update(now, &d.iter().map(|x| x.0).collect::<Vec<_>>());
         let pick = sched.pick(now);
@@ -691,13 +969,14 @@ fn spectrum_thread(
         if let Some(w) = wait {
             match rx.recv_timeout(w) {
                 Ok(SpecCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Ok(SpecCmd::Setup { fps, fs, centre_hz }) => {
-                    wide = Wide { fps, fs, centre_hz };
+                Ok(SpecCmd::Setup { fps, n, fs, centre_hz }) => {
+                    wide = Wide { fps, n: fit_len(n, src.lengths()), fs, centre_hz };
                     let mut i = info.lock().unwrap();
                     i.fps = fps;
-                    i.bin_hz = fs / i.bins as f64;
+                    i.bins = wide.n as usize;
+                    i.bin_hz = fs / wide.n as f64;
                     i.centre_hz = centre_hz;
-                    i.navg = Scheduler::navg_for(&Demand { key: SrcKey::Wide, fps, fs }, sched.active().len().max(1)) as u16;
+                    i.navg = Scheduler::navg_for(&wide.demand(), sched.active().len().max(1)) as u16;
                     hub.publish_control(&[Stream::Spectrum], Message::Text(info_json(&i).to_string().into()));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -707,7 +986,7 @@ fn spectrum_thread(
         let Pick::Run { key, navg } = pick else { continue };
         let Some(&(_, tg)) = d.iter().find(|x| x.0.key == key) else { continue };
         active = true;
-        let job = Job { input: tg.input, fs: tg.fs, centre_hz: tg.centre_hz, navg };
+        let job = Job { input: tg.input, fs: tg.fs, centre_hz: tg.centre_hz, navg, n: tg.n };
         let start = clock();
         let r = src.frame(&job);
         let end = clock();
@@ -732,7 +1011,7 @@ fn spectrum_thread(
                         "name": k.name(), "stream": stream_name(*k),
                         "id": f.map(|f| f.input.source_id()),
                         "centre_hz": f.map(|f| f.centre_hz), "fs": f.map(|f| f.fs),
-                        "bin_hz": f.map(|f| f.fs / 4096.0),
+                        "bins": f.map(|f| f.n), "bin_hz": f.map(|f| f.fs / f.n as f64),
                         "fps_target": s.fps_target, "fps_sched": round(s.fps_sched, 2), "fps": round(s.fps, 2), "navg": s.navg, "load": round(s.load, 3),
                     })
                 })
@@ -777,15 +1056,36 @@ mod tests {
     fn scale() {
         // a full-scale tone: |X| = A_fs * sum(w) / 2^7 at SCALE_RX, one frame
         let a = A_FS_ADC * WINDOW_SUM / 128.0;
-        let k = db_scale(0, 1, reg::SCALE_RX, A_FS_ADC);
+        let k = db_scale(0, 1, reg::SCALE_RX, A_FS_ADC, 4096);
         assert!((10.0 * ((a * a) as f32 * k).log10()).abs() < 1e-3);
         // NAVG 64, RSHIFT 6: the mean
-        let k2 = db_scale(6, 64, reg::SCALE_RX, A_FS_ADC);
+        let k2 = db_scale(6, 64, reg::SCALE_RX, A_FS_ADC, 4096);
         assert!((k2 / k - 1.0).abs() < 1e-6);
         // nbiq: a full-scale tone (16384) at SCALE_NBIQ (shift 10) is 0 dB too
         let b = A_FS_NBIQ * WINDOW_SUM / 1024.0;
-        let k3 = db_scale(0, 1, reg::SCALE_NBIQ, A_FS_NBIQ);
+        let k3 = db_scale(0, 1, reg::SCALE_NBIQ, A_FS_NBIQ, 4096);
         assert!((10.0 * ((b * b) as f32 * k3).log10()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fast_db() {
+        let mut worst = 0f64;
+        let mut x = 1u64;
+        while x < u32::MAX as u64 / 3 {
+            for v in [x, x + 1, x * 3 / 2, x | 0x5555] {
+                let e = (db10_u32(v as u32) as f64 - 10.0 * (v as f64).log10()).abs();
+                worst = worst.max(e);
+            }
+            x = x * 5 / 4 + 1;
+        }
+        assert!((db10_u32(u32::MAX) as f64 - 10.0 * (u32::MAX as f64).log10()).abs() < 3e-4);
+        assert!(worst < 3e-4, "{worst}");
+        assert_eq!(db10_u32(1), 0.0);
+        assert!((db10_u32(1 << 20) - 60.206).abs() < 1e-3);
+        let mut v = Vec::new();
+        to_db([0u32, 100, 1 << 30].into_iter(), 1e-6, &mut v);
+        assert_eq!(v[0], -200.0);
+        assert!((v[1] + 40.0).abs() < 1e-3 && (v[2] - 10.0 * ((1u64 << 30) as f32 * 1e-6).log10()).abs() < 1e-3);
     }
 
     #[test]
@@ -814,9 +1114,9 @@ mod tests {
         }));
         m.poke(reg::CORE.id_offset, reg::CORE.id_value);
         let mut f = PlFft::new(m.clone(), None).unwrap();
-        let navg = Scheduler::navg_for(&Demand { key: SrcKey::Wide, fps: 20.0, fs: 12e6 }, 1);
+        let navg = Scheduler::navg_for(&Demand { key: SrcKey::Wide, fps: 20.0, fs: 12e6, n: 4096 }, 1);
         assert_eq!(navg, 52);
-        let job = Job { input: Input::Rx(0), fs: 12e6, centre_hz: 1e9, navg };
+        let job = Job { input: Input::Rx(0), fs: 12e6, centre_hz: 1e9, navg, n: 4096 };
         let fr = f.frame(&job).unwrap();
         assert_eq!(m.peek(reg::RSHIFT.offset), 5);
         assert_eq!(m.peek(reg::SCALE.offset), reg::SCALE_RX);
@@ -828,7 +1128,7 @@ mod tests {
         assert!((fr.bin_hz - 2929.6875).abs() < 1e-9);
         // switch to the overview: CTRL (nbiq, NB_CH 4), ABORT, nbiq scale
         m.clear_log();
-        let fr = f.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: 739.75e6, navg: 6 }).unwrap();
+        let fr = f.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: 739.75e6, navg: 6, n: 4096 }).unwrap();
         assert_eq!(fr.source_id, 0x14);
         // the same word: a -20 dBFS tone at both scales (2048 / 2^7 = 16384 / 2^10)
         let db = fr.power.clone().into_db();
@@ -843,10 +1143,143 @@ mod tests {
         assert_eq!(m.peek(reg::SCALE.offset), reg::SCALE_NBIQ);
         // same source again: no ABORT
         m.clear_log();
-        f.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: 739.75e6, navg: 6 }).unwrap();
+        f.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: 739.75e6, navg: 6, n: 4096 }).unwrap();
         assert!(!m.writes().contains(&(reg::CMD.offset, reg::cmd::ABORT.val(1))));
         f.idle();
         assert_eq!(m.peek(reg::CTRL.offset), 0);
+    }
+
+    /// A device model of FFT core 1.1 with its result DMA: START publishes
+    /// a result (SEQ = AVGS + 1) and streams it into the oldest queued
+    /// transfer; axi_dmac holds two transfers.
+    struct DmaModel {
+        pending: std::collections::VecDeque<(u32, u32)>,
+        next_id: u32,
+        done: u32,
+        avgs: u32,
+        /// Stream an extra stale packet (an old SEQ) before the next one.
+        stale: bool,
+        ring: Arc<crate::rx::fake::SimMem>,
+        ring_phys: u32,
+    }
+
+    fn dma_core(tone_bin: usize) -> (Arc<MockRegs>, Arc<MockRegs>, Arc<crate::rx::fake::SimMem>, Arc<Mutex<DmaModel>>) {
+        use plutosat_hw::dma::reg as dr;
+        const PHYS: u32 = 0x3F00_0000;
+        let ring = Arc::new(crate::rx::fake::SimMem::new(1 << 20));
+        let st = Arc::new(Mutex::new(DmaModel {
+            pending: Default::default(), next_id: 0, done: 0, avgs: 0, stale: false, ring: ring.clone(), ring_phys: PHYS,
+        }));
+        let tone = {
+            let a = A_FS_ADC * WINDOW_SUM / 128.0 / 10.0; // -20 dBFS at N = 4096
+            (a * a) as u64
+        };
+        let s2 = st.clone();
+        let regs = Arc::new(MockRegs::with_hook(reg::CORE.size, move |w, op| {
+            let mut m = s2.lock().unwrap();
+            match op {
+                MockOp::Read(o, _) if o == reg::AVGS.offset => w[o / 4] = m.avgs,
+                MockOp::Write(o, v) if o == reg::CMD.offset && v & 1 != 0 => {
+                    let ctrl = w[reg::CTRL.offset / 4];
+                    assert!(reg::ctrl::STREAM.get(ctrl) == 1 && reg::ctrl::RUN.get(ctrl) == 0, "single averages with STREAM");
+                    let n = 4096u32 >> reg::ctrl::LEN.get(ctrl);
+                    let navg = w[reg::NAVG.offset / 4];
+                    let rs = w[reg::RSHIFT.offset / 4];
+                    let mut packets = Vec::new();
+                    if m.stale {
+                        m.stale = false;
+                        packets.push(m.avgs.wrapping_sub(3));
+                    }
+                    m.avgs += 1;
+                    packets.push(m.avgs);
+                    for seq in packets {
+                        let h0 = 0xF5u64 | ((n.trailing_zeros() as u64) << 8) | (((ctrl >> 4) & 3) as u64) << 12
+                            | (((ctrl >> 8) & 7) as u64) << 16 | (rs as u64) << 20 | (seq as u64) << 32;
+                        let h1 = w[reg::SCALE.offset / 4] as u64 | (navg as u64) << 32;
+                        let mut pkt = vec![h0, h1];
+                        let word = |j: usize| -> u64 { if j == tone_bin * n as usize / 4096 { (tone * navg as u64) >> rs } else { (2 * navg as u64) >> rs } };
+                        for b in 0..n as usize / 2 {
+                            pkt.push(word(2 * b) | word(2 * b + 1) << 32);
+                        }
+                        let (id, dest) = m.pending.pop_front().expect("a transfer queued");
+                        let off = (dest - m.ring_phys) as usize;
+                        for (i, x) in pkt.iter().enumerate() {
+                            m.ring.write64(off + 8 * i, *x);
+                        }
+                        m.done |= 1 << id;
+                    }
+                }
+                _ => {}
+            }
+        }));
+        regs.poke(reg::CORE.id_offset, reg::CORE.id_value);
+        regs.poke(reg::CORE.version_offset, 0x0001_0100);
+        regs.poke(reg::INFO.offset, 12 | 1 << 5 | 9 << 8);
+        let s3 = st.clone();
+        let dmac = Arc::new(MockRegs::with_hook(0x1000, move |w, op| {
+            let mut m = s3.lock().unwrap();
+            match op {
+                MockOp::Write(dr::CONTROL, v) if v & 1 == 0 => m.pending.clear(),
+                MockOp::Write(dr::TRANSFER_SUBMIT, v) if v & 1 != 0 => {
+                    assert!(m.pending.len() < 2, "submitted to a full queue");
+                    let id = m.next_id;
+                    m.pending.push_back((id, w[dr::DEST_ADDRESS / 4]));
+                    m.done &= !(1 << id);
+                    m.next_id = (id + 1) % 4;
+                    w[dr::TRANSFER_SUBMIT / 4] = 0;
+                }
+                MockOp::Read(dr::TRANSFER_ID, _) => w[dr::TRANSFER_ID / 4] = m.next_id,
+                MockOp::Read(dr::TRANSFER_SUBMIT, _) => w[dr::TRANSFER_SUBMIT / 4] = (m.pending.len() >= 2) as u32,
+                MockOp::Read(dr::TRANSFER_DONE, _) => w[dr::TRANSFER_DONE / 4] = m.done,
+                _ => {}
+            }
+        }));
+        dmac.poke(dr::IDENTIFICATION, dr::IDENT);
+        (regs, dmac, ring, st)
+    }
+
+    #[test]
+    fn pl_fft_result_dma() {
+        let (regs, dmac, ring, st) = dma_core(2148);
+        let mut f = PlFft::with_dma(regs.clone(), Some((dmac.clone(), ring.clone(), 0x3F00_0000)), None).unwrap();
+        assert_eq!(PlFft::readout(&f), ReadoutKind::Dma);
+        assert_eq!(SpectrumSource::lengths(&f), &[512, 1024, 2048, 4096]);
+        for n in [4096u32, 1024, 512, 2048, 4096] {
+            let fr = f.frame(&Job { input: Input::Rx(0), fs: 12e6, centre_hz: 1e9, navg: 8, n }).unwrap();
+            assert_eq!(fr.navg, 8);
+            assert!((fr.bin_hz - 12e6 / n as f64).abs() < 1e-9);
+            let db = fr.power.into_db();
+            assert_eq!(db.len(), n as usize);
+            let k = 2148 * n as usize / 4096;
+            // a -20 dBFS tone gives the same word at every N (the default
+            // schedule shifts log2(4096 / N) bits less): -20 dB at every N
+            assert!((db[k] + 20.0).abs() < 0.1, "N {n}: {}", db[k]);
+            // both transfers queued again
+            assert_eq!(st.lock().unwrap().pending.len(), 2, "N {n}");
+            assert_eq!(f.dma_stats().unwrap().2, 2);
+        }
+        // CTRL.LEN follows N, no AXI-Lite RESULT reads
+        assert_eq!(reg::ctrl::LEN.get(regs.peek(reg::CTRL.offset)), reg::ctrl::len::N4096);
+        let lite = |o: &MockOp| matches!(o, MockOp::Read(a, _) if (reg::RESULT.offset..reg::RESULT.offset + 0x4000).contains(a));
+        assert!(!regs.log().iter().any(lite), "no RESULT reads with the DMA");
+        // a stale packet ahead of the new one is skipped
+        st.lock().unwrap().stale = true;
+        let fr = f.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: 739.75e6, navg: 2, n: 1024 }).unwrap();
+        assert_eq!((fr.source_id, fr.power.len()), (0x14, 1024));
+        assert_eq!(f.dma_stats().unwrap().0, 1);
+        // idle: the DMA stops; the next frame starts it again
+        f.idle();
+        assert!(st.lock().unwrap().pending.is_empty());
+        f.frame(&Job { input: Input::Rx(0), fs: 12e6, centre_hz: 1e9, navg: 1, n: 4096 }).unwrap();
+        assert_eq!(st.lock().unwrap().pending.len(), 2);
+        // a 1.0 core: AXI-Lite and 4096 only, even with the DMA maps
+        regs.poke(reg::CORE.version_offset, 0x0001_0000);
+        let f = PlFft::with_dma(regs.clone(), Some((dmac, ring, 0x3F00_0000)), None).unwrap();
+        assert_eq!(PlFft::readout(&f), ReadoutKind::AxiLite);
+        assert_eq!(SpectrumSource::lengths(&f), &[4096]);
+        assert_eq!(fit_len(1024, SpectrumSource::lengths(&f)), 4096);
+        assert_eq!(fit_len(1000, &crate::config::FFT_LENS), 512);
+        assert_eq!(fit_len(3000, &crate::config::FFT_LENS), 2048);
     }
 
     #[test]
@@ -858,7 +1291,7 @@ mod tests {
         let plan = Plan::new(12e6).unwrap();
         hw.program(OVERVIEW_CH, &plan.overview, 1, plutosat_dsp::nbiq::finc_for(739.75e6 - 744.5e6, 12e6));
         let mut s = SimFft::new(Some(fake.clone()));
-        let fr = s.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: fake.centre(4), navg: 2 }).unwrap();
+        let fr = s.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: fake.centre(4), navg: 2, n: 4096 }).unwrap();
         let db = fr.power.into_db();
         let (k, peak) = db.iter().enumerate().fold((0, f32::MIN), |a, (k, &v)| if v > a.1 { (k, v) } else { a });
         let f = fake.centre(4) + (k as f64 - 2048.0) * 600e3 / 4096.0;

@@ -238,25 +238,40 @@ included) goes to the destination while the slot runs and is locked.
 {
   "source": "rx0",          // the wideband view: "rx0" (the AD9363 channel 0 at 12 MS/s)
   "fps": 30,                // target frames per second, 1..60
+  "fft_len": 4096,          // transform length N of the wideband view: 512, 1024, 2048, 4096 (FFT core >= 1.1)
   "navg": 23,               // read-only: spectra averaged per frame now (fps and the FFT time-sharing decide it)
-  "bins": 4096,             // read-only
+  "bins": 4096,             // read-only: the N in use (a 1.0 core: always 4096)
   "bin_hz": 2929.6875,      // read-only
   "centre_hz": 744500000,   // read-only: the RX LO
   "kind": "pl",             // read-only: "pl" or "sim"
   "sources": [              // read-only: every source the FFT serves now
-    {"name": "wide", "stream": "spectrum", "id": 0, "centre_hz": 744500000, "fs": 12000000, "bin_hz": 2929.6875,
+    {"name": "wide", "stream": "spectrum", "id": 0, "centre_hz": 744500000, "fs": 12000000, "bins": 4096, "bin_hz": 2929.6875,
      "fps_target": 30, "fps_sched": 30, "fps": 30.0, "navg": 23, "load": 0.69},
-    {"name": "nb", "stream": "nb.spectrum", "id": 20, "centre_hz": 739750000, "fs": 600000, "bin_hz": 146.484375,
+    {"name": "nb", "stream": "nb.spectrum", "id": 20, "centre_hz": 739750000, "fs": 600000, "bins": 4096, "bin_hz": 146.484375,
      "fps_target": 30, "fps_sched": 30, "fps": 30.0, "navg": 1, "load": 0.26}
   ],
   "fft_load": 0.95,         // fraction of the FFT time in use
   "overhead_ms": 1.19,      // per frame beyond the averaging (registers, result readout)
-  "readout_ms": 0.87,       // reading the 4096 result words (AXI-Lite)
-  "cpu_pct": 9.8            // the spectrum thread, % of one A9 core
+  "readout_ms": 0.23,       // reading the N result words (DMA ring or AXI-Lite)
+  "cpu_pct": 5.1,           // the spectrum thread, % of one A9 core
+  "readout": "dma",         // "dma" (FFT core >= 1.1: the result stream) or "axi-lite"; null: simulated
+  "fft_lens": [512, 1024, 2048, 4096]   // lengths the FFT computes ([4096] on a 1.0 core)
 }
 ```
 
-`PUT` takes `source` and `fps`.
+`PUT` takes `source`, `fps` and `fft_len`. The narrowband overview's
+length is `nb.fft_len` (section 6.1). A shorter N gives coarser bins
+(`bin_hz` = fs / N) and, for the same FFT time, a larger NAVG; the spectrum
+messages carry their bin count (section 3.4), clients must not assume
+4096.
+
+**Readout.** With FFT core >= 1.1 (and `spectrum.dma`, default true, in
+the config file) the core streams each result (16-byte header + 4 N
+bytes) through its axi_dmac into a DDR ring; the daemon keeps two
+transfers queued, starts one average per frame (CMD.START) and takes the
+packet whose SEQ follows the AVGS it read before the start (older packets
+are skipped). Older cores, or a device tree without the `dmac` / `ring`
+maps, use the AXI-Lite RESULT window (N reads per frame).
 
 **Time-sharing.** The one PL FFT serves the wideband view (`spectrum`) and
 the narrowband overview (`nb.spectrum`, section 6), each only while
@@ -829,12 +844,15 @@ dest = "239.255.10.1:1234"
 [spectrum]
 source = "rx0"
 fps = 30
+fft_len = 4096                # wideband transform length: 512, 1024, 2048, 4096 (FFT core >= 1.1)
+dma = true                    # results through the FFT's DMA (core >= 1.1); false: AXI-Lite
 
 [nb]                          # narrowband receive (section 6)
 enabled = true
 source = "rx1"                # AD9363 channel of the narrowband polarisation
 centre_hz = 739750000         # overview centre (IF; admin: PUT /api/nb)
 fps = 30                      # overview waterfall
+fft_len = 4096                # overview transform length: 512, 1024, 2048, 4096 (FFT core >= 1.1)
 zoom_fps = 11.7               # a user's zoom (4096 points of 48 kHz; above 11.7 the frames overlap)
 user_channels = 4             # 1..4 (the rest is left for background decoders)
 audio_block_ms = 30
@@ -1029,7 +1047,8 @@ demodulation, zooms; per session its share.)
 `PUT /api/nb` (admin): `centre_hz` (the overview stays within LO +-
 5.7 MHz, else `400`), `source` (`"rx0"` / `"rx1"`: all narrowband
 channels restart on the new input, the sessions keep running with a gap),
-`fps`, `zoom_fps`, `smeter_cal_db` (1.2). Returns the object above; every client gets `nb.config`.
+`fps`, `fft_len` (the overview's N, 512..4096: `bins` / `bin_hz` follow;
+1.3), `zoom_fps`, `smeter_cal_db` (1.2). Returns the object above; every client gets `nb.config`.
 
 `GET /api/nb/sessions` (user): all sessions (everyone may see where the
 others listen). `POST /api/nb/sessions` (user):

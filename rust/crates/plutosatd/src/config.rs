@@ -369,12 +369,28 @@ pub struct SlotCfg {
 pub struct SpectrumCfg {
     pub source: String,
     pub fps: f64,
+    /// Transform length of the wideband view: 512, 1024, 2048 or 4096 (FFT
+    /// core >= 1.1; a 1.0 core does 4096 only).
+    pub fft_len: u32,
+    /// Read the results through the FFT's result DMA when the core (>= 1.1)
+    /// and the device tree have it (file only; false: AXI-Lite).
+    pub dma: bool,
 }
 
 impl Default for SpectrumCfg {
     fn default() -> Self {
-        SpectrumCfg { source: "rx0".into(), fps: 30.0 }
+        SpectrumCfg { source: "rx0".into(), fps: 30.0, fft_len: 4096, dma: true }
     }
+}
+
+/// Transform lengths of the PL FFT (core >= 1.1).
+pub const FFT_LENS: [u32; 4] = [512, 1024, 2048, 4096];
+
+fn check_fft_len(n: u32) -> Result<(), String> {
+    if !FFT_LENS.contains(&n) {
+        return Err(format!("fft_len {n}: 512, 1024, 2048 or 4096"));
+    }
+    Ok(())
 }
 
 impl SpectrumCfg {
@@ -385,7 +401,7 @@ impl SpectrumCfg {
         if !(1.0..=60.0).contains(&self.fps) {
             return Err(format!("fps {} outside 1..60", self.fps));
         }
-        Ok(())
+        check_fft_len(self.fft_len)
     }
 }
 
@@ -401,6 +417,8 @@ pub struct NbCfg {
     pub centre_hz: f64,
     /// Target frame rate of the overview waterfall.
     pub fps: f64,
+    /// Transform length of the overview (512..4096, see SpectrumCfg::fft_len).
+    pub fft_len: u32,
     /// Frame rate of a user's zoom (4096 points of the 48 kHz channel,
     /// computed on the ARM; above 11.7 the frames overlap).
     pub zoom_fps: f64,
@@ -429,6 +447,7 @@ impl Default for NbCfg {
             source: "rx1".into(),
             centre_hz: 739.75e6,
             fps: 30.0,
+            fft_len: 4096,
             zoom_fps: 11.7,
             user_channels: 4,
             audio_block_ms: 30.0,
@@ -473,6 +492,7 @@ impl NbCfg {
         if !(0.5..=23.5).contains(&self.zoom_fps) {
             return Err(format!("zoom_fps {} outside 0.5..23.5", self.zoom_fps));
         }
+        check_fft_len(self.fft_len)?;
         if !(1..=4).contains(&self.user_channels) {
             return Err(format!("user_channels {} outside 1..4", self.user_channels));
         }
