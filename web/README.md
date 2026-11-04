@@ -8,31 +8,41 @@ WebSocket `/ws`.
 
 UI framework: [HamUI](https://github.com/M0PZH/HamUI) (spectrum, waterfall,
 channel strip, constellation, MER meter, lock steps, the video panel, forms,
-dark theme), its `hamui/media` entry (A/V sync, audio playout ring buffer,
+dark theme), its `hamui/media` entry (A/V sync, the streamed audio player,
 PTS helpers) and [HamUI-Dashboard](https://github.com/M0PZH/HamUI-Dashboard)
 (the card layout: users can rearrange, resize, add and remove cards; the
 layout is kept per browser, separately for wide and narrow screens).
 
 ### What comes from HamUI
 
-Pinned in `package.json`: HamUI `6f8f1c9`, HamUI-Dashboard `4ac253a`.
+Pinned in `package.json`: HamUI `cfe9232`, HamUI-Dashboard `4ac253a`.
 The video panel and the media core started in this front end and moved to
-HamUI at `6f8f1c9`; they are no longer copied here.
+HamUI at `6f8f1c9`; `cfe9232` added what this front end still lacked
+(arrival times for `AudioStreamPlayer`, `setAudioAvailable`,
+`statsPosition`, `analyserLevel`, the split stylesheet). Nothing is copied
+here.
 
-* `VideoPanel` (`hamui`, styles in `hamui/css`): the video card's canvas,
-  title, message and stats overlays, the "Turn sound on" chip, and the
-  control bar with mute, volume, level meter, Stats and full screen (keys M
-  and F). Used with `aspect: 'fill'`; the card listens to `ham:volume` and
-  `ham:unmute`.
-* `hamui/media`: `SyncCore` (timelines, resync rules), `AudioClock`,
-  `ArrivalClock`, `JitterEstimator`, `audioTarget`, `VideoQueue`,
-  `backlogPolicy`, the PTS helpers, and the AudioWorklet processor
-  (`loadWorklet`, `PROCESSOR_NAME`; it runs `AudioRing` and `FillController`).
-  Their unit tests live in HamUI (`npm test` there).
-* Not used: `AudioStreamPlayer`. It measures the arrival jitter when decoded
-  PCM is pushed; `player.js` measures it when the encoded frame arrives
-  (before the decoder and before audio is held for a key frame), so it keeps
-  its own small audio output built from the parts above.
+* `VideoPanel` (`hamui`): the video card's canvas, title, message and stats
+  overlays, the "Turn sound on" chip, and the control bar with mute, volume,
+  level meter, Stats and full screen (keys M and F). Used with
+  `aspect: 'fill'` and `statsPosition: 'bottom-right'` (at the top the stats
+  cover the title in narrow cards); `setAudioAvailable(false, reason)`
+  disables mute and volume when the stream has no playable sound. The card
+  listens to `ham:volume` and `ham:unmute`.
+* `hamui/media`:
+  * `AudioStreamPlayer`: the audio output and the A/V master clock
+    (`position()`): AudioWorklet ring buffer, drift control, jitter-adaptive
+    target, gain, the level meter (`level()`, HamUI's `analyserLevel`). The
+    player notes each encoded audio frame's arrival with `noteArrival()` and
+    pushes the decoded PCM with `arrival: false` (see "How playback works").
+  * `SyncCore` (timelines, resync rules), `ArrivalClock`, `VideoQueue`,
+    `backlogPolicy`, the PTS helpers.
+  * Their unit tests live in HamUI (`npm test` there); `test/unit` here pins
+    the parts of the `AudioStreamPlayer` contract the player relies on.
+* Styles: `hamui/css` is aliased (`vite.config.js`) to HamUI's
+  `src/css/hamui-core.css` (its `hamui/css/core`, without the VideoPanel and
+  DecodeList styles), and `hamui/css/video` to `src/css/ham/video.css`. The
+  DecodeList styles are not shipped.
 * `bandplans.qo100Wideband` (the alias for the newest plan, currently
   `qo100Wideband2021v3`) for the channel strip.
 
@@ -69,7 +79,7 @@ checkouts instead of the pinned git dependencies.
 ## Build
 
 ```sh
-npm run build        # -> dist/ (about 165 kB JS / 56 kB gzipped, 52 kB CSS / 10 kB gzipped; no web fonts, no CDN)
+npm run build        # -> dist/ (about 168 kB JS / 57 kB gzipped, 50 kB CSS / 10 kB gzipped; no web fonts, no CDN)
 ```
 
 Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
@@ -79,8 +89,8 @@ Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
 
 ```sh
 npm test             # unit tests (node:test): binary frames, sequence gaps, reconnect, server clock,
-                     # frequency helpers, the hamui/media imports (A/V sync and the audio clock
-                     # control are tested in HamUI)
+                     # frequency helpers, the hamui/media imports and the AudioStreamPlayer contract
+                     # the player uses (A/V sync and the audio clock control are tested in HamUI)
 npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
 npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
@@ -92,11 +102,12 @@ passwords `user` / `admin`, serving `dist/`), drives headless Chromium
 `~/.cache/ms-playwright`, run `npx playwright-core install chromium` if there
 is none) through login, tuning (settings form and a click on the spectrum),
 lock, sound on (the panel's chip), decoded video, audio clock and A/V offset,
-level meter, mute / unmute, the resync at the discontinuity when the
+level meter, mute / unmute, the stats overlay position, the resync at the discontinuity when the
 simulated TS file loops, admin login, and the phone and
 tablet layouts, and saves screenshots. Headless Chromium has no H.264, H.265
 or AAC decoders: use the AV1 + Opus file for the decode checks; with the other
-files the test checks that the page explains the missing codec.
+files the test checks that the page explains the missing codec and disables
+mute and volume (with the reason as their tooltip) for the undecodable audio.
 `--url http://host:port` runs against an already running daemon instead.
 
 ### Simulated daemon
@@ -135,8 +146,8 @@ src/api/
   socket.js              /ws: reconnect with backoff, resubscribe, ping, sequence gaps
   frames.js              binary message parser (api.md 3.4)
 src/media/
-  player.js              one Player per slot: VideoDecoder, AudioDecoder, the AudioWorklet output
-                         (hamui/media), canvas, stats
+  player.js              one Player per slot: VideoDecoder, AudioDecoder, the audio output
+                         (hamui/media AudioStreamPlayer), canvas, stats
   codecs.js              codec ids, codec strings from SPS / sequence headers, ADTS, MPEG audio, Opus
 src/ui/
   app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
@@ -151,13 +162,14 @@ tools/                   make-test-ts.mjs, ws-probe.mjs
 ## How playback works
 
 One `Player` per receive slot owns both decoders and one clock. The sync
-rules, the clocks and the worklet's ring buffer are HamUI's `hamui/media`
-classes; `player.js` wires them to WebCodecs and the daemon's messages.
+rules, the clocks and the audio output (`AudioStreamPlayer`) are HamUI's
+`hamui/media` classes; `player.js` wires them to WebCodecs and the daemon's
+messages.
 
-* **Audio is the master clock.** Decoded audio goes to an AudioWorklet that
-  reads it from a queue of PTS-stamped buffers through a linear-interpolation
-  resampler. The playback position (the PTS of the sample being played,
-  reported with the AudioContext time and mapped through
+* **Audio is the master clock.** Decoded audio goes to `AudioStreamPlayer`,
+  whose AudioWorklet reads it from a queue of PTS-stamped buffers through a
+  linear-interpolation resampler. Its `position()` (the PTS of the sample
+  being played, reported with the AudioContext time and mapped through
   `getOutputTimestamp()`, so the output latency is included) is the clock.
 * **Drift and jitter.** A slow PI controller on the buffer fill sets the
   resampling ratio (within ±0.5 %), so a transmitter clock some hundred ppm
@@ -166,7 +178,10 @@ classes; `player.js` wires them to WebCodecs and the daemon's messages.
   (a burst after a stall) it drops the oldest audio back to the target in one
   step. The target is the user's setting (default 120 ms, 40-500 ms in the
   video card's options), raised automatically to cover the measured arrival
-  jitter of the last 10 s.
+  jitter of the last 10 s. The jitter is measured on the encoded audio frame
+  when it arrives (`noteArrival()`), not when the decoder delivers PCM or
+  when audio held for a key frame is released (pushed with `arrival: false`):
+  those would read as bursts.
 * **Sound** starts only from a click or tap (the panel's "Turn sound on"
   chip, or unmuting in its control bar). Mute and volume only set the output
   gain: a muted stream keeps the audio clock.
