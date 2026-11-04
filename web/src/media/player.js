@@ -1,17 +1,26 @@
 // DATV player for one receive slot: WebCodecs VideoDecoder and AudioDecoder,
-// an AudioWorklet playout buffer (audio-core.js) as the master clock, and a
-// canvas. Sync rules: sync.js. Feed it the parsed binary messages of
-// rxN.video / rxN.audio and the rx.media JSON.
+// an AudioWorklet playout buffer as the master clock, and a canvas. The sync
+// rules, the clocks, the worklet's ring buffer and the PTS helpers come from
+// hamui/media (they started here); this file is the glue: decoders, codec
+// configuration, the decode lead, stats. Feed it the parsed binary messages
+// of rxN.video / rxN.audio and the rx.media JSON.
 //
 //   const p = new Player(canvas, { serverClock });
 //   p.setMedia(msg);  p.video(frame);  p.audio(frame);
 //   await p.enableAudio();   // from a user gesture (autoplay rules)
-//   p.stats();  p.destroy();
-import { SyncCore, AudioClock, ArrivalClock, VideoQueue, JitterEstimator, backlogPolicy, audioTarget as adaptiveTarget } from './sync.js';
-import { ticksToUs, usToTicks, PTS_HZ } from './pts.js';
+//   p.setVolume(gain);  p.level();  p.stats();  p.destroy();
+//
+// The audio output is built from hamui/media's lower-level parts (loadWorklet,
+// AudioClock, JitterEstimator, audioTarget) rather than AudioStreamPlayer:
+// AudioStreamPlayer measures the arrival jitter when decoded PCM is pushed,
+// and this player measures it when the encoded frame arrives (before the
+// decoder, and before audio is held for the next key frame), which is what
+// the buffer target has to cover.
+import {
+  SyncCore, AudioClock, ArrivalClock, VideoQueue, JitterEstimator, backlogPolicy, audioTarget as adaptiveTarget,
+  ticksToUs, usToTicks, PTS_HZ, loadWorklet, PROCESSOR_NAME,
+} from 'hamui/media';
 import { CODEC, codecName, videoCodecString, GENERIC_VIDEO_CODEC, isDisposable, parseAdts, adtsToAsc, parseMpegAudio, AAC_RATES } from './codecs.js';
-import coreSource from './audio-core.js?raw';
-import workletSource from './audio-worklet.js?raw';
 
 const VIDEO_CODECS = new Set([CODEC.H264, CODEC.H265, CODEC.AV1]);
 const now = () => performance.now() / 1000;
@@ -69,7 +78,8 @@ export class Player extends EventTarget {
     this.media = null;
     this.vdec = null; this.vcfg = null; this.vState = 'idle'; this.vMsg = '';
     this.adec = null; this.acfg = null; this.aState = 'off'; this.aMsg = '';
-    this.audioCtx = null; this.node = null; this.gain = null; this.gen = 0;
+    this.audioCtx = null; this.node = null; this.gain = null; this.analyser = null; this.gen = 0;
+    this.gainValue = 1;                // volume x mute, applied when the output exists
     this.skipToKey = true;
     this.pendingVideo = [];            // encoded AUs waiting for their decode time
     this.feedSkipToKey = false;
@@ -198,12 +208,15 @@ export class Player extends EventTarget {
     const ctx = new AudioContext({ latencyHint: 'interactive' });
     this.audioCtx = ctx;
     ctx.resume();          // still inside the click: Safari only starts audio from a user gesture
-    const url = URL.createObjectURL(new Blob([coreSource, '\n', workletSource], { type: 'text/javascript' }));
-    try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    await loadWorklet(ctx);
     if (this.destroyed) return ctx.close();
-    this.node = new AudioWorkletNode(ctx, 'plutosat-audio', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { target: this.effTarget, gen: this.gen } });
+    this.node = new AudioWorkletNode(ctx, PROCESSOR_NAME, { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { target: this.effTarget, gen: this.gen } });
     this.gain = ctx.createGain();
+    this.gain.gain.value = this.gainValue;
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 1024;
     this.node.connect(this.gain).connect(ctx.destination);
+    this.node.connect(this.analyser);  // the level meter reads the signal before the volume
     this.node.port.onmessage = (e) => { if (e.data.gen === this.gen) { this.audioRep = e.data; this.audioClock.update(e.data); } };
     await ctx.resume();
     if (this.aState !== 'unsupported') this.aState = 'starting';
@@ -211,7 +224,19 @@ export class Player extends EventTarget {
   }
 
   get audioEnabled() { return !!this.audioCtx && this.audioCtx.state === 'running'; }
-  setVolume(v) { if (this.gain) this.gain.gain.value = v; }
+  /** Output gain 0..1 (VideoPanel's `ham:volume` gain: 0 when muted). The audio keeps running as the clock. */
+  setVolume(v) { this.gainValue = v; if (this.gain) this.gain.gain.value = v; }
+
+  /** Signal level for a meter: peak of the last ~20 ms on a -60..0 dBFS scale, as 0..1. */
+  level() {
+    const a = this.analyser;
+    if (!a || !this.audioEnabled) return 0;
+    if (!this._levelBuf) this._levelBuf = new Float32Array(a.fftSize);
+    a.getFloatTimeDomainData(this._levelBuf);
+    let peak = 0;
+    for (const v of this._levelBuf) { const x = Math.abs(v); if (x > peak) peak = x; }
+    return peak > 0 ? Math.max(0, Math.min(1, 1 + (20 * Math.log10(peak)) / 60)) : 0;
+  }
   /** The user's audio buffer target (40..500 ms): the minimum; arrival jitter can raise it. */
   setAudioTarget(sec) {
     this.audioTarget = Math.max(0.04, Math.min(0.5, sec));

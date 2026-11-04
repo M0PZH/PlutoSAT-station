@@ -14,7 +14,7 @@
     "e2e": "node test/e2e/e2e.mjs"
   },
   "dependencies": {
-    "hamui": "github:M0PZH/HamUI#b28aafacadb1f629bb91b6e4ebda790dc277532c",
+    "hamui": "github:M0PZH/HamUI#6f8f1c9b3f2468f76aa9b87e0256aeb6d5d5f7db",
     "hamui-dashboard": "github:M0PZH/HamUI-Dashboard#4ac253ae4ba6c3a90aee1707f3296d0761a91edc"
   },
   "devDependencies": {

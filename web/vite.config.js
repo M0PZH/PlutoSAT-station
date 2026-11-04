@@ -11,7 +11,7 @@ import { resolve } from 'node:path';
 const dir = (env, pkg) => (process.env[env] ? resolve(process.env[env]) : resolve(__dirname, 'node_modules', pkg));
 const hamui = dir('HAMUI_DIR', 'hamui');
 const dashboard = dir('HAMUI_DASHBOARD_DIR', 'hamui-dashboard');
-for (const [p, f] of [[hamui, 'src/js/index.js'], [dashboard, 'src/index.js']]) {
+for (const [p, f] of [[hamui, 'src/js/index.js'], [hamui, 'src/js/media/index.js'], [dashboard, 'src/index.js']]) {
   if (!existsSync(resolve(p, f))) console.warn(`missing ${resolve(p, f)}: run npm install`);
 }
 
@@ -23,6 +23,7 @@ export default defineConfig({
   resolve: {
     alias: [
       { find: /^hamui$/, replacement: resolve(hamui, 'src/js/index.js') },
+      { find: /^hamui\/media$/, replacement: resolve(hamui, 'src/js/media/index.js') },
       { find: /^hamui\/css$/, replacement: resolve(hamui, 'src/css/hamui.css') },
       { find: /^hamui-dashboard$/, replacement: resolve(dashboard, 'src/index.js') },
       { find: /^hamui-dashboard\/css$/, replacement: resolve(dashboard, 'src/css/dashboard.css') },
