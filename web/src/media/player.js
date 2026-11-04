@@ -93,6 +93,7 @@ export class Player extends EventTarget {
     this.ema = { avOffset: null, videoLatency: null, videoServerLatency: null, audioLatency: null, audioServerLatency: null, pcrLead: null };
     this.size = { w: 0, h: 0 };
     this.destroyed = false;
+    this.onDraw = null;                // (ctx2d, width, height) after each shown frame
     this._raf = requestAnimationFrame(() => this._render());
     this._onVis = () => { if (!document.hidden) this.skipToKey = true; };
     document.addEventListener('visibilitychange', this._onVis);
@@ -465,6 +466,8 @@ export class Player extends EventTarget {
     }
     this.ctx2d.drawImage(fr, 0, 0, w, h);
     fr.close();
+    // a reader of the shown picture (the TX preview reads the test pattern's clock code)
+    if (this.onDraw) { try { this.onDraw(this.ctx2d, w, h); } catch { /* the reader's problem */ } }
     const t = now();
     if (this.clockSource === 'audio') this._ema('avOffset', (show.ticks - pos) / 90);
     if (show.arrival != null) this._ema('videoLatency', (t - show.arrival) * 1000);

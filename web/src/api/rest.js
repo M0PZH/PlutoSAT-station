@@ -36,6 +36,12 @@ export async function request(method, path, body) {
   return data;
 }
 
+/** The plan query (api.md 7.2): sym_rate, modcod, pilots, rolloff, audio_bps, audio_codec. */
+export function planQuery(q) {
+  const p = Object.entries(q).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v))}`);
+  return p.length ? `?${p.join('&')}` : '';
+}
+
 export const api = {
   info: () => request('GET', '/api/info'),
   session: () => request('GET', '/api/session'),
@@ -53,6 +59,11 @@ export const api = {
   setSpectrum: (patch) => request('PUT', '/api/spectrum', patch),
   nb: () => request('GET', '/api/nb'),
   nbSessions: () => request('GET', '/api/nb/sessions'),
+  tx: (n) => request('GET', `/api/tx/${n}`),
+  setTx: (n, patch) => request('PUT', `/api/tx/${n}/config`, patch),
+  txOff: (n) => request('POST', `/api/tx/${n}/off`),
+  txPlan: (q = {}) => request('GET', `/api/tx/plan${planQuery(q)}`),
+  txPlanTable: (q = {}) => request('GET', `/api/tx/plan/table${planQuery(q)}`),
 };
 
 /**

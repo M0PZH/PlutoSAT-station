@@ -1,8 +1,9 @@
-// The station page: two views, each a HamUI-Dashboard ("DATV RX": the DATV
-// widgets; "Narrowband": the NB transponder and this browser's receiver),
-// and a toolbar for the view, the receive slot, connection state, login and
+// The station page: three views, each a HamUI-Dashboard ("DATV RX": the DATV
+// widgets; "Narrowband": the NB transponder and this browser's receiver;
+// "DATV TX", admins only: the transmitter), and a toolbar for the view, the
+// receive slot, connection state, the ON AIR indicator with Off, login and
 // settings. Entering the Narrowband view opens a receiver (nb.open), leaving
-// it closes it.
+// it closes it; the TX view connects the uplink (/ws/tx).
 import { Dashboard, defineWidget } from 'hamui-dashboard';
 import { Segmented, Modal, theme, toast } from 'hamui';
 import { Station } from '../station.js';
@@ -22,9 +23,16 @@ import nbReceiver from './widgets/nb-receiver.js';
 import nbZoom from './widgets/nb-zoom.js';
 import nbUsers from './widgets/nb-users.js';
 import nbDecodes from './widgets/nb-decodes.js';
+import txControl from './widgets/tx-control.js';
+import txSettings from './widgets/tx-settings.js';
+import txSource from './widgets/tx-source.js';
+import txStatus from './widgets/tx-status.js';
+import txPlan from './widgets/tx-plan.js';
+import txPreview from './widgets/tx-preview.js';
 import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
-for (const w of [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes]) defineWidget(w);
+for (const w of [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes,
+  txControl, txSettings, txSource, txStatus, txPlan, txPreview]) defineWidget(w);
 
 // Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first;
 // the FT8 / FT4 decodes have a card on desktops and open under the receiver's S-meter on phones.
@@ -43,7 +51,16 @@ const VIEWS = {
     wide: [['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nb-zoom', 'L'], ['nb-decodes', 'L'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
     narrow: [['nb-overview', 'M'], ['nb-receiver', 'L'], ['nb-zoom', 'M'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
   },
+  tx: {
+    label: 'DATV TX', subtitle: 'QO-100 DATV transmit', storage: 'plutosat-tx-layout', admin: true,
+    widgets: ['tx-control', 'tx-preview', 'tx-source', 'tx-settings', 'tx-status', 'tx-plan', 'events'],
+    wide: [['tx-control', 'L'], ['tx-preview', 'L'], ['tx-source', 'L'], ['tx-settings', 'L'], ['tx-status', 'L'], ['tx-plan', 'L'], ['events', 'M'], ['radio', 'M']],
+    narrow: [['tx-control', 'L'], ['tx-preview', 'L'], ['tx-source', 'L'], ['tx-settings', 'L'], ['tx-status', 'L'], ['tx-plan', 'L'], ['events', 'M']],
+  },
 };
+const viewsFor = (admin) => Object.entries(VIEWS).filter(([, v]) => admin || !v.admin);
+/** The view to show: the chosen one if it exists and the role may see it, else DATV RX. */
+const effectiveView = (view, admin) => (VIEWS[view] && (admin || !VIEWS[view].admin) ? view : 'datv');
 const narrowMq = matchMedia('(max-width: 600px)');
 
 export async function startApp(root, session) {
@@ -60,7 +77,32 @@ export async function startApp(root, session) {
 
   // ---------------------------------------------------------- toolbar
   const viewEl = el('div', { class: 'ham-seg ham-seg-sm ps-view' });
-  const viewSeg = new Segmented(viewEl, { label: 'View', items: Object.entries(VIEWS).map(([value, v]) => ({ value, label: v.label })), value: store.state.view });
+  let viewSeg = null;
+  // the TX view only for admins (the daemon refuses /ws/tx below admin anyway)
+  const makeViewSeg = () => {
+    viewSeg?.destroy();
+    viewEl.replaceChildren();
+    const admin = store.state.role === 'admin';
+    viewSeg = new Segmented(viewEl, { label: 'View', items: viewsFor(admin).map(([value, v]) => ({ value, label: v.label })), value: effectiveView(store.state.view, admin) });
+    viewSeg.on('change', (e) => {
+      // the click is a user gesture: start the receiver's sound inside it (autoplay rules)
+      if (e.detail.value === 'nb') station.nb.startAudio().catch(() => {});
+      station.saveSettings({ view: e.detail.value });
+    });
+  };
+  makeViewSeg();
+  // ON AIR, everywhere (any view, any role); Off for admins
+  const onAir = el('span', { class: 'ps-onair', role: 'status', hidden: true });
+  const onAirOff = el('button', { class: 'ham-btn ham-btn-sm ham-btn-danger ps-onair-off', type: 'button', text: 'TX OFF', hidden: true,
+    onclick: () => station.tx.off().catch((err) => toast({ title: 'Off failed', body: err.message, tone: 'error' })) });
+  const updateOnAir = () => {
+    const st = store.state.tx0?.state ?? 'off';
+    onAir.hidden = st === 'off';
+    onAir.dataset.state = st;
+    onAir.textContent = st === 'on_air' ? 'ON AIR' : 'TX ARMED';
+    onAirOff.hidden = st === 'off' || store.state.role !== 'admin';
+    document.body.classList.toggle('ps-is-on-air', st === 'on_air');
+  };
   const slotEl = el('div', { class: 'ham-seg ham-seg-sm' });
   const slotSeg = new Segmented(slotEl, { label: 'Receive slot', items: [{ value: '0', label: 'RX 0' }, { value: '1', label: 'RX 1' }], value: String(store.state.slot) });
   const conn = el('span', { class: 'ham-badge ps-conn', role: 'status' }, [el('span', { class: 'ham-dot' }), el('span', { text: 'Connecting' })]);
@@ -78,11 +120,6 @@ export async function startApp(root, session) {
     }
   };
   slotSeg.on('change', (e) => station.saveSettings({ slot: +e.detail.value }));
-  viewSeg.on('change', (e) => {
-    // the click is a user gesture: start the receiver's sound inside it (autoplay rules)
-    if (e.detail.value === 'nb') station.nb.startAudio().catch(() => {});
-    station.saveSettings({ view: e.detail.value });
-  });
 
   let retryTimer = 0;
   const updateConn = () => {
@@ -127,7 +164,7 @@ export async function startApp(root, session) {
     dash?.destroy();
     const narrow = narrowMq.matches;
     const admin = store.state.role === 'admin';
-    const view = VIEWS[store.state.view] ? store.state.view : 'datv';
+    const view = effectiveView(store.state.view, admin);
     const v = VIEWS[view];
     dash = new Dashboard(dashEl, {
       store,
@@ -137,25 +174,27 @@ export async function startApp(root, session) {
       storage: `${v.storage}-${narrow ? 'narrow' : 'wide'}`,
       widgets: admin ? [...v.widgets, 'radio'] : v.widgets,
     });
-    dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry);
+    dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry, onAir, onAirOff);
     const right = el('div', { class: 'ps-toolbar-right' }, [roleBadge, loginBtn, settingsBtn, themeBtn]);
     dash.toolbar.querySelector('[data-act=add]').before(right);
     dash.el.classList.toggle('is-narrow', narrow);
     dash.el.dataset.view = view;
     // the narrowband receiver lives while its view is shown
     if (view === 'nb') station.nb.enter(); else station.nb.leave();
+    if (view === 'tx') station.tx.enter(); else station.tx.leave();
   };
   build();
   narrowMq.addEventListener('change', build);
-  store.watch(['view'], () => { viewSeg.select(store.state.view, { silent: true }); build(); });
+  store.watch(['view'], () => { viewSeg.select(effectiveView(store.state.view, store.state.role === 'admin'), { silent: true }); build(); });
   let role = store.state.role;
-  store.watch(['role'], () => { if (store.state.role !== role) { role = store.state.role; build(); } updateRole(); });
+  store.watch(['role'], () => { if (store.state.role !== role) { role = store.state.role; makeViewSeg(); build(); } updateRole(); updateOnAir(); });
+  store.watch(['tx0'], updateOnAir);
   // a slot change remounts the widgets on the other slot
   store.watch(['slot'], () => { slotSeg.select(String(store.state.slot), { silent: true }); dash.setLayout(dash.getLayout(), { save: false }); });
   store.watch(['rx0', 'rx1'], updateSlots);
   store.watch(['conn'], updateConn);
   store.watch(['session'], updateRole);
-  updateSlots(); updateConn(); updateRole();
+  updateSlots(); updateConn(); updateRole(); updateOnAir();
 
   // ---------------------------------------------------------- browser support
   probeSupport().then((sup) => {
