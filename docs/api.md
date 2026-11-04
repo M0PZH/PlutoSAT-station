@@ -168,7 +168,7 @@ it cannot be read. The daemon only reads it (it is set for tests, e.g.
 `plutosat selftest -L digital`, or by hand). `--sim` reports
 `"digital"`: the simulated TX core feeds the simulated receiver.
 
-`tx2_atten_db` (protocol 1.4): the attenuation of the AD9363's second TX
+`tx2_atten_db` (protocol 1.5): the attenuation of the AD9363's second TX
 output (`out_voltage1_hardwaregain`, negated), which the station does not
 use. With `radio.manage = true` the daemon sets it to the maximum,
 89.75 dB, at start, on a `PUT` that finds it lower, and every time it sets
@@ -2092,8 +2092,6 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
   * `/api/radio` and `tx.status` `loopback` (the AD9363 BIST loopback,
     read only: "off" / "digital" / "rx_to_tx"; `--sim`: "digital"; 2,
     7.5, 7.6); the web preview's Auto rx0 path follows it;
-  * `/api/radio` and `tx.status` `radio.tx2_atten_db`: a managed radio
-    keeps the unused TX2 output at 89.75 dB attenuation (2);
   * `tx.armed` summary `band_min_hz`, `band_max_hz`, `arm_timeout_s`
     (7.3); `tx.status` `arm_expires_in_s` (7.5);
   * the TX muxer keeps PAT / PMT within 0.5 s and the SDT within 2 s at
@@ -2122,6 +2120,8 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     a null-packet TS 1.05 s (was 2.5 s, up to 29 s), a switch of the
     transmitter's pilots 0.9 s (was 6.6 s).
 * v1.5 (2026-11-04), RX false locks. Additions only:
+  * `/api/radio` and `tx.status` `radio.tx2_atten_db`: a managed radio
+    keeps the unused TX2 output at 89.75 dB attenuation (2);
   * slot configuration `watchdog` (`enabled`, `frames`, `min_s`; 2,
     section 4): a fixed-MODCOD slot restarts the RX core when the frame
     sync is locked without a decoded frame or a PLS decode of the loaded
