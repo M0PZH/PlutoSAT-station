@@ -36,7 +36,7 @@ const SHOTS = args.shots ?? null;
 const RATES = args.rates ? String(args.rates).split(',').map(Number) : [];
 const QUICK = !!args.quick;          // skip the slow watchdog steps (arm timeout, time limit)
 const LATENCY_ONLY = !!args['latency-only'];   // only the --rates measurement (e.g. against the board: --url, --path loopback)
-const RX_PATH = args.path ?? 'auto';           // the preview's rx0 path for "Tune rx0 to TX"
+const RX_PATH = args.path ?? 'auto';           // the preview's rx0 path for "Tune rx0 to TX" (auto, loopback, cable, qo100)
 const MEASURE_S = +(args['measure-s'] ?? 0);   // extra seconds on air per rate (more samples)
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
@@ -224,8 +224,13 @@ try {
   await shot(a, 'desktop-tx-onair');
 
   // rx0 tuned to the transmission (the sim loops TX into RX; it reports the loopback as "digital")
-  check('preview: Auto follows the reported loopback', await waitFor(a, () => window.plutosat.state.txStatus?.loopback === 'digital'
-    && document.querySelector('select[name=rxpath] option[value=auto]')?.textContent === 'Auto (loopback)', null, 4000));
+  if (args.path) {
+    // a board (--url): the given path, e.g. cable for TX1 cabled to RX1 with the RX LO at the uplink
+    await a.selectOption('select[name=rxpath]', RX_PATH);
+  } else {
+    check('preview: Auto follows the reported loopback', await waitFor(a, () => window.plutosat.state.txStatus?.loopback === 'digital'
+      && document.querySelector('select[name=rxpath] option[value=auto]')?.textContent === 'Auto (loopback)', null, 4000));
+  }
   await a.click('.hd-card[data-type="tx-preview"] button:has-text("Tune rx0 to TX")');
   check('rx0 tuned to TX locks', await waitFor(a, () => window.plutosat.state.status0?.locked === true && window.plutosat.state.rx0?.config?.offset_hz === window.plutosat.state.tx0?.config?.offset_hz, null, 20000));
   check('downlink (rx0): video plays, clock read', await waitFor(a, () => (window.plutosat.state.txLatency?.downlink?.count ?? 0) > 20, null, 20000));

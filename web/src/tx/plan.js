@@ -348,10 +348,13 @@ export function armSecondsLeft(status, arm, now = performance.now()) {
 
 /**
  * rx0 settings that receive the own transmission: in --sim (and with the
- * AD9363 loopback) at the TX offset, else the QO-100 downlink
- * (uplink + 8089.5 MHz - LNB LO - RX LO).
+ * AD9363 loopback) at the TX offset; `cable` (TX cabled to RX through an
+ * attenuator, no conversion): the carrier (TX LO + offset) from the RX LO,
+ * with the LOs as read back (`txLoHz`, else freq - offset: equal LOs give
+ * the TX offset exactly, without the synthesizers' few-Hz rounding); else
+ * the QO-100 downlink (uplink + 8089.5 MHz - LNB LO - RX LO).
  */
-export function rxForTx(c, { hardware, rxLoHz = 0, lnbLo = 9750e6, loopback = hardware === 'sim' } = {}) {
-  const offset = loopback ? c.offset_hz : c.freq_hz + QO100_CONVERSION_HZ - lnbLo - rxLoHz;
-  return { loop: loopback, patch: { sym_rate: c.sym_rate, modcod: c.modcod, pilots: !!c.pilots, rolloff: c.rolloff, gold: c.gold ?? 0, offset_hz: Math.round(offset) } };
+export function rxForTx(c, { hardware, rxLoHz = 0, lnbLo = 9750e6, loopback = hardware === 'sim', cable = false, txLoHz = null } = {}) {
+  const offset = cable ? c.offset_hz + ((txLoHz ?? c.freq_hz - c.offset_hz) - rxLoHz) : loopback ? c.offset_hz : c.freq_hz + QO100_CONVERSION_HZ - lnbLo - rxLoHz;
+  return { loop: loopback && !cable, cable, patch: { sym_rate: c.sym_rate, modcod: c.modcod, pilots: !!c.pilots, rolloff: c.rolloff, gold: c.gold ?? 0, offset_hz: Math.round(offset) } };
 }

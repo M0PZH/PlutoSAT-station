@@ -245,7 +245,12 @@ REST emergency off from a second admin, who sees ON AIR like a user;
 take-over; page hidden; page closed; arm timeout; time limit), each
 shown in the controlling browser; the phone layout. `--rates` measures
 the latency per symbol rate (`--latency-only --url ... --path loopback`
-does only that, e.g. against the board through an SSH tunnel).
+does only that, e.g. against the board through an SSH tunnel). Against a
+board with TX1 cabled to RX1 through an attenuator, `--url ... --path
+cable` runs the whole test over RF (the daemon as the test expects:
+passwords `user` / `admin`, `callsign = "M0TEST"`, `arm_timeout_s = 15`,
+the default TX offset of 1 MHz, `radio.rx_lo_hz` at the TX LO, 2404.5
+MHz, and the loopback off).
 
 ### Simulated daemon
 
@@ -552,8 +557,11 @@ anyway).
   missing) in the same `Player` as the receive view; *Downlink (rx0)*
   plays rx0. *Tune rx0 to TX* sets rx0 to the transmission (rate, MODCOD,
   pilots, roll-off, Gold code) at the TX offset (*Loopback*: `--sim`, or
-  the AD9363 digital loopback) or at the QO-100 downlink (uplink + 8089.5
-  MHz − LNB LO − RX LO); *Auto* takes the loopback in `--sim` only.
+  the AD9363 digital loopback), at the uplink frequency (*Cable (RF)*: TX1
+  cabled to RX1 through an attenuator, uplink − RX LO; the RX LO moved to
+  the uplink band with `PUT /api/radio`) or at the QO-100 downlink (uplink
+  + 8089.5 MHz − LNB LO − RX LO); *Auto* takes the loopback as the daemon
+  reports it (`loopback`, protocol 1.4), else in `--sim` only.
 * **Status.** `tx.status` (5 Hz): PLFRAMEs (data, dummy, underruns,
   errors, in flight), TS capacity / out / useful / null, the media into the
   mux against the targets, the mux queue, the uplink counters and drops,
