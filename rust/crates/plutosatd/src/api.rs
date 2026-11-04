@@ -175,7 +175,7 @@ async fn radio_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): 
     let old = app.radio_cfg();
     let mut patch = body.clone();
     if let Some(o) = patch.as_object_mut() {
-        for ro in ["adc_rate_hz", "rssi_db", "rssi1_db", "managed"] {
+        for ro in ["adc_rate_hz", "rssi_db", "rssi1_db", "tx2_atten_db", "loopback", "managed"] {
             o.remove(ro);
         }
     }
