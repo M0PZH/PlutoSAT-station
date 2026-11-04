@@ -11,8 +11,14 @@
 //! Then the pilots change while locked: tx0 off, the other pilots, on air
 //! again; the time from on air to rx0 locked on the new pilots. Prints a
 //! table and the rx0 events of each run; leaves tx0 off. With
-//! `SCAN_FIXED=1` rx0 is set to the case instead (the acquisition alone);
-//! with `SCAN_NO_TX=1` tx0 stays off (another transmitter sends the case).
+//! `SCAN_FIXED=1` rx0 is set to the case instead (the acquisition alone;
+//! no pilots change then); with `SCAN_NO_TX=1` tx0 stays off (another
+//! transmitter sends the case).
+//! `SCAN_LIMIT` (s, default 30): the wait for a lock per trial;
+//! `SCAN_HOLD` (s, default 0): after each lock, watch the locked slot that
+//! long and count the receiver restarts (`counters.watchdog`) and lock
+//! losses on the good signal. Each trial also prints the restarts until the
+//! lock; a summary (median / mean / max per case) follows the table.
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -63,6 +69,10 @@ struct Seen {
     events: Vec<(Instant, String)>,
     status: Value,
     status_t: Option<Instant>,
+}
+
+fn watchdog(st: &Value) -> u64 {
+    st["counters"]["watchdog"].as_u64().unwrap_or(0)
 }
 
 fn case(s: &str) -> (String, bool) {
@@ -191,6 +201,9 @@ async fn main() {
     };
 
     let mut table = Vec::new();
+    let limit: f64 = std::env::var("SCAN_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(30.0);
+    let hold: f64 = std::env::var("SCAN_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let mut holds: Vec<(String, u64, u32)> = Vec::new();
     // SCAN_NO_TX=1: another transmitter (e.g. plutosat tx) sends the case
     let no_tx = std::env::var("SCAN_NO_TX").as_deref() == Ok("1");
     for c in &a[6..] {
@@ -220,18 +233,41 @@ async fn main() {
             let t0 = Instant::now();
             let (code, r) = http(&host, "POST", "/api/rx/0/start", t, None).await;
             assert_eq!(code, 200, "rx start: {r}");
-            let (f, d, l) = wait_lock(&seen, t0, &m, p, 30.0).await;
+            let (f, d, l) = wait_lock(&seen, t0, &m, p, limit).await;
+            let wd = watchdog(&seen.lock().unwrap().status);
             println!(
-                "{} trial {k}: found event {:?} s (daemon: {:?} s), locked status {:?} s; events: {}",
+                "{} trial {k}: found event {:?} s (daemon: {:?} s), locked status {:?} s, restarts {wd}; events: {}",
                 name(&m, p),
                 f.map(|x| (x * 1000.0).round() / 1000.0),
                 d,
                 l.map(|x| (x * 1000.0).round() / 1000.0),
                 events_since(&seen, t0)
             );
+            if hold > 0.0 && l.is_some() {
+                // the good signal, locked: restarts and lock losses
+                let th = Instant::now();
+                let (mut losses, mut was, mut last) = (0, true, wd);
+                while th.elapsed().as_secs_f64() < hold {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let s = seen.lock().unwrap();
+                    let lk = s.status["locked"] == true;
+                    if was && !lk {
+                        losses += 1;
+                    }
+                    was = lk;
+                    last = watchdog(&s.status);
+                }
+                println!("{} hold {k}: {hold} s locked: {} restarts, {losses} lock losses", name(&m, p), last - wd);
+                holds.push((name(&m, p), last - wd, losses));
+            }
             table.push((name(&m, p), "start".to_string(), f, l));
         }
-        if no_tx {
+        if no_tx || fixed {
+            // (a fixed MODCOD does not follow a pilots change)
+            if !no_tx {
+                let off_r = send(json!({"type": "tx.off"})).await;
+                assert_eq!(off_r["type"], "tx.ok", "{off_r}");
+            }
             http(&host, "POST", "/api/rx/0/stop", t, None).await;
             continue;
         }
@@ -263,5 +299,23 @@ async fn main() {
     for (c, run, d, l) in &table {
         let f = |x: &Option<f64>| x.map(|v| format!("{v:.2}")).unwrap_or("-".into());
         println!("| {c} | {run} | {} | {} |", f(d), f(l));
+    }
+    // per case: the starts' times to the locked status (a trial without a
+    // lock counts as the limit)
+    println!("\n| case | starts | median, s | mean, s | max, s | not locked |\n|---|---|---|---|---|---|");
+    let mut cases: Vec<&String> = table.iter().map(|x| &x.0).collect();
+    cases.dedup();
+    for c in cases {
+        let mut v: Vec<f64> = table.iter().filter(|x| &x.0 == c && x.1 == "start").map(|x| x.3.unwrap_or(limit)).collect();
+        let miss = table.iter().filter(|x| &x.0 == c && x.1 == "start" && x.3.is_none()).count();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = v.len();
+        let med = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
+        let mean = v.iter().sum::<f64>() / n as f64;
+        println!("| {c} | {n} | {med:.2} | {mean:.2} | {:.2} | {miss} |", v[n - 1]);
+    }
+    if !holds.is_empty() {
+        let (r, l): (u64, u32) = holds.iter().fold((0, 0), |a, h| (a.0 + h.1, a.1 + h.2));
+        println!("\nhold: {} x {hold} s locked: {r} restarts, {l} lock losses", holds.len());
     }
 }
