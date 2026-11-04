@@ -2,16 +2,23 @@
 //!
 //!   AD9363 channel 0 -> DDC -> demodulator -> LDPC/BCH -> axi_dmac (one
 //!   packet per BBFRAME) -> DMA buffer -> BBFRAME de-adaptation -> TS
+//!
+//! RX core 2.0 has two receive slots; this tool runs one (`--slot`, default
+//! 0) in its register bank (slot s at 0x100 s; the 1.x map for the slot)
+//! and owns the whole receiver: the LLR queue (LLRQ_BASE from UIO map3,
+//! LLRQ_CFG), the receiver's reset and the DMA. A 1.x core has slot 0.
 
 use crate::common::*;
 use plutosat_dsp::dvbs2::rx::{
-    status_line, AdcRate, BerMeter, FrameTracker, PacketHeader, PlsAction, PlsDetector, PlsRegs, PlsStatus, RxParams, RxSetup, RxStatus,
-    StatusRegs, FS_STATES, VERSION_PLS,
+    core_slots, llrq_cfg, status_line, AdcRate, BerMeter, FrameTracker, LlrqRegs, PacketHeader, PlsAction, PlsDetector, PlsRegs, PlsStatus,
+    RxParams, RxSetup, RxStatus, StatusRegs, FS_STATES, VERSION_PLS, VERSION_SLOTS,
 };
 use plutosat_dsp::modcod::Modcod;
 use plutosat_dsp::TS_LEN;
-use plutosat_hw::{stop, Ad9361, AxiDmac, CoreDev, DmaBuf, GainMode, RegIo, RxRing, UioMap};
+use plutosat_hw::{stop, Ad9361, AxiDmac, CoreDev, DmaBuf, GainMode, RegIo, RegIoExt, RxRing, UioMap};
 use plutosat_regs::dvbs2_rx as reg;
+use plutosat_regs::dvbs2_rx::slot as sl;
+use plutosat_regs::Reg;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 
@@ -98,6 +105,10 @@ pub struct RxArgs {
     /// default 32; 2H + 2 hypotheses x ~14 us must fit in a dummy frame)
     #[arg(long = "pls-grid")]
     pub pls_grid: Option<u32>,
+    /// receive slot 0 or 1 (slot 1 needs RX core 2.0, VERSION >= 0x0002_0000);
+    /// this tool runs one slot and owns the whole receiver
+    #[arg(long, default_value = "0", value_parser = clap::value_parser!(u32).range(0..2))]
+    pub slot: u32,
 }
 
 /// `-F`: a rate in Hz (k/M suffix allowed) or "auto".
@@ -154,12 +165,18 @@ pub fn setup_iio(s: &RxSetup, freq: Option<f64>, gain: Option<f64>) -> Res<()> {
 /// Called by [`Rx::run`] while idle, with the status once a second; false stops.
 pub type Tick<'a> = dyn FnMut(&Rx, Option<(&RxStatus, String)>) -> bool + 'a;
 
-/// The opened receiver.
+/// The opened receiver, running one slot.
 pub struct Rx {
     pub dev: CoreDev,
     pub setup: RxSetup,
     pub params: RxParams,
     ring: RxRing<UioMap, UioMap>,
+    /// The receive slot (its register bank).
+    pub slot: usize,
+    /// The core VERSION (slot 0's bank: 0x000 on 1.x and 2.0 alike).
+    pub version: u32,
+    /// Packets of another slot (none expected: only this one runs).
+    pub stray: u64,
 }
 
 /// Result of a run.
@@ -181,7 +198,15 @@ impl RxSummary {
 }
 
 impl Rx {
+    /// Open the receiver for slot 0.
     pub fn open(p: RxParams, s: RxSetup) -> Res<Rx> {
+        Self::open_slot(p, s, 0)
+    }
+
+    /// Open the receiver for receive slot `slot`. RX core 2.0: the LLR
+    /// queue's region (map3) is required; the queue is set up and the whole
+    /// receiver reset.
+    pub fn open_slot(p: RxParams, s: RxSetup, slot: usize) -> Res<Rx> {
         let dev = CoreDev::open(&reg::CORE)?;
         let dmac = dev.map("dmac")?;
         let bufmap = dev.map("buffer")?;
@@ -189,94 +214,136 @@ impl Rx {
             return fail(format!("DMA buffer too small ({})", bufmap.size()));
         }
         let phys = bufmap.phys();
+        let version = dev.regs.read32(sl::at(0, sl::VERSION));
+        let slots = core_slots(version);
+        if slots == 0 {
+            return fail(format!("dvbs2-rx core version {version:08x} is not supported (2.x at most)"));
+        }
+        if slot >= slots {
+            return fail(format!(
+                "slot {slot} needs a two-slot core (core version {version:08x} < {VERSION_SLOTS:08x}: old bitstream)"
+            ));
+        }
         // decimations with the CIC need core version >= 1.1 (DDC_CIC)
-        s.check_version(dev.version()).map_err(|e| CliError { code: 1, msg: e.0 })?;
+        s.check_version(version).map_err(|e| CliError { code: 1, msg: e.0 })?;
+        if slots == 2 {
+            // the LLR queue writes into its DDR region: only with the region
+            // reserved (LLRQ_BASE 0: the queue off, nothing decoded)
+            let q = dev.map_info("llrq").ok().filter(|q| q.size >= reg::LLRQ_BYTES as usize && q.addr % reg::LLRQ_BYTES as u64 == 0);
+            let Some(q) = q else {
+                return fail("the two-slot receiver: the device tree reserves no 2 MB LLR queue buffer (dvbs2-rx map3; deploy.sh --boot)");
+            };
+            dev.wr(reg::LLRQ_BASE, q.addr as u32);
+            let m = p.modcod;
+            dev.wr(reg::LLRQ_CFG, llrq_cfg(&[(m, p.pilots, s.sym_rate)]));
+            // the whole receiver stopped and reset (this process owns it)
+            dev.wr(reg::CTRL, reg::ctrl::RESET.val(1));
+            sleep_s(10e-6);
+        }
         let ring = RxRing::new(AxiDmac::new(dmac), DmaBuf::new(bufmap, phys), PKT_BYTES, NSLOTS)?;
-        Ok(Rx { dev, setup: s, params: p, ring })
+        Ok(Rx { dev, setup: s, params: p, ring, slot, version, stray: 0 })
     }
 
-    /// Load the configuration and start the core and the DMA.
+    fn v2(&self) -> bool {
+        self.version >= VERSION_SLOTS
+    }
+
+    /// The slot's register `r` (in its bank).
+    fn srd(&self, r: Reg) -> u32 {
+        self.dev.regs.rd_at(sl::ARRAY, self.slot, r)
+    }
+
+    fn swr(&self, r: Reg, v: u32) {
+        self.dev.regs.wr_at(sl::ARRAY, self.slot, r, v)
+    }
+
+    /// Load the configuration and start the slot and the DMA.
     pub fn start(&mut self) {
-        let (d, s) = (&self.dev, &self.setup);
-        d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
+        let s = &self.setup;
+        let version = self.version;
+        self.swr(sl::CTRL, sl::ctrl::RESET.val(1));
         sleep_s(10e-6);
-        d.wr(reg::MODCOD, s.modcod_reg);
-        d.wr(reg::GOLD_XA, s.gold_xa);
-        d.wr(reg::GOLD_XB, s.gold_xb);
-        d.wr(reg::DDC_FINC, s.ddc_finc);
-        d.wr(reg::DDC_CFG, s.ddc_cfg);
-        if RxSetup::has_cic_register(d.version()) {
-            d.wr(reg::DDC_CIC, s.ddc_cic);
+        self.swr(sl::MODCOD, s.modcod_reg);
+        self.swr(sl::GOLD_XA, s.gold_xa);
+        self.swr(sl::GOLD_XB, s.gold_xb);
+        self.swr(sl::DDC_FINC, s.ddc_finc);
+        self.swr(sl::DDC_CFG, s.ddc_cfg);
+        if RxSetup::has_cic_register(version) {
+            self.swr(sl::DDC_CIC, s.ddc_cic);
         }
-        d.wr(reg::DDC_COEF_ADDR, 0);
+        self.swr(sl::DDC_COEF_ADDR, 0);
         for w in &s.ddc_words {
-            d.wr(reg::DDC_COEF_DATA, reg::ddc_coef_data::DATA.val(*w));
+            self.swr(sl::DDC_COEF_DATA, sl::ddc_coef_data::DATA.val(*w));
         }
-        d.wr(reg::RRC_COEF_ADDR, 0);
+        self.swr(sl::RRC_COEF_ADDR, 0);
         for w in &s.rrc_words {
-            d.wr(reg::RRC_COEF_DATA, reg::rrc_coef_data::DATA.val(*w));
+            self.swr(sl::RRC_COEF_DATA, sl::rrc_coef_data::DATA.val(*w));
         }
-        d.wr(reg::TIMING_GAINS, s.timing_gains);
-        d.wr(reg::FS_THRESH, s.fs_thresh);
-        d.wr(reg::PLL_KP, s.pll_kp);
-        d.wr(reg::PLL_KI, s.pll_ki);
-        d.wr(reg::LDPC_MAX_IT, s.ldpc_max_it);
-        if let (Some(v), true) = (s.pls_cfg, RxSetup::has_pls(d.version())) {
-            d.wr(reg::PLS_CFG, v);
+        self.swr(sl::TIMING_GAINS, s.timing_gains);
+        self.swr(sl::FS_THRESH, s.fs_thresh);
+        self.swr(sl::PLL_KP, s.pll_kp);
+        self.swr(sl::PLL_KI, s.pll_ki);
+        self.swr(sl::LDPC_MAX_IT, s.ldpc_max_it);
+        if let (Some(v), true) = (s.pls_cfg, RxSetup::has_pls(version)) {
+            self.swr(sl::PLS_CFG, v);
         }
         self.ring.dmac.start();
-        // soft reset again so the core starts with the new configuration
-        d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
+        // soft reset again so the slot starts with the new configuration
+        self.swr(sl::CTRL, sl::ctrl::RESET.val(1));
         sleep_s(10e-6);
-        d.wr(reg::CTRL, reg::ctrl::ENABLE.val(1));
+        self.swr(sl::CTRL, sl::ctrl::ENABLE.val(1));
     }
 
     pub fn status_regs(&self) -> StatusRegs {
-        let d = &self.dev;
+        let r = |x: Reg| self.srd(x);
         StatusRegs {
-            fs_state: d.rd(reg::FS_STATE),
-            fs_found: d.rd(reg::FS_FOUND),
-            fs_flywheel: d.rd(reg::FS_FLYWHEEL),
-            fs_lost: d.rd(reg::FS_LOST),
-            freq: d.rd(reg::FREQ),
-            amp: d.rd(reg::AMP),
-            energy: d.rd(reg::ENERGY),
-            agc_gain: d.rd(reg::AGC_GAIN),
-            frames: d.rd(reg::FRAMES),
-            ldpc_frames: d.rd(reg::LDPC_FRAMES),
-            ldpc_failed: d.rd(reg::LDPC_FAILED),
-            pkt_dropped: d.rd(reg::PKT_DROPPED),
-            carrier_acq: d.rd(reg::CARRIER_ACQ),
-            carrier_retype: d.rd(reg::CARRIER_RETYPE),
-            bch: d.rd(reg::BCH),
-            raw_err: d.rd(reg::RAW_ERR),
-            raw_bits: d.rd(reg::RAW_BITS),
-            bch_biterr: d.rd(reg::BCH_BITERR),
-            in_ovf: d.rd(reg::IN_OVERFLOWS),
-            ddc_dropped: d.rd(reg::DDC_DROPPED),
-            pls: RxSetup::has_pls(d.version()).then(|| PlsRegs {
-                last: d.rd(reg::PLS_LAST),
-                data: d.rd(reg::PLS_DATA),
-                freq: d.rd(reg::PLS_FREQ),
-                best: d.rd(reg::PLS_BEST),
-                second: d.rd(reg::PLS_SECOND),
-                diff: d.rd(reg::PLS_DIFF),
-                seen: d.rd(reg::PLS_SEEN),
-                skipped: d.rd(reg::PLS_SKIPPED),
+            fs_state: r(sl::FS_STATE),
+            fs_found: r(sl::FS_FOUND),
+            fs_flywheel: r(sl::FS_FLYWHEEL),
+            fs_lost: r(sl::FS_LOST),
+            freq: r(sl::FREQ),
+            amp: r(sl::AMP),
+            energy: r(sl::ENERGY),
+            agc_gain: r(sl::AGC_GAIN),
+            frames: r(sl::FRAMES),
+            ldpc_frames: r(sl::LDPC_FRAMES),
+            ldpc_failed: r(sl::LDPC_FAILED),
+            pkt_dropped: r(sl::PKT_DROPPED),
+            carrier_acq: r(sl::CARRIER_ACQ),
+            carrier_retype: r(sl::CARRIER_RETYPE),
+            bch: r(sl::BCH),
+            raw_err: r(sl::RAW_ERR),
+            raw_bits: r(sl::RAW_BITS),
+            bch_biterr: r(sl::BCH_BITERR),
+            in_ovf: r(sl::IN_OVERFLOWS),
+            ddc_dropped: r(sl::DDC_DROPPED),
+            pls: RxSetup::has_pls(self.version).then(|| PlsRegs {
+                last: r(sl::PLS_LAST),
+                data: r(sl::PLS_DATA),
+                freq: r(sl::PLS_FREQ),
+                best: r(sl::PLS_BEST),
+                second: r(sl::PLS_SECOND),
+                diff: r(sl::PLS_DIFF),
+                seen: r(sl::PLS_SEEN),
+                skipped: r(sl::PLS_SKIPPED),
+            }),
+            llrq: self.v2().then(|| LlrqRegs {
+                stat: self.dev.rd(reg::LLRQ_STAT),
+                dropped: r(sl::LLRQ_DROPPED),
+                axi_err: self.dev.rd(reg::LLRQ_AXI_ERR),
             }),
         }
     }
 
-    /// Configure the core to another MODCOD / pilots (MODCOD register, soft
-    /// reset; dvbs2-rx's configure()).
+    /// Configure the slot to another MODCOD / pilots (MODCOD register, the
+    /// slot's soft reset; dvbs2-rx's configure()).
     fn configure(&self, modcod: Modcod, pilots: bool) {
-        let d = &self.dev;
-        d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
+        self.swr(sl::CTRL, sl::ctrl::RESET.val(1));
         sleep_s(10e-6);
-        d.wr(reg::MODCOD, modcod.modcod() | (pilots as u32) << 8);
-        d.wr(reg::CTRL, reg::ctrl::RESET.val(1));
+        self.swr(sl::MODCOD, modcod.modcod() | (pilots as u32) << 8);
+        self.swr(sl::CTRL, sl::ctrl::RESET.val(1));
         sleep_s(10e-6);
-        d.wr(reg::CTRL, reg::ctrl::ENABLE.val(1));
+        self.swr(sl::CTRL, sl::ctrl::ENABLE.val(1));
     }
 
     /// `--detect` (dvbs2-rx's detect(), [`PlsDetector`]): start with -m/-p,
@@ -285,15 +352,14 @@ impl Rx {
     /// `count` equal decodes of the configured code; print it on stdout
     /// ("MODCOD name pilots short offset_hz"). Exit code 1 on a timeout.
     pub fn detect(&self, count: u32, timeout: f64) -> Res<()> {
-        let d = &self.dev;
         let (m0, p0) = (self.params.modcod, self.params.pilots);
         let t0 = now();
-        let mut det = PlsDetector::new(count, self.setup.sym_rate, timeout, m0, p0, d.rd(reg::PLS_DATA), 0.0);
+        let mut det = PlsDetector::new(count, self.setup.sym_rate, timeout, m0, p0, self.srd(sl::PLS_DATA), 0.0);
         let pil = |p: bool| if p { " pilots" } else { "" };
         eprintln!("plutosat rx: detecting ({count} equal PLS decodes, {timeout:.0} s), {m0}{}", pil(p0));
         let mut found = None;
         while !stop::stopped() {
-            let s = det.update(d.rd(reg::PLS_DATA), now() - t0);
+            let s = det.update(self.srd(sl::PLS_DATA), now() - t0);
             if let Some((c, n)) = s.decode {
                 eprintln!("PLS {}{}{} ({n})", c.name(), pil(c.pilots), if c.short { " short" } else { "" });
             }
@@ -306,7 +372,7 @@ impl Rx {
                 Some(PlsAction::Configure { modcod, pilots }) => {
                     eprintln!("plutosat rx: trying {modcod}{}", pil(pilots));
                     self.configure(modcod, pilots);
-                    if det.configured(d.rd(reg::PLS_DATA), now() - t0).is_some() {
+                    if det.configured(self.srd(sl::PLS_DATA), now() - t0).is_some() {
                         break;
                     }
                 }
@@ -322,9 +388,9 @@ impl Rx {
                     det.configurations(),
                     det.modcod(),
                     pil(det.pilots()),
-                    FS_STATES[(d.rd(reg::FS_STATE) & 3) as usize],
-                    d.rd(reg::PLS_LAST) >> 16,
-                    d.rd(reg::PLS_DATA) >> 16
+                    FS_STATES[(self.srd(sl::FS_STATE) & 3) as usize],
+                    self.srd(sl::PLS_LAST) >> 16,
+                    self.srd(sl::PLS_DATA) >> 16
                 ),
             });
         };
@@ -349,22 +415,22 @@ impl Rx {
     /// Constellation snapshot: write the captured symbols to `path` if a
     /// capture is complete, then arm again.
     pub fn snapshot(&self, path: &str, raw: bool) {
-        let d = &self.dev;
-        let st = d.rd(reg::SNAP_CTRL);
-        let (busy, done) = (reg::snap_ctrl::BUSY.get(st), reg::snap_ctrl::DONE.get(st));
+        let st = self.srd(sl::SNAP_CTRL);
+        let (busy, done) = (sl::snap_ctrl::BUSY.get(st), sl::snap_ctrl::DONE.get(st));
         if busy == 0 && done == 1 {
             if let Ok(mut f) = std::fs::File::create(path) {
-                d.wr(reg::SNAP_ADDR, 0);
+                self.swr(sl::SNAP_ADDR, 0);
                 let mut s = String::with_capacity(16 * reg::SNAP_SYMBOLS as usize);
                 for _ in 0..reg::SNAP_SYMBOLS {
-                    let v = d.rd(reg::SNAP_DATA);
-                    s += &format!("{} {}\n", reg::snap_data::I.get_signed(v), reg::snap_data::Q.get_signed(v));
+                    let v = self.srd(sl::SNAP_DATA);
+                    s += &format!("{} {}\n", sl::snap_data::I.get_signed(v), sl::snap_data::Q.get_signed(v));
                 }
                 let _ = f.write_all(s.as_bytes());
             }
         }
-        if reg::snap_ctrl::BUSY.get(d.rd(reg::SNAP_CTRL)) == 0 {
-            d.wr(reg::SNAP_CTRL, reg::snap_ctrl::ARM.val(1) | reg::snap_ctrl::SOURCE.val(raw as u32));
+        if sl::snap_ctrl::BUSY.get(self.srd(sl::SNAP_CTRL)) == 0 {
+            // (written to the slot's bank: captures this slot)
+            self.swr(sl::SNAP_CTRL, sl::snap_ctrl::ARM.val(1) | sl::snap_ctrl::SOURCE.val(raw as u32));
         }
     }
 
@@ -374,7 +440,7 @@ impl Rx {
     /// (Some) and returns false to stop.
     pub fn run(&mut self, sink: &mut dyn FnMut(&[u8]), tick: &mut Tick) -> Res<RxSummary> {
         let (modcod, pilots) = (self.params.modcod, self.params.pilots);
-        let mut t = FrameTracker::new(modcod);
+        let mut t = FrameTracker::new();
         let mut ber = BerMeter::default();
         let mut pkt = vec![0u8; PKT_BYTES];
         let mut out: Vec<u8> = Vec::with_capacity(7 * TS_LEN);
@@ -385,6 +451,11 @@ impl Rx {
                 // the buffer is uncached device memory: copy the packet out
                 // with aligned words (DmaBuf), then work on the copy
                 let h = PacketHeader::from_u64(self.ring.buf.read_u64(off));
+                if self.v2() && h.slot as usize != self.slot {
+                    self.stray += 1;
+                    self.ring.release()?;
+                    continue;
+                }
                 let n = h.copy_bytes();
                 self.ring.buf.copy_out(off, &mut pkt[..n]);
                 t.packet(&pkt[..n], |p| {
@@ -427,7 +498,10 @@ impl Rx {
     }
 
     pub fn stop(&self) {
-        self.dev.wr(reg::CTRL, 0);
+        self.swr(sl::CTRL, 0);
+        if self.v2() {
+            self.dev.wr(reg::CTRL, 0);
+        }
         self.ring.dmac.stop();
     }
 }
@@ -462,8 +536,8 @@ pub fn main(a: RxArgs) -> Res<()> {
         print!("{}", s.dump_coefs());
         return Ok(());
     }
-    let mut rx = Rx::open(p.clone(), s.clone())?;
-    let version = rx.dev.version();
+    let mut rx = Rx::open_slot(p.clone(), s.clone(), a.slot as usize)?;
+    let version = rx.version;
     if (a.detect || a.pls_grid.is_some()) && !RxSetup::has_pls(version) {
         return Err(CliError {
             code: 1,
@@ -497,6 +571,9 @@ pub fn main(a: RxArgs) -> Res<()> {
     };
     stop::install_handlers();
     stop::ignore_sigpipe();
+    if rx.v2() {
+        eprintln!("plutosat rx: slot {} of the two-slot receiver (core {version:08x})", rx.slot);
+    }
     eprintln!("plutosat rx: {}", banner(&p, &s));
     let mut sink = |b: &[u8]| match &out {
         Out::File(f) => {

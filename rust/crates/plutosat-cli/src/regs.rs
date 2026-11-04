@@ -46,6 +46,13 @@ fn show(r: &Reg, off: usize, v: u32) {
     println!();
 }
 
+/// A 1.x DVB-S2 receiver behind the 2.0 register map: one slot, the 1.x
+/// map at SLOT[0]'s offsets, an 8-bit address (0x1xx and 0x2xx alias it,
+/// so the shared bank and SLOT[1] are not there).
+fn rx_1x(core: &Core, d: &CoreDev) -> bool {
+    core.name == "dvbs2_rx" && d.regs.read32(0) < plutosat_dsp::dvbs2::rx::VERSION_SLOTS
+}
+
 pub fn main(a: RegsArgs) -> Res<()> {
     let root = SysRoot::default();
     let Some(cn) = a.core else {
@@ -61,13 +68,17 @@ pub fn main(a: RegsArgs) -> Res<()> {
     let core = find(&cn)?;
     let lock = if a.value.is_some() { LockMode::TryExclusive } else { LockMode::None };
     let d = CoreDev::open_in(&root, core, lock)?;
+    let one_slot = rx_1x(core, &d);
     match (a.reg, a.value) {
         (None, _) => {
-            for r in core.regs.iter().filter(|r| safe_to_read(r)) {
+            if one_slot {
+                println!("(RX core 1.x, version 0x{:08X}: slot 0 only, the 1.x map at SLOT[0])", d.regs.read32(0));
+            }
+            for r in core.regs.iter().filter(|r| safe_to_read(r) && !one_slot) {
                 show(r, r.offset, d.regs.read32(r.offset));
             }
             for arr in core.arrays {
-                for i in 0..arr.count {
+                for i in 0..if one_slot { 1 } else { arr.count } {
                     for r in arr.regs.iter().filter(|r| safe_to_read(r)) {
                         let off = arr.at(i, *r);
                         let mut rr = *r;
@@ -84,9 +95,15 @@ pub fn main(a: RegsArgs) -> Res<()> {
             }
         }
         (Some(rn), v) => {
-            let (off, r) = core
+            let (mut off, mut r) = core
                 .resolve(&rn)
                 .ok_or_else(|| CliError { code: 2, msg: format!("{}: no register {rn}", core.name) })?;
+            if one_slot && off >= 0x100 {
+                // 1.x: VERSION, ID, CTRL, SNAP_* ... are slot 0's (the 1.x map)
+                (off, r) = core
+                    .resolve(&format!("SLOT[0].{}", r.name))
+                    .ok_or_else(|| CliError { code: 2, msg: format!("{rn}: not in an RX core 1.x (slot 0 only, the 1.x map at SLOT[0])") })?;
+            }
             if let Some(v) = v {
                 if !r.access.writable() {
                     return usage(format!("{} is read-only", r.name));
