@@ -44,7 +44,7 @@ pub const CTRL_RESET: u32 = 1 << 1;
 /// [`fs_threshold`]`(0.2)`).
 pub const TIMING_KP: u32 = 1394;
 pub const TIMING_KI: u32 = 952;
-pub const PLL_KP: u32 = 113624;
+pub const PLL_KP: u32 = 227248;
 pub const PLL_KI: u32 = 77567;
 pub const FS_THRESH: u32 = 324444;
 
@@ -303,13 +303,17 @@ pub fn timing_gains(bw: f64) -> (u32, u32) {
 /// Symbol power target of the AGC (per axis RMS 4096).
 pub const P_TARGET: u32 = 1 << 25;
 
-/// PLL `(kp, ki)` words (`rxfixed.pll_gains`); 0.002 gives [`PLL_KP`],
-/// [`PLL_KI`].
+/// Multiplier on the PLL's proportional gain over the bandwidth design
+/// (`rxfixed.PLL_KP_MUL`): it keeps the pilots-off loop damped at low Es/N0.
+pub const PLL_KP_MUL: f64 = 2.0;
+
+/// PLL `(kp, ki)` words (`rxfixed.pll_gains`, kp times [`PLL_KP_MUL`]);
+/// 0.002 gives [`PLL_KP`], [`PLL_KI`].
 pub fn pll_gains(bw: f64) -> (u32, u32) {
     let (kp, ki) = loop_gains(bw, 1.0 / 2f64.sqrt());
     let unit = (P_TARGET as f64).sqrt() * 2f64.sqrt();
     let sc = 2f64.powi(32) / (2.0 * PI * unit);
-    (py_round(kp * sc * 2f64.powi(8)), py_round(ki * sc * 2f64.powi(16)))
+    (py_round(PLL_KP_MUL * kp * sc * 2f64.powi(8)), py_round(ki * sc * 2f64.powi(16)))
 }
 
 /// Frame sync threshold for a fraction of the noiseless peak
