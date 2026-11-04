@@ -12,8 +12,8 @@
 //! * `CORE`: a [`Core`] (UIO name, size, ID / version, maps, all registers),
 //! * `map::<NAME>`: UIO map indices,
 //! * one [`Reg`] constant per register (`dvbs2_rx::CTRL`) and a module of
-//!   its [`Field`]s (`dvbs2_rx::ctrl::ENABLE`), with a module of enum
-//!   values per field that has them (`dvbs2_rx::fs_state::state::LOCKED`),
+//!   its [`Field`]s (`dvbs2_rx::ctrl::SLOT_EN`), with a module of enum
+//!   values per field that has them (`dvbs2_rx::slot::fs_state::state::LOCKED`),
 //! * one module per register array (`nbiq::ch`, `dvbs2_rx::slot`) holding `ARRAY` (an
 //!   [`Array`]) and the element registers with offsets relative to the
 //!   element,

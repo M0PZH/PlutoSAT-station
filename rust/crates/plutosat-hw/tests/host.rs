@@ -30,8 +30,13 @@ fn page() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
-/// uio0 "other", uio3 "dvbs2-rx" with maps regs (1 page), dmac (1 page), buffer (4 pages)
+/// uio0 "other", uio3 "dvbs2-rx" with maps regs (1 page), dmac (1 page),
+/// buffer (4 pages), and with `llrq` map3 (a 2 MB region the PL uses)
 fn fake_tree(d: &Path) -> SysRoot {
+    fake_tree_maps(d, false)
+}
+
+fn fake_tree_maps(d: &Path, llrq: bool) -> SysRoot {
     let root = SysRoot { sys: d.join("sys"), dev: d.join("dev"), debugfs: d.join("debug") };
     w(&root.sys.join("class/uio/uio0/name"), "other\n");
     let u = root.sys.join("class/uio/uio3");
@@ -43,14 +48,22 @@ fn fake_tree(d: &Path) -> SysRoot {
         w(&u.join(format!("maps/map{k}/offset")), "0x0\n");
         w(&u.join(format!("maps/map{k}/name")), "dvbs2-rx@7c510000\n");
     }
+    if llrq {
+        w(&u.join("maps/map3/addr"), "0x3e800000\n");
+        w(&u.join("maps/map3/size"), "0x00200000\n");
+        w(&u.join("maps/map3/offset"), "0x0\n");
+        w(&u.join("maps/map3/name"), "dvbs2-llr-buffer\n");
+    }
     std::fs::create_dir_all(&root.dev).unwrap();
     // map k is at file offset k * page: 2 + 4 pages
     let f = std::fs::File::create(root.dev.join("uio3")).unwrap();
     f.set_len((6 * p) as u64).unwrap();
     std::fs::File::create(root.dev.join("uio0")).unwrap();
-    // the ID register of dvbs2-rx
+    // the ID register of dvbs2-rx (core 2.0: the shared bank's; slot 0's bank
+    // at 0x004 reads the same, and a 1.x core aliases 0x204 to it)
     let mut data = std::fs::read(root.dev.join("uio3")).unwrap();
-    data[4..8].copy_from_slice(&0x4456_5232u32.to_le_bytes());
+    let id = regs::dvbs2_rx::CORE.id_offset;
+    data[id..id + 4].copy_from_slice(&0x4456_5232u32.to_le_bytes());
     std::fs::write(root.dev.join("uio3"), data).unwrap();
     root
 }
@@ -65,9 +78,16 @@ fn uio_discovery_maps_and_lock() {
 
     let dev = CoreDev::open_in(&root, &regs::dvbs2_rx::CORE, LockMode::TryExclusive).unwrap();
     assert_eq!(dev.uio.index, 3);
+    // a 1.x device tree: no map3 (the core's register map lists 4)
     assert_eq!(dev.uio.maps().len(), 3);
     assert_eq!(dev.uio.maps()[2].addr, 0x3ef00000);
     assert_eq!(dev.uio.maps()[2].size, 4 * page());
+    assert_eq!(regs::dvbs2_rx::CORE.maps.len(), 4);
+    match dev.map_info("llrq") {
+        Err(Error::Invalid(m)) => assert!(m.contains("no map 3 (llrq)"), "{m}"),
+        r => panic!("expected no llrq map, got {r:?}"),
+    }
+    assert!(dev.map("llrq").is_err());
 
     // a second open of the same core is refused while the first holds it
     match Uio::open_in(&root, "dvbs2-rx", LockMode::TryExclusive) {
@@ -90,7 +110,8 @@ fn uio_discovery_maps_and_lock() {
     drop(b);
     drop(dev);
     let data = std::fs::read(root.dev.join("uio3")).unwrap();
-    assert_eq!(&data[8..12], &0x1234_5678u32.to_le_bytes());
+    let sc = regs::dvbs2_rx::SCRATCH.offset;
+    assert_eq!(&data[sc..sc + 4], &0x1234_5678u32.to_le_bytes());
     assert_eq!(&data[2 * page() + 8..2 * page() + 19], b"hello, DMA!");
 
     // lock released with the device
@@ -98,12 +119,23 @@ fn uio_discovery_maps_and_lock() {
 
     // wrong ID
     let mut data = std::fs::read(root.dev.join("uio3")).unwrap();
-    data[4] = 0;
+    data[regs::dvbs2_rx::CORE.id_offset] = 0;
     std::fs::write(root.dev.join("uio3"), data).unwrap();
     assert!(matches!(
         CoreDev::open_in(&root, &regs::dvbs2_rx::CORE, LockMode::TryExclusive),
         Err(Error::BadId { .. })
     ));
+}
+
+#[test]
+fn uio_map3_of_a_2_0_device_tree() {
+    let t = tmpdir("uio-llrq");
+    let root = fake_tree_maps(&t.0, true);
+    let dev = CoreDev::open_in(&root, &regs::dvbs2_rx::CORE, LockMode::TryExclusive).unwrap();
+    assert_eq!(dev.uio.maps().len(), 4);
+    let q = dev.map_info("llrq").unwrap();
+    assert_eq!((q.index, q.addr, q.size), (3, 0x3e80_0000, 0x20_0000));
+    assert_eq!(q.size, regs::dvbs2_rx::LLRQ_BYTES as usize);
 }
 
 #[test]
@@ -261,12 +293,13 @@ fn tx_ring_waits_while_full() {
 #[test]
 fn regio_typed_helpers() {
     use regs::dvbs2_rx as rx;
-    let m = MockRegs::new(0x100);
-    m.wr(rx::DDC_CFG, rx::ddc_cfg::DECIM.val(6) | rx::ddc_cfg::TAPS.val(72) | rx::ddc_cfg::SHIFT.val(12));
-    assert_eq!(m.peek(0x24), 6 | 72 << 8 | 12 << 24);
-    assert_eq!(m.rd_field(rx::DDC_CFG, rx::ddc_cfg::TAPS), 72);
-    m.modify(rx::CTRL, |v| rx::ctrl::ENABLE.set(v, 1));
-    assert_eq!(m.peek(0x10), 1);
+    use regs::dvbs2_rx::slot as sl;
+    let m = MockRegs::new(rx::CORE.size);
+    m.wr_at(sl::ARRAY, 1, sl::DDC_CFG, sl::ddc_cfg::DECIM.val(6) | sl::ddc_cfg::TAPS.val(72) | sl::ddc_cfg::SHIFT.val(12));
+    assert_eq!(m.peek(0x124), 6 | 72 << 8 | 12 << 24);
+    assert_eq!(m.rd_at(sl::ARRAY, 1, sl::DDC_CFG), 6 | 72 << 8 | 12 << 24);
+    m.modify(rx::CTRL, |v| rx::ctrl::SLOT_EN.set(v, 2));
+    assert_eq!(m.peek(0x210), 2 << 8);
 }
 
 #[test]

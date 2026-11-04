@@ -196,6 +196,9 @@ impl Uio {
         let k = core
             .map(name)
             .ok_or_else(|| Error::Invalid(format!("{}: no map named {name}", core.name)))?;
+        if k >= self.maps.len() {
+            return Err(Error::Invalid(format!("{}: no map {k} ({name}) in the device tree ({} maps)", self.name, self.maps.len())));
+        }
         self.map(k)
     }
 
@@ -325,13 +328,12 @@ impl CoreDev {
 
     pub fn open_in(root: &SysRoot, core: &'static Core, lock: LockMode) -> Result<CoreDev> {
         let uio = Uio::open_in(root, core.uio, lock)?;
-        if uio.maps().len() < core.maps.len() {
-            return Err(Error::Invalid(format!(
-                "{}: {} UIO maps, the register map describes {}",
-                core.uio,
-                uio.maps().len(),
-                core.maps.len()
-            )));
+        // A device tree may lack trailing maps that a newer register map
+        // describes (dvbs2-rx map3, the LLR queue of RX core 2.0, is not in
+        // a 1.x device tree): those fail when they are asked for
+        // ([`CoreDev::map`], [`CoreDev::map_info`]), not here.
+        if uio.maps().is_empty() {
+            return Err(Error::Invalid(format!("{}: no UIO maps", core.uio)));
         }
         let regs = uio.map(0)?;
         let id = regs.read32(core.id_offset);
@@ -344,6 +346,15 @@ impl CoreDev {
     /// Another map of the core by name.
     pub fn map(&self, name: &str) -> Result<UioMap> {
         self.uio.map_named(self.core, name)
+    }
+
+    /// Address and size of a map by name, without mapping it (e.g. a
+    /// region only the PL uses); an error if the device tree lacks it.
+    pub fn map_info(&self, name: &str) -> Result<MapInfo> {
+        let k = self.core.map(name).ok_or_else(|| Error::Invalid(format!("{}: no map named {name}", self.core.name)))?;
+        self.uio.maps().get(k).cloned().ok_or_else(|| {
+            Error::Invalid(format!("{}: no map {k} ({name}) in the device tree ({} maps)", self.core.uio, self.uio.maps().len()))
+        })
     }
 
     /// Core version register.
