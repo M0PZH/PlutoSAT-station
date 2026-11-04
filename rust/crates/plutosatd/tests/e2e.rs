@@ -578,3 +578,85 @@ async fn modcod_auto_with_and_without_pls() {
     }
     assert!(times[0] < times[1], "PLS scan not faster: {times:?}");
 }
+
+/// RX core 1.3's false acquisitions (a TS of null packets: frame sync
+/// locked, every frame failing, no PLS header decoded), simulated: the
+/// fixed-MODCOD watchdog restarts the core until it acquires right; the
+/// scan restarts the hint in place; with the watchdog off the slot stays
+/// on the false lock.
+#[tokio::test]
+async fn false_lock_watchdog() {
+    let (m, pilots) = ("qpsk9/10".parse::<Modcod>().unwrap(), true);
+    let sr = 1e6;
+    let rate = ts_bitrate(m, pilots, sr);
+    for (case, fixed, watchdog) in [("fixed", true, true), ("scan", false, true), ("fixed, watchdog off", true, false)] {
+        let fake = FakeRxDevice::new(FakeSignal {
+            modcod: m,
+            pilots,
+            sym_rate: sr,
+            gold: 0,
+            offset_hz: 0.0,
+            esn0_db: 9.0,
+            adc_rate: 12e6,
+            ts: TsSource::Synth(Box::new(Synth::new(rate))),
+        });
+        fake.set_false_locks(2);
+        let mut cfg = Config::default();
+        cfg.rx0.rx.sym_rate = sr;
+        if fixed {
+            cfg.rx0.rx.modcod = plutosatd::config::ModcodSel::Fixed(m);
+            cfg.rx0.rx.pilots = pilots;
+        }
+        cfg.rx0.rx.watchdog.enabled = watchdog;
+        cfg.rx0.rx.auto_start = true;
+        let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let r = plutosatd::api::router(app.clone());
+        tokio::spawn(async move { axum::serve(listener, r).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status"]})).await;
+        let t0 = Instant::now();
+        app.auto_start().await;
+        let (mut st, mut events, mut acquiring) = (Value::Null, Vec::new(), false);
+        let ok = until(&mut ws, if watchdog { 10.0 } else { 3.0 }, |msg| {
+            if let Some(v) = json_of(msg) {
+                if v["type"] == "event" {
+                    events.push(v["message"].as_str().unwrap_or("").to_string());
+                }
+                if v["type"] == "rx.status" {
+                    acquiring |= v["state"] == "acquiring";
+                    st = v;
+                    return st["locked"] == true;
+                }
+            }
+            false
+        })
+        .await;
+        let dt = t0.elapsed().as_secs_f64();
+        let wd = st["counters"]["watchdog"].as_u64();
+        if watchdog {
+            assert!(ok, "{case}: no lock: {st} {events:?}");
+            assert_eq!((st["modcod"].as_str(), st["pilots"].as_bool()), (Some(m.name()), Some(pilots)), "{case}");
+            assert_eq!(wd, Some(2), "{case}: {st}");
+            let ev = events.iter().filter(|e| e.starts_with("false lock suspected")).count();
+            // fixed: one event per run of restarts; the scan: one per restart
+            assert_eq!(ev, if fixed { 1 } else { 2 }, "{case}: {events:?}");
+            // fixed: 2 x (acquisition + 0.5 s timeout + status period) + the lock
+            assert!(dt < if fixed { 2.5 } else { 4.0 }, "{case}: {dt:.2} s");
+            eprintln!("{case}: locked after {dt:.2} s, {} restarts", wd.unwrap());
+            // locked: no more restarts
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let (c, s2, _) = http(addr, "GET", "/api/rx/0/status", None, None).await;
+            assert_eq!(c, 200);
+            assert_eq!((s2["locked"].as_bool(), s2["counters"]["watchdog"].as_u64()), (Some(true), Some(2)), "{case}: {s2}");
+        } else {
+            assert!(!ok, "{case}: locked on a false acquisition: {st}");
+            assert!(acquiring, "{case}: frame sync locked, frames failing: {st}");
+            assert_eq!(wd, Some(0), "{case}");
+            assert_eq!(st["state"], "acquiring", "{case}: {st}");
+        }
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+    }
+}

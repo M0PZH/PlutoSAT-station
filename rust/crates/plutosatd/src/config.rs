@@ -2,6 +2,7 @@
 //! REST API. Every key has a default; see `station/docs/api.md` section 5.
 
 use crate::rx::scan::ScanCfg;
+use crate::rx::watchdog::WatchdogCfg;
 use plutosat_dsp::modcod::Modcod;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -204,6 +205,8 @@ pub struct RxConfig {
     pub iterations: u32,
     pub ddc_gain: u32,
     pub scan: ScanCfg,
+    /// Restarts on a suspected false lock of the frame sync (fixed MODCOD).
+    pub watchdog: WatchdogCfg,
     pub auto_start: bool,
 }
 
@@ -219,6 +222,7 @@ impl Default for RxConfig {
             iterations: 30,
             ddc_gain: 4,
             scan: ScanCfg::default(),
+            watchdog: WatchdogCfg::default(),
             auto_start: false,
         }
     }
@@ -314,7 +318,8 @@ impl RxConfig {
         if self.ddc_gain > 8 {
             return Err(format!("ddc_gain {} outside 0..8", self.ddc_gain));
         }
-        self.scan.validate()
+        self.scan.validate()?;
+        self.watchdog.validate()
     }
 }
 

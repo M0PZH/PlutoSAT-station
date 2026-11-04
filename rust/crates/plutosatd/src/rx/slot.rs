@@ -3,11 +3,13 @@
 //! the DMA packets at a rate that follows the frame duration, decodes the
 //! status at 5 Hz, reads constellation snapshots, runs the MODCOD scan and
 //! feeds the TS path. With the PLS decoder (core >= 1.2) it reads PLS_DATA
-//! on every poll for the scan's detections.
+//! on every poll for the scan's detections and the false-lock watchdog
+//! (fixed MODCOD: `watchdog.rs`; the scan restarts in place itself).
 
 use super::driver::{qpsk_mer_db, RxHw, PKT_BYTES};
 use super::scan::{frame_s, Hyp, Obs, Phase, Scanner};
 use super::tspath::{TsPath, UdpOut};
+use super::watchdog::{Watchdog, WdObs};
 use crate::config::{ModcodSel, RxConfig, UdpCfg};
 use crate::hub::{Hub, Stream};
 use crate::proto;
@@ -357,6 +359,18 @@ struct Run {
     pls_unsupported: Option<String>,
     /// What happened under the loaded hypothesis (the debug log of the scan).
     hyp_dbg: HypDbg,
+    /// A confident PLS decode of a QPSK normal-frame code with the loaded
+    /// pilots (any code rate) since the last scan update.
+    pls_decode: bool,
+    /// The false-lock watchdog (fixed MODCOD) and what it saw since its
+    /// last update: decoded / failed frames, a header decode that shows the
+    /// frame sync on the headers.
+    wd: Option<Watchdog>,
+    wd_ok: u32,
+    wd_failed: u32,
+    wd_header: bool,
+    /// PLS_DATA's last count and code (u32::MAX: none since the restart).
+    pls_prev: Option<(u16, u32)>,
 }
 
 /// The debug log's record of one loaded hypothesis.
@@ -367,6 +381,8 @@ struct HypDbg {
     failed: u32,
     fs_at: Option<f64>,
     ok_at: Option<f64>,
+    /// The watchdog's first header evidence (fixed MODCOD).
+    hdr_at: Option<f64>,
     pls_n: Option<u16>,
     decodes: Vec<String>,
 }
@@ -390,6 +406,7 @@ impl Run {
                 (s.current, Some(s))
             }
         };
+        let wd = scanner.is_none().then(|| Watchdog::new(cfg.watchdog.clone(), frame_s(hyp.pilots, sr), RxSetup::has_pls(hw.version())));
         let udp_out = if udp.enabled { Some(UdpOut::new(udp)?) } else { None };
         let ts = TsPath::new(sh.slot, hub.clone(), udp_out, sh.media.clone()).with_epoch(sh.epoch.clone());
         let mut r = Run {
@@ -435,6 +452,12 @@ impl Run {
             next_scan: now,
             pls_unsupported: None,
             hyp_dbg: HypDbg::default(),
+            pls_decode: false,
+            wd,
+            wd_ok: 0,
+            wd_failed: 0,
+            wd_header: false,
+            pls_prev: None,
             cfg,
         };
         r.load(hyp)?;
@@ -472,7 +495,8 @@ impl Run {
         let d = std::mem::take(&mut self.hyp_dbg);
         if d.t.is_some() && tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(
-                "scan: {}{} for {:.3} s: {} ok, {} failed frames, frame sync locked at {:?} s, first ok at {:?} s, PLS [{}]; now {}{}",
+                "{}: {}{} for {:.3} s: {} ok, {} failed frames, frame sync locked at {:?} s, first ok at {:?} s, PLS [{}]; now {}{}",
+                if self.scanner.is_some() { "scan" } else { "fixed" },
                 self.hyp.modcod.name(),
                 if self.hyp.pilots { " pilots" } else { "" },
                 d.el(),
@@ -491,6 +515,12 @@ impl Run {
         // detections count decodes of this run of the core only
         self.pls_found = None;
         self.pls_confirm = false;
+        self.pls_decode = false;
+        self.pls_prev = self.hw.pls_data().map(|v| ((v >> 16) as u16, u32::MAX));
+        if let Some(w) = self.wd.as_mut() {
+            w.restarted();
+        }
+        (self.wd_ok, self.wd_failed, self.wd_header) = (0, 0, false);
         let t = self.now_s();
         self.pls_det = match (&self.scanner, self.hw.pls_data()) {
             (Some(sc), Some(v)) if sc.uses_pls() => {
@@ -546,26 +576,33 @@ impl Run {
             ts.flush();
             match r {
                 PacketResult::Packets(_) => {
-                    if self.hyp_dbg.ok_at.is_none() && self.scanner.is_some() {
+                    if self.hyp_dbg.ok_at.is_none() {
                         self.hyp_dbg.ok_at = Some(self.hyp_dbg.el());
                         tracing::debug!(
-                            "scan: {}{}: first frame ok after {:.3} s, {} failed before, frame sync locked at {:?} s, PLS [{}]",
+                            "{}: {}{}: first frame ok after {:.3} s, {} failed before, frame sync locked at {:?} s, PLS [{}]{}",
+                            if self.scanner.is_some() { "scan" } else { "fixed" },
                             self.hyp.modcod.name(),
                             if self.hyp.pilots { " pilots" } else { "" },
                             self.hyp_dbg.el(),
                             self.hyp_dbg.failed,
                             self.hyp_dbg.fs_at.map(|x| (x * 1e3).round() / 1e3),
                             self.hyp_dbg.decodes.join(", "),
+                            match self.hyp_dbg.hdr_at {
+                                Some(h) => format!(", first header at {h:.3} s"),
+                                None => String::new(),
+                            },
                         );
                     }
                     self.hyp_dbg.ok += 1;
                     self.ok_frames += 1;
+                    self.wd_ok += 1;
                     self.last_ok = Some(Instant::now());
                     self.frames_total += 1;
                 }
                 PacketResult::Failed => {
                     self.hyp_dbg.failed += 1;
-                    self.failed_frames += 1
+                    self.failed_frames += 1;
+                    self.wd_failed += 1;
                 }
                 PacketResult::BadHeader => self.frames_total += 1,
                 PacketResult::BadPacket => {}
@@ -573,7 +610,8 @@ impl Run {
         }
         // the PLS decoder's detections (one register read)
         let t = self.now_s();
-        if let (Some(det), Some(v)) = (self.pls_det.as_mut(), self.hw.pls_data()) {
+        let pls_v = if self.pls_det.is_some() || self.wd.is_some() { self.hw.pls_data() } else { None };
+        if let Some(v) = pls_v {
             if self.hyp_dbg.pls_n.is_some_and(|n| n != (v >> 16) as u16)
                 && self.hyp_dbg.decodes.len() < 12
                 && tracing::enabled!(tracing::Level::DEBUG)
@@ -583,6 +621,9 @@ impl Run {
                 let el = self.hyp_dbg.el();
                 self.hyp_dbg.decodes.push(format!("{:.3} {}{}{}", el, c.name(), if c.pilots { " p" } else { "" }, if c.short { " s" } else { "" }));
             }
+            self.pls_header(v);
+        }
+        if let (Some(det), Some(v)) = (self.pls_det.as_mut(), pls_v) {
             let st = det.update(v, t);
             if st.decode.is_some_and(|(d, _)| !d.differs(self.hyp.modcod, self.hyp.pilots)) {
                 self.pls_confirm = true;
@@ -632,22 +673,96 @@ impl Run {
         Ok(())
     }
 
+    /// A PLS_DATA reading for the watchdog: a new decode that shows the
+    /// frame sync on the headers. The frame sync tracks the frame length of
+    /// the loaded pilots setting (the same for every QPSK code rate), so a
+    /// real header it finds is a QPSK normal-frame code with those pilots:
+    /// the loaded code, or another one (a transmitter on another code
+    /// rate) twice in a row. A false lock on nearly identical frames reads
+    /// the same symbols in every frame and may decode them consistently,
+    /// but as other codes (seen on the board: "8psk3/5" in every frame of
+    /// an 8 s false lock with qpsk9/10 pilots loaded, "reserved31").
+    fn pls_header(&mut self, v: u32) {
+        let n = (v >> 16) as u16;
+        if self.pls_prev.is_some_and(|(n0, _)| n0 == n) {
+            return;
+        }
+        let d = PlsDecode::from_reg(v);
+        let prev = self.pls_prev.map(|(_, c)| c);
+        self.pls_prev = Some((n, d.code()));
+        let header = d.valid && d.confident && d.qpsk().is_some() && d.pilots == self.hyp.pilots;
+        self.pls_decode |= header;
+        if header && (d.qpsk() == Some(self.hyp.modcod) || prev == Some(d.code())) {
+            self.wd_header = true;
+            if self.hyp_dbg.hdr_at.is_none() {
+                self.hyp_dbg.hdr_at = Some(self.hyp_dbg.el());
+            }
+        }
+    }
+
+    /// Feed the fixed-MODCOD watchdog (status period); restart the core
+    /// when it says so.
+    fn watchdog_update(&mut self, regs: &StatusRegs) -> Result<(), String> {
+        let fs_locked = regs.fs_state & 3 == 2;
+        let t = self.now_s();
+        let o = WdObs {
+            fs_locked,
+            ok_frames: std::mem::take(&mut self.wd_ok),
+            failed_frames: std::mem::take(&mut self.wd_failed),
+            header: std::mem::take(&mut self.wd_header),
+        };
+        let Some(w) = self.wd.as_mut() else { return Ok(()) };
+        let susp = w.suspect_s(t).unwrap_or(0.0);
+        if !w.update(t, o) {
+            return Ok(());
+        }
+        let (streak, next) = (w.streak(), w.timeout_s());
+        let msg = format!(
+            "false lock suspected: frame sync locked {susp:.1} s without a decoded frame or PLS header: restarting the receiver"
+        );
+        if streak == 1 {
+            self.hub.event("info", &format!("rx{}", self.sh.slot), &msg);
+        } else {
+            tracing::info!(source = format!("rx{}", self.sh.slot), "{msg} (restart {streak} in a row, next after {next:.1} s)");
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let p = regs.pls.map(|p| PlsStatus::decode(&p, self.sr));
+            tracing::debug!(
+                "watchdog: fs found {} flywheel {} lost {}, frames {} ldpc failed {}, PLS decodes {:?} data {:?} last {:?}",
+                regs.fs_found,
+                regs.fs_flywheel,
+                regs.fs_lost,
+                regs.frames,
+                regs.ldpc_failed,
+                p.map(|p| p.last.count),
+                p.map(|p| p.data.count),
+                p.map(|p| format!("{}{}{}", p.last.name(), if p.last.pilots { " p" } else { "" }, if p.last.confident { "" } else { " ?" })),
+            );
+        }
+        self.load(self.hyp)
+    }
+
     /// Feed the scan with what happened since the last call.
     fn scan_update(&mut self, fs_locked: bool) -> Result<(), String> {
         let pls = self.pls_found.take();
         let pls_confirm = std::mem::take(&mut self.pls_confirm);
-        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames, pls, pls_confirm };
+        let pls_decode = std::mem::take(&mut self.pls_decode);
+        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames, pls, pls_confirm, pls_decode };
         self.ok_frames = 0;
         self.failed_frames = 0;
         let t = self.now_s();
         let slot = format!("rx{}", self.sh.slot);
-        if let Some((was, load)) = self.scanner.as_mut().map(|sc| (sc.phase, sc.update(t, obs))) {
+        if let Some((was, restarts, load)) = self.scanner.as_mut().map(|sc| (sc.phase, sc.restarts, sc.update(t, obs))) {
             if let Some(h) = load {
                 let det = pls.is_some_and(|d| d.qpsk() == Some(h.modcod) && d.pilots == h.pilots);
+                let restart = self.scanner.as_ref().is_some_and(|sc| sc.restarts != restarts);
                 self.load(h)?;
-                if det {
-                    let msg = format!("PLS hint: trying {}{}", h.modcod.name(), if h.pilots { " pilots" } else { "" });
+                let name = format!("{}{}", h.modcod.name(), if h.pilots { " pilots" } else { "" });
+                if restart {
+                    let msg = format!("false lock suspected: frame sync locked without a decoded frame or PLS header: restarting {name}");
                     self.hub.event("info", &slot, &msg);
+                } else if det {
+                    self.hub.event("info", &slot, &format!("PLS hint: trying {name}"));
                 }
             }
             let sc = self.scanner.as_ref().unwrap();
@@ -707,7 +822,11 @@ impl Run {
             self.rate_frames = self.frames_total;
         }
         let fs_locked = regs.fs_state & 3 == 2;
+        if fs_locked && self.hyp_dbg.fs_at.is_none() {
+            self.hyp_dbg.fs_at = Some(self.hyp_dbg.el());
+        }
         self.scan_update(fs_locked)?;
+        self.watchdog_update(&regs)?;
         let slot = format!("rx{}", self.sh.slot);
         let locked = self.locked();
         if locked != self.was_locked {
@@ -787,6 +906,7 @@ impl Run {
                 "fs_found": c.fs_found, "fs_flywheel": c.fs_flywheel, "fs_lost": c.fs_lost,
                 "carrier_acq": c.carrier_acq, "false_lock": c.false_lock, "retype": c.retype,
                 "overflows": c.overflows,
+                "watchdog": self.wd.as_ref().map(|w| w.fires).unwrap_or(0) + self.scanner.as_ref().map(|s| s.restarts).unwrap_or(0),
                 "bad": self.trk_bad + self.tracker.bad,
                 "lost": self.trk_lost + self.tracker.lost,
                 "crc_errors": self.trk_crc + self.tracker.deframer.stats.crc_errors,

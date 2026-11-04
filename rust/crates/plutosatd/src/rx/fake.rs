@@ -17,6 +17,11 @@
 //! one the board's frame sync predicts the wrong frame length and, without
 //! dummy frames, finds no data headers); [`FakeRxDevice::set_pls_code`]
 //! makes it report another code (e.g. an 8PSK MODCOD).
+//!
+//! [`FakeRxDevice::set_false_locks`] makes the next acquisitions with the
+//! right MODCOD and pilots go wrong like RX core 1.3's on a TS of null
+//! packets: frame sync locked, every frame failing, no PLS decode, until
+//! the core is restarted.
 
 use super::driver::{PlRx, NSLOTS, PKT_BYTES};
 use plutosat_dsp::bbframe::BbFramer;
@@ -328,6 +333,10 @@ struct State {
     pls_n: u16,
     pls_data_n: u16,
     pls_seen: u32,
+    /// Acquisitions of the right code still to go wrong, and whether the
+    /// current one did.
+    false_locks: u32,
+    bad: bool,
 }
 
 fn erfc(x: f64) -> f64 {
@@ -417,6 +426,9 @@ impl State {
             if !self.locked {
                 self.locked = true;
                 self.c.fs_found += 1;
+                let right = self.cfg_modcod() == Some(self.sig.modcod) && self.cfg_pilots() == self.sig.pilots;
+                self.bad = right && self.false_locks > 0;
+                self.false_locks -= self.bad as u32;
             }
             self.frame();
             self.pls_decode();
@@ -425,7 +437,7 @@ impl State {
 
     /// The PLS decoder sees this frame's header (frame sync locked).
     fn pls_decode(&mut self) {
-        if self.version < plutosat_dsp::dvbs2::rx::VERSION_PLS || self.cfg_pilots() != self.sig.pilots {
+        if self.version < plutosat_dsp::dvbs2::rx::VERSION_PLS || self.cfg_pilots() != self.sig.pilots || self.bad {
             return;
         }
         use plutosat_dsp::dvbs2::rx::{PLS_CARRIER, PLS_CONF, PLS_VALID};
@@ -445,7 +457,7 @@ impl State {
     fn frame(&mut self) {
         let Some(m) = self.cfg_modcod() else { return };
         self.c.frames += 1;
-        let ok = self.decode_ok();
+        let ok = self.decode_ok() && !self.bad;
         let kb = m.kbch_bytes();
         self.pkt.clear();
         self.pkt.resize(8 + kb, 0);
@@ -572,6 +584,7 @@ impl State {
                     (self.pls_last, self.pls_data, self.pls_n, self.pls_data_n, self.pls_seen) = (0, 0, 0, 0, 0);
                     self.enabled = false;
                     self.locked = false;
+                    self.bad = false;
                     self.framer = None;
                 }
                 let en = v & 1 != 0;
@@ -648,6 +661,8 @@ impl FakeRxDevice {
             pls_n: 0,
             pls_data_n: 0,
             pls_seen: 0,
+            false_locks: 0,
+            bad: false,
         }));
         let st = state.clone();
         let regs = Arc::new(MockRegs::with_hook(reg::CORE.size, move |w, op| {
@@ -760,6 +775,13 @@ impl FakeRxDevice {
     /// 9) instead of the signal's; None: the signal's.
     pub fn set_pls_code(&self, code: Option<u32>) {
         self.state.lock().unwrap().pls_code = code;
+    }
+
+    /// The next `n` acquisitions of the right MODCOD and pilots lock falsely
+    /// (frame sync locked, every frame failing, no PLS decode) until the
+    /// core is restarted.
+    pub fn set_false_locks(&self, n: u32) {
+        self.state.lock().unwrap().false_locks = n;
     }
 
     /// Whether the simulated core is enabled.
