@@ -1369,7 +1369,8 @@ file's `[tx]` section has the same keys):
   "video_codec": "h265",     // what the plan recommends: "h264" | "h265" | "av1" (the uplink's tx.stream decides what is sent)
   "audio_codec": "opus",     // "opus" | "aac"
   "audio_bps": 0,            // audio bit rate the plan assumes; 0 = the table's (section 7.4)
-  "mux_delay_ms": 200,       // decoder delay: DTS = capture time + delay (raised at low rates, 7.4)
+  "mux_delay_ms": 200,       // decoder delay: DTS = capture time + delay (the least; the plan raises it, 7.4)
+  "keyframe_frames": 5,      // the key frame the delay covers, in average frames at the target video rate, 0 .. 30 (7.4)
   "queue_max_ms": 400,       // mux queue bound, in channel time (+ 2 frames: the muxer takes a frame at a time), beyond which video is dropped
   "inflight_ms": 50,         // BBFRAMEs queued ahead of the one on air, in air time (at least 2)
   "rate_margin": 0.05,       // safety margin of the target video bit rate
@@ -1523,10 +1524,11 @@ core sends dummy PLFRAMEs.
   "frame_ms": 32.49,
   "ts_capacity_bps": 1322253,        // the TS rate the channel carries (the muxer runs at exactly this)
   "table_capacity_bps": 1324715,     // Kbch x Rs / PLFRAME symbols (the table's figure)
-  "video_bps": 1112598,              // target of the video encoder (elementary stream)
+  "video_bps": 1111663,              // target of the video encoder (elementary stream)
   "audio_bps": 32000, "audio_codec": "opus",
-  "overhead": {"psi_bps": 45120, "pcr_bps": 2133, "audio_ts_bps": 55583, "video_pes_bps": 21661, "ts_header_pct": 2.13, "margin": 0.05},
-  "mux": {"psi_interval_ms": 100.0, "pcr_interval_ms": 30.0, "audio_pes_ms": 40.0, "delay_ms": 220.0, "queue_max_ms": 465.0, "max_queued_frames": 2},
+  "overhead": {"psi_bps": 46125, "pcr_bps": 2133, "audio_ts_bps": 55583, "video_pes_bps": 21661, "ts_header_pct": 2.13, "margin": 0.05},
+  "mux": {"psi_interval_ms": 100.0, "sdt_interval_ms": 100.0, "pcr_interval_ms": 30.0, "audio_pes_ms": 40.0, "keyframe_ms": 182.5,
+          "delay_ms": 364.4, "queue_max_ms": 465.0, "max_queued_frames": 2},
   "recommended": {"width": 960, "height": 540, "fps": 25.0, "keyint_s": 2.0, "keyint_frames": 50, "opus_bps": 32000, "opus_frame_ms": 20.0,
                   "table_row_sym_rate": 1000000}
 }
@@ -1545,42 +1547,76 @@ are Rs x Kbch / 32490 at the nominal rates (2 MS/s: 2.65 Mbit/s; 1 MS/s:
 88 k; 33.3 k: 44 k); the exact TS rate is 80 / 43040 = 0.19 % less (and
 follows the exact symbol rate).
 
-**Overhead and target.** The muxer sends PAT, PMT and SDT together every
-`psi_interval_ms` = 3 x 1504 bit / (5 % of the capacity), between 100 ms
-and 1 s (at 33 kS/s: 1 s, beyond the 0.5 s of TR 101 290 for PAT / PMT;
-DATV receivers do not mind); a PCR every `pcr_interval_ms` = max(30 ms,
-3 packets) (in the video packets' adaptation field: 8 bytes; a PCR-only
-packet when there is no video to send). Audio frames are gathered into PES
-of `audio_pes_ms` (about 500 bytes of payload: 20..500 ms, at most 100 ms
-from 300 kbit/s and 40 ms from 600 kbit/s of capacity), each with its PES
-header and the stuffing of its last packet (~92 bytes on average); Opus
-frames carry a 3-byte TS control header. Then
+**Overhead and target.** The muxer sends PAT and PMT together every
+`psi_interval_ms` and the SDT with every k-th of them (`sdt_interval_ms`
+= k x `psi_interval_ms`): the three tables would take 5 % of the
+capacity at 3 x 1504 bit / (5 % of the capacity); that figure, at least
+100 ms, at most 500 ms, is the PAT / PMT interval, and at most 2 s,
+rounded up to a multiple of it, the SDT interval (the limits of TR 101
+290, 1.3 / 1.5 and 3.2; DATV receivers do not mind longer ones, DVB
+analysers do). The muxer sends each repetition one packet before the
+interval is up (a PCR may delay it by a packet), so no gap exceeds it; at
+33 kS/s (34.5 ms per packet): every 448.5 ms, the SDT every 1.79 s, 17 %
+of the capacity (below 125 kS/s the tables take more than 5 %). A PCR
+every `pcr_interval_ms` = max(30 ms, 3 packets) (in the video packets'
+adaptation field: 8 bytes; a PCR-only packet when there is no video to
+send). Audio frames are gathered into PES of `audio_pes_ms` (about 500
+bytes of payload: 20..500 ms, at most 100 ms from 300 kbit/s and 40 ms
+from 600 kbit/s of capacity), each with its PES header and the stuffing
+of its last packet (~92 bytes on average); Opus frames carry a 3-byte TS
+control header. Then
 
   video_bps = ((capacity - psi_bps - pcr_bps - audio_ts_bps) x (1 - margin)
                - video_pes_bps) x 184 / 188
 
-with audio_ts_bps = (audio_bps / 8 + 3 x Opus frames/s + 106 / PES
-duration) x 8 x 188 / 184 and video_pes_bps = 106 x 8 x fps x 188 / 184.
+with psi_bps the tables' packets at the intervals the muxer keeps,
+audio_ts_bps = (audio_bps / 8 + 3 x Opus frames/s + 106 / PES duration) x
+8 x 188 / 184 and video_pes_bps = 106 x 8 x fps x 188 / 184.
 
 **Delays.** `max_queued_frames` = max(2, ceil(`inflight_ms` / frame)).
-`delay_ms` = max(`mux_delay_ms`, (`max_queued_frames` + 2) x frame + 50
-ms + `audio_pes_ms`): the frames waiting for air, the frame on air and
-its decoding, the audio gathering:
+An access unit's last byte must leave the muxer before its DTS (= its
+capture time + `delay_ms`). On its way are: the BBFRAMEs built ahead of
+the air (`max_queued_frames`), the wait in the uplink queue for the next
+BBFRAME to be built (the muxer takes a frame's worth at a time), the
+frame's worth of PES ahead of it in the muxer at what the channel has
+for media (media = capacity - psi_bps - pcr_bps), 50 ms of slack (uplink
+jitter, the TX thread's polling), and then its own air time: for audio
+the PES's gathering (`audio_pes_ms`) and its air time in the media
+share, for a key frame (the largest video AU) its air time in the video
+share (media - audio_ts_bps), `keyframe_ms` = `keyframe_frames` (default
+5) x video_bps / fps / video share. So
+
+  delay_ms = max(mux_delay_ms, (max_queued_frames + 1) x frame
+                 + frame x capacity / media + 50 ms
+                 + max(audio_pes_ms + PES air time, keyframe_ms))
+
+A key frame of 5 average frames takes about 5 frame periods at the
+target rate (180 ms at 25 fps, 300 ms at 15 fps); realtime CBR encoders
+make key frames of about 3-6 average frames. With `keyframe_frames` 0
+the key frame is left out (as up to protocol 1.3, delay 220 ms at
+1 MS/s) and key frames are late at 1 MS/s (`late_aus` grows with every
+key frame); a lower value trades late key frames for less delay.
 
 | requested rate | 2 M | 1.5 M | 1 M | 500 k | 333 k | 250 k | 125 k | 66 k | 33 k |
 |---|---|---|---|---|---|---|---|---|---|
 | TS capacity, bit/s | 2644506 | 1983380 | 1322253 | 661127 | 440751 | 330563 | 165282 | 87182 | 43591 |
-| target video, bit/s | 2342012 | 1727305 | 1112598 | 509108 | 338944 | 245856 | 112486 | 53038 | 19384 |
-| PSI interval, ms | 100 | 100 | 100 | 137 | 205 | 273 | 546 | 1000 | 1000 |
+| target video, bit/s | 2341570 | 1726700 | 1111663 | 508587 | 338597 | 245595 | 112921 | 50228 | 16565 |
+| PAT / PMT interval, ms | 100 | 100 | 100 | 136 | 205 | 273 | 500 | 500 | 500 |
+| SDT interval, ms | 100 | 100 | 100 | 136 | 205 | 273 | 1000 | 1500 | 2000 |
 | PCR interval, ms | 30 | 30 | 30 | 30 | 30 | 30 | 30 | 52 | 104 |
 | audio PES, ms | 40 | 40 | 40 | 40 | 100 | 100 | 250 | 333 | 500 |
-| delay, ms | 200 | 200 | 220 | 350 | 540 | 670 | 1340 | 2354 | 4492 |
+| key frame air time, ms | 184 | 184 | 182 | 179 | 221 | 295 | 279 | 398 | 412 |
+| delay, ms | 332 | 343 | 364 | 492 | 667 | 872 | 1389 | 2474 | 4865 |
 | queue bound, ms | 432 | 443 | 465 | 530 | 595 | 660 | 920 | 1386 | 2371 |
 
 (QPSK 2/3, the table's Opus rate; a PLFRAME lasts 16 ms at 2 MS/s, 1 s
-at 33 kS/s.) `tx.status.mux.late_aus`
-counts access units whose last byte left after their DTS (a large key
-frame, a stall): raise `mux_delay_ms` if it grows.
+at 33 kS/s.) `tx.status.mux.late_aus` counts access units (video AUs and
+audio PES) whose last packet left the muxer after their DTS, as the
+muxer sent them (a key frame larger than `keyframe_frames`, a stall of
+the TX thread, an encoder above the target): raise `keyframe_frames` or
+`mux_delay_ms` if it grows. In the host test of the pipeline (a CBR-like
+encoder at the target, key frames of 4.6 average frames, every standard
+rate) it stays 0.
 
 **The default video table** (`recommended`): the row whose capacity (at
 QPSK 2/3 and the row's exact rate) is the largest that fits the actual
@@ -1618,8 +1654,8 @@ controller:
   "rates": {"ts_capacity_bps": 1322253, "ts_out_bps": 1322100, "ts_useful_bps": 1250000, "null_pct": 5.4,
             "in_bps": 1150000, "video_bps": 1090000, "audio_bps": 32000,
             "target_video_bps": 1112598, "target_audio_bps": 32000},
-  "mux": {"queue_bytes": 2100, "queue_items": 3, "queue_ms": 12.7, "queue_max_ms": 400, "delay_ms": 220,
-          "psi_interval_ms": 100, "pcr_interval_ms": 30, "audio_pes_ms": 40,
+  "mux": {"queue_bytes": 2100, "queue_items": 3, "queue_ms": 12.7, "queue_max_ms": 465, "delay_ms": 364.4,
+          "psi_interval_ms": 100, "sdt_interval_ms": 100, "pcr_interval_ms": 30, "audio_pes_ms": 40,
           "ts_packets": 11826, "null_packets": 640, "skipped_packets": 0,
           "video_aus": 299, "audio_pes": 301, "late_aus": 0, "late_video": 0,
           "codecs": {"video": "h265", "audio": "opus"}},
@@ -1688,7 +1724,7 @@ wideband spectrum at 10 fps, two WebSocket clients.
 | stream | 960x540 25 fps 950 kbit/s + Opus 32 k / 20 ms | 426x240 15 fps 100 k + Opus 16 k / 60 ms | 320x180 8 fps 20 k + Opus 8 k / 60 ms |
 | rx0 video AUs, byte-identical to the sent ones | 749 of 749 | 600 of 600 | 385 of 385 |
 | decoded by ffmpeg (rx0 video file) | 749 frames | 600 | 385 |
-| dropped / skipped / late | 0 / 0 / 2 | 0 / 0 / 0 | 0 / 0 / 0 |
+| dropped / skipped / late (1.3: delay 220 ms, `late_aus` estimated) | 0 / 0 / 2 | 0 / 0 / 0 | 0 / 0 / 0 |
 | uplink -> rx0 video, median / p90 / max | 166 / 206 / 290 ms | 1027 / 1221 / 1372 ms | 3800 / 4353 / 4734 ms |
 | `daemon_to_air_ms` (queue wait + air wait + half a frame) | 115 (34 + 65 + 16) | 859 (214 + 515 + 130) | 3035 (624 + 1919 + 493) |
 | data / dummy PLFRAMEs, DAC underruns | 966 / 3 / 3 | 160 / 1 / 3 | 53 / 1 / 2 |

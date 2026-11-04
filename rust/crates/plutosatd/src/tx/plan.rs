@@ -6,15 +6,24 @@
 use crate::config::{tx_sym_rate, TxConfig};
 use crate::util::round;
 use plutosat_dsp::modcod::{plframe_symbols, ts_bitrate, Modcod, DUMMY_PLFRAME_SYMBOLS};
+use plutosat_dsp::mpegts::psi_period;
 use plutosat_dsp::TS_LEN;
 use serde_json::{json, Value};
 
 /// TS packet bits.
 const PKT_BITS: f64 = (TS_LEN * 8) as f64;
-/// PSI tables per repetition (PAT, PMT, SDT), one packet each.
+/// PSI tables (PAT, PMT, SDT), one packet each.
 const PSI_PACKETS: f64 = 3.0;
 /// Share of the capacity the PSI may take before its interval grows.
 const PSI_SHARE: f64 = 0.05;
+/// The longest PAT / PMT interval (TR 101 290 1.3 / 1.5: 0.5 s) and SDT
+/// interval (3.2: 2 s), seconds.
+const PAT_PMT_MAX_S: f64 = 0.5;
+const SDT_MAX_S: f64 = 2.0;
+/// The default of `keyframe_frames`: the key frame, in average frames at
+/// the target rate, that the delay covers (realtime CBR encoders make key
+/// frames of about 3-6 average frames; the test encoder 4.6).
+pub const KEYFRAME_FRAMES: f64 = 5.0;
 /// PES header with a PTS (bytes) and the average stuffing of the last TS
 /// packet of a PES (half a packet's payload).
 const PES_HDR: f64 = 14.0;
@@ -102,12 +111,18 @@ pub struct Plan {
     pub dummy_frame_s: f64,
     pub capacity_bps: f64,
     pub table_capacity_bps: f64,
+    /// PAT / PMT interval.
     pub psi_interval_ms: f64,
+    /// SDT interval: a multiple of the PAT / PMT interval.
+    pub sdt_interval_ms: f64,
     pub pcr_interval_ms: f64,
     /// BBFRAMEs that may wait for air (at least 2).
     pub max_queued: u32,
     /// Audio frames are gathered into PES of about this duration.
     pub audio_pes_ms: f64,
+    /// The air time of a key frame of `keyframe_frames` average frames
+    /// at the video encoder's target, in the channel left for video.
+    pub keyframe_ms: f64,
     /// The decoder delay in force (DTS = capture + delay).
     pub delay_ms: f64,
     /// The mux queue bound in force: `queue_max_ms` + 2 frames.
@@ -132,10 +147,16 @@ impl Plan {
         let cap = capacity(m, c.pilots, sr);
         let frame_s = plframe_symbols(c.pilots) as f64 / sr;
         let row = row_for(cap, fs);
-        let psi_s = (PSI_PACKETS * PKT_BITS / (PSI_SHARE * cap)).clamp(0.1, 1.0);
+        // the tables together at 5 % of the capacity, between 100 ms and
+        // the limits: PAT / PMT at most every 0.5 s, the SDT then with
+        // every k-th of them, at most every 2 s
+        let share_s = PSI_PACKETS * PKT_BITS / (PSI_SHARE * cap);
+        let psi_s = share_s.clamp(0.1, PAT_PMT_MAX_S);
+        let sdt_s = psi_s * (share_s.min(SDT_MAX_S) / psi_s - 1e-9).ceil().max(1.0);
         let pcr_s = (3.0 * PKT_BITS / cap).max(0.03);
         let max_queued = ((c.inflight_ms / 1e3 / frame_s).ceil() as u32).max(2);
-        // inherent: the queued frames, the frame on air and its decoding
+        // inherent: the queued frames, the frame being built and the wait
+        // for it (a first estimate, for the audio PES length)
         let inherent_ms = (max_queued as f64 + 2.0) * frame_s * 1e3 + 50.0;
         let base_delay = c.mux_delay_ms.max(inherent_ms);
         let audio_bps = if c.audio_bps > 0.0 { c.audio_bps } else { row.opus_bps };
@@ -150,18 +171,35 @@ impl Plan {
             500.0
         };
         let audio_pes_ms = ((AUDIO_PES_TARGET * 8.0 / audio_bps) * 1e3).clamp(20.0, pes_cap).min((base_delay / 2.0).max(40.0));
-        // the delay covers the inherent frame latency and the audio gathering
-        let delay_ms = c.mux_delay_ms.max(inherent_ms + audio_pes_ms);
         let pes_s = audio_pes_ms / 1e3;
         let frame_hdr = if c.audio_codec == "opus" { 3.0 } else { 0.0 };
         let opus_ms = opus_frame_ms(cap);
         let frames_per_s = if c.audio_codec == "opus" { 1e3 / opus_ms } else { 48000.0 / 1024.0 };
         let audio_ts_bps = (audio_bps / 8.0 + frame_hdr * frames_per_s + (PES_HDR + PES_STUFF) / pes_s) * 8.0 * 188.0 / 184.0;
-        let psi_bps = PSI_PACKETS * PKT_BITS / psi_s;
+        // what the muxer sends: a repetition a packet earlier than the
+        // interval (a PCR may delay it)
+        let psi_act_s = psi_period(psi_s * 1e3, cap) as f64 * PKT_BITS / cap;
+        let psi_bps = 2.0 * PKT_BITS / psi_act_s + PKT_BITS / (psi_act_s * (sdt_s / psi_s).round());
         let pcr_bps = 8.0 * 8.0 / pcr_s;
         let video_pes_bps = (PES_HDR + PES_STUFF) * 8.0 * row.fps * 188.0 / 184.0;
         let avail = (cap - psi_bps - pcr_bps - audio_ts_bps) * (1.0 - c.rate_margin) - video_pes_bps;
         let video_bps = (avail * 184.0 / 188.0).max(0.0);
+        // The delay (DTS - capture) covers, for every access unit: the
+        // BBFRAMEs built ahead of the air (max_queued), the wait in the
+        // uplink queue for the next frame to be built (the muxer takes a
+        // frame's worth at a time), the frame's worth of PES ahead of it in
+        // the muxer at what the channel has for media (less PSI and PCR),
+        // 50 ms of slack (uplink jitter, the thread's polling); then the
+        // larger of an audio PES (its gathering and air time) and a key
+        // frame's air time in what the channel has for video (audio and PSI
+        // with earlier DTS go between).
+        let media_ch = (cap - psi_bps - pcr_bps).max(1.0);
+        let video_ch = (media_ch - audio_ts_bps).max(1.0);
+        let ahead_ms = ((max_queued as f64 + 1.0) * frame_s + frame_s * cap / media_ch) * 1e3 + 50.0;
+        let pes_bits = audio_ts_bps * pes_s;
+        let audio_ms = audio_pes_ms + pes_bits / media_ch * 1e3;
+        let keyframe_ms = c.keyframe_frames * video_bps / row.fps / video_ch * 1e3;
+        let delay_ms = c.mux_delay_ms.max(ahead_ms + audio_ms.max(keyframe_ms));
         Ok(Plan {
             sym_rate: sr,
             sps,
@@ -172,9 +210,11 @@ impl Plan {
             capacity_bps: cap,
             table_capacity_bps: table_capacity(m, c.pilots, sr),
             psi_interval_ms: psi_s * 1e3,
+            sdt_interval_ms: sdt_s * 1e3,
             pcr_interval_ms: pcr_s * 1e3,
             max_queued,
             audio_pes_ms,
+            keyframe_ms,
             delay_ms,
             // the muxer takes data a frame at a time: the queue swings by a
             // frame and the muxer holds one; the bound is on top of that
@@ -215,8 +255,9 @@ impl Plan {
                 "ts_header_pct": round(4.0 / 188.0 * 100.0, 2), "margin": self.margin,
             },
             "mux": {
-                "psi_interval_ms": round(self.psi_interval_ms, 1), "pcr_interval_ms": round(self.pcr_interval_ms, 1),
-                "audio_pes_ms": round(self.audio_pes_ms, 1), "delay_ms": round(self.delay_ms, 1),
+                "psi_interval_ms": round(self.psi_interval_ms, 1), "sdt_interval_ms": round(self.sdt_interval_ms, 1),
+                "pcr_interval_ms": round(self.pcr_interval_ms, 1),
+                "audio_pes_ms": round(self.audio_pes_ms, 1), "keyframe_ms": round(self.keyframe_ms, 1), "delay_ms": round(self.delay_ms, 1),
                 "queue_max_ms": self.queue_max_ms, "max_queued_frames": self.max_queued,
             },
             "recommended": {
@@ -281,18 +322,30 @@ mod tests {
         assert!(p.video_bps > 2.3e6 && p.video_bps < 2.45e6, "{}", p.video_bps);
         assert_eq!(p.max_queued, 4);
         assert_eq!(p.audio_pes_ms, 40.0);
-        assert_eq!(p.delay_ms, 200.0);
+        assert_eq!(p.sdt_interval_ms, 100.0);
+        // 5 average frames of 25 fps at ~92 % of the video channel: 184 ms
+        assert!((p.keyframe_ms - 184.3).abs() < 0.5, "{}", p.keyframe_ms);
+        // 4 frames ahead + the wait (16.2 ms each) + a frame of PES + 50 ms + the key frame
+        assert!((p.delay_ms - 331.8).abs() < 0.5, "{}", p.delay_ms);
+        // without the key frame term: the audio PES (~190 ms), under mux_delay_ms
+        let p0 = Plan::new(&TxConfig { keyframe_frames: 0.0, ..c.clone() }, fs).unwrap();
+        assert_eq!(p0.delay_ms, 200.0, "the configured floor");
         c.sym_rate = 33000.0;
         let p = Plan::new(&c, fs).unwrap();
         assert_eq!(p.sps, 364);
-        assert_eq!(p.psi_interval_ms, 1000.0);
+        // TR 101 290: PAT / PMT within 0.5 s, the SDT within 2 s
+        assert_eq!(p.psi_interval_ms, 500.0);
+        assert_eq!(p.sdt_interval_ms, 2000.0);
+        // 2 PAT / PMT packets every 13 packets (448.5 ms), the SDT with every 4th
+        assert!((p.psi_bps - 1504.0 * (2.0 / 0.4485 + 1.0 / 1.794)).abs() < 5.0, "{}", p.psi_bps);
         assert!(p.pcr_interval_ms > 100.0 && p.pcr_interval_ms < 110.0, "{}", p.pcr_interval_ms);
         assert_eq!(p.audio_bps, 8000.0);
         assert_eq!(p.audio_pes_ms, 500.0);
-        assert!(p.delay_ms > 3900.0, "4 frames of ~1 s: {}", p.delay_ms);
+        assert!(p.delay_ms > 4800.0 && p.delay_ms < 4900.0, "4 frames of ~1 s, the audio PES: {}", p.delay_ms);
         assert!(p.video_bps > 15e3 && p.video_bps < 25e3, "{}", p.video_bps);
         for sr in crate::config::TX_SYM_RATES {
             let p = Plan::new(&TxConfig { sym_rate: sr, ..Default::default() }, fs).unwrap();
+            assert!(p.psi_interval_ms <= 500.0 && p.sdt_interval_ms <= 2000.0 && p.sdt_interval_ms >= p.psi_interval_ms, "{sr}");
             assert!(p.video_bps > 0.3 * p.capacity_bps, "{sr}: {}", p.video_bps);
             assert!(p.video_bps + p.audio_bps < p.capacity_bps);
         }

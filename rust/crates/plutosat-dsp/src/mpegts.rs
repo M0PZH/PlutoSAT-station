@@ -741,8 +741,12 @@ pub struct MuxConfig {
     pub pmt_pid: u16,
     pub video: Option<(u16, Codec)>,
     pub audio: Option<(u16, Codec)>,
-    /// PAT / PMT / SDT repetition, ms.
+    /// PAT / PMT repetition, ms (TR 101 290: at most 500).
     pub psi_interval_ms: f64,
+    /// SDT repetition, ms (TR 101 290: at most 2000): the SDT goes out
+    /// with every k-th PAT / PMT, k = round(this / `psi_interval_ms`), at
+    /// least 1 (0: with every PAT / PMT).
+    pub sdt_interval_ms: f64,
     /// PCR repetition, ms (DVB: at most 40).
     pub pcr_interval_ms: f64,
     /// Decode time of the first access unit after its arrival, ms: the
@@ -766,6 +770,7 @@ impl Default for MuxConfig {
             video: Some((0x100, Codec::H264)),
             audio: Some((0x101, Codec::Aac)),
             psi_interval_ms: 100.0,
+            sdt_interval_ms: 0.0,
             pcr_interval_ms: 30.0,
             delay_ms: 500.0,
             service: None,
@@ -784,6 +789,14 @@ struct MuxStream {
     pos: usize,
 }
 
+/// The PAT / PMT repetition of the muxer, in packets, for an interval
+/// (ms) at a TS rate: a due PCR may delay a repetition by a packet, so one
+/// packet less than the interval keeps every gap within it.
+pub fn psi_period(interval_ms: f64, rate_bps: f64) -> u64 {
+    let pkt_s = TS_LEN as f64 * 8.0 / rate_bps;
+    ((interval_ms * 1e-3 / pkt_s) as u64).saturating_sub(1).max(1)
+}
+
 /// Constant-rate muxer: one program, up to one video and one audio stream.
 pub struct Muxer {
     cfg: MuxConfig,
@@ -793,12 +806,21 @@ pub struct Muxer {
     /// (PID, section, continuity counter)
     psi: Vec<(u16, Vec<u8>, u8)>,
     psi_idx: usize,
+    /// Tables of the current repetition (PAT + PMT, or + SDT).
+    psi_now: usize,
+    /// The SDT goes with every `sdt_every`-th repetition.
+    sdt_every: u64,
+    psi_reps: u64,
     next_psi: u64,
     next_pcr: u64,
     psi_period: u64,
     pcr_period: u64,
     offset: Option<i64>,
     pub nulls: u64,
+    /// Access units (video, audio PES) whose last packet left after their
+    /// DTS (a decoder would have to wait for them).
+    pub late_video: u64,
+    pub late_audio: u64,
 }
 
 impl Muxer {
@@ -825,20 +847,26 @@ impl Muxer {
             psi.push((PID_SDT, sdt.section(), 0));
         }
         let pkt_s = TS_LEN as f64 * 8.0 / cfg.rate_bps;
+        let sdt_every = if cfg.sdt_interval_ms > 0.0 { (cfg.sdt_interval_ms / cfg.psi_interval_ms).round().max(1.0) as u64 } else { 1 };
         Muxer {
-            psi_period: ((cfg.psi_interval_ms * 1e-3 / pkt_s) as u64).max(1),
+            psi_period: psi_period(cfg.psi_interval_ms, cfg.rate_bps),
+            sdt_every,
+            psi_reps: 0,
             pcr_period: ((cfg.pcr_interval_ms * 1e-3 / pkt_s) as u64).max(1),
             cfg,
             packets: 0,
             streams,
             pcr_pid,
             psi_idx: psi.len(),
+            psi_now: psi.len(),
             // the stream starts with the tables, then the first PCR
             next_pcr: psi.len() as u64,
             psi,
             next_psi: 0,
             offset: None,
             nulls: 0,
+            late_video: 0,
+            late_audio: 0,
         }
     }
 
@@ -931,12 +959,15 @@ impl Muxer {
         let n = self.packets;
         let pcr_due = n >= self.next_pcr && self.pcr_pid != PID_NULL;
         let pcr = self.pcr_at_byte(n * TS_LEN as u64 + 10);
-        // PSI: the tables back to back, every psi_period packets (a due
-        // PCR goes first)
-        if !pcr_due && (self.psi_idx < self.psi.len() || n >= self.next_psi) {
-            if self.psi_idx >= self.psi.len() {
+        // PSI: the tables back to back, every psi_period packets, the SDT
+        // (the last table) with every sdt_every-th repetition (a due PCR
+        // goes first)
+        if !pcr_due && (self.psi_idx < self.psi_now || n >= self.next_psi) {
+            if self.psi_idx >= self.psi_now {
                 self.psi_idx = 0;
                 self.next_psi = n + self.psi_period;
+                self.psi_now = if self.psi.len() > 2 && !self.psi_reps.is_multiple_of(self.sdt_every) { 2 } else { self.psi.len() };
+                self.psi_reps += 1;
             }
             let (pid, sec, cc) = &mut self.psi[self.psi_idx];
             Self::header(pkt, *pid, true, 1, *cc);
@@ -969,6 +1000,8 @@ impl Muxer {
             }
             return;
         };
+        // the end of this packet, 90 kHz (against the DTS of a PES it ends)
+        let end90 = self.pcr_at_byte((n + 1) * TS_LEN as u64) / 300;
         let s = &mut self.streams[i];
         let (data, _, key) = &s.queue[0];
         let start = s.pos == 0;
@@ -1018,8 +1051,15 @@ impl Muxer {
         debug_assert_eq!(pos + take, TS_LEN);
         s.pos += take;
         if s.pos == data.len() {
-            s.queue.pop_front();
+            let (_, sched, _) = s.queue.pop_front().unwrap();
             s.pos = 0;
+            if end90 > sched {
+                if s.codec.is_video() {
+                    self.late_video += 1;
+                } else {
+                    self.late_audio += 1;
+                }
+            }
         }
         if with_pcr {
             self.next_pcr = n + self.pcr_period;
@@ -1182,9 +1222,37 @@ mod tests {
                 pat.push(k);
             }
         }
-        assert!(pat.windows(2).all(|w| ((w[1] - w[0]) as f64 * 1504.0 / 1e6 - 0.1).abs() < 0.002));
+        assert!(pat.windows(2).all(|w| {
+            let dt = (w[1] - w[0]) as f64 * 1504.0 / 1e6;
+            dt <= 0.1 && dt > 0.1 - 0.0035
+        }));
         assert!(mux.nulls > 4000);
         assert_eq!(ts.len(), 5000 * TS_LEN);
+    }
+
+    #[test]
+    fn sdt_slower_than_pat_pmt() {
+        // 43.6 kbit/s (33 kS/s QPSK 2/3): PAT / PMT every 0.5 s, the SDT every 2 s
+        let rate = 43591.0;
+        let cfg = MuxConfig { rate_bps: rate, psi_interval_ms: 500.0, sdt_interval_ms: 2000.0, pcr_interval_ms: 104.0, service: Some(("A".into(), "B".into())), ..Default::default() };
+        let mut mux = Muxer::new(cfg);
+        let mut ts = Vec::new();
+        mux.fill((10.0 * rate / 1504.0) as usize, &mut ts);
+        let at = |pid: u16| -> Vec<f64> {
+            ts.chunks_exact(TS_LEN).enumerate().filter(|(_, p)| Packet::parse(p).unwrap().pid == pid).map(|(k, _)| k as f64 * 1504.0 / rate).collect()
+        };
+        for (pid, want, n) in [(PID_PAT, 0.5, 20), (0x1000, 0.5, 20), (PID_SDT, 2.0, 5)] {
+            let t = at(pid);
+            assert!(t.len() >= n && t.len() <= n + 3, "PID {pid:#x}: {t:?}");
+            // at most the interval, a few packets (34.5 ms each) below it
+            assert!(t.windows(2).all(|w| w[1] - w[0] <= want && w[1] - w[0] > 0.85 * want), "PID {pid:#x}: {t:?}");
+        }
+        let mut d = Demux::new();
+        for p in ts.chunks_exact(TS_LEN) {
+            d.push(p, &mut |_| {});
+        }
+        assert_eq!(d.stats.cc_errors, 0);
+        assert_eq!(d.sdt.as_ref().unwrap().name, "B");
     }
 
     #[test]

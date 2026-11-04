@@ -344,6 +344,7 @@ impl Pipeline {
             video: Some((0x100, vc)),
             audio: Some((0x101, ac)),
             psi_interval_ms: plan.psi_interval_ms,
+            sdt_interval_ms: plan.sdt_interval_ms,
             pcr_interval_ms: plan.pcr_interval_ms,
             delay_ms: plan.delay_ms,
             service: Some((cs.clone(), cs)),
@@ -404,12 +405,6 @@ impl Pipeline {
                 self.stats.queue_wait_us_sum += wait;
                 self.stats.queue_wait_us_max = self.stats.queue_wait_us_max.max(wait);
                 self.stats.queue_waits += 1;
-                // late: its last byte would leave after its DTS
-                let air90 = self.mux.now_90k() + ((self.mux.queued_bytes() + it.data.len()) as f64 * 8.0 / self.plan.capacity_bps * 90_000.0) as u64;
-                if it.pts90 < air90 {
-                    self.stats.late_aus += 1;
-                    self.stats.late_video += it.video as u64;
-                }
                 if it.video {
                     self.stats.video_aus += 1;
                     self.stats.video_es_bytes += it.data.len() as u64;
@@ -428,6 +423,9 @@ impl Pipeline {
         self.mux.fill(n, &mut self.ts);
         self.stats.ts_packets += n as u64;
         self.stats.null_packets += self.mux.nulls - nulls;
+        // late: the last packet of the AU left after its DTS
+        self.stats.late_video = self.mux.late_video;
+        self.stats.late_aus = self.mux.late_video + self.mux.late_audio;
         if let Some(p) = preview.as_mut() {
             for pk in self.ts[start..].chunks_exact(TS_LEN) {
                 p.packet(pk);
@@ -1005,6 +1003,7 @@ impl Thread {
                 "queue_bytes": backlog, "queue_items": qlen, "queue_ms": num(round(queue_ms, 1)),
                 "queue_max_ms": plan.as_ref().map(|p| round(p.queue_max_ms, 1)), "delay_ms": plan.as_ref().map(|p| round(p.delay_ms, 1)),
                 "psi_interval_ms": plan.as_ref().map(|p| round(p.psi_interval_ms, 1)),
+                "sdt_interval_ms": plan.as_ref().map(|p| round(p.sdt_interval_ms, 1)),
                 "pcr_interval_ms": plan.as_ref().map(|p| round(p.pcr_interval_ms, 1)),
                 "audio_pes_ms": plan.as_ref().map(|p| round(p.audio_pes_ms, 1)),
                 "ts_packets": ps.ts_packets, "null_packets": ps.null_packets, "skipped_packets": ps.skipped_packets,

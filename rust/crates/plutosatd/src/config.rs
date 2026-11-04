@@ -674,6 +674,9 @@ pub struct TxConfig {
     /// Decoder delay: DTS = capture time + delay (raised to what the frame
     /// duration needs at low rates).
     pub mux_delay_ms: f64,
+    /// The key frame the delay covers, in average frames at the target
+    /// video rate (its air time is added to the delay; 0: not covered).
+    pub keyframe_frames: f64,
     /// Bound of the mux queue (in channel time) beyond which video is
     /// dropped up to the next key frame.
     pub queue_max_ms: f64,
@@ -704,6 +707,7 @@ impl Default for TxConfig {
             audio_codec: "opus".into(),
             audio_bps: 0.0,
             mux_delay_ms: 200.0,
+            keyframe_frames: crate::tx::plan::KEYFRAME_FRAMES,
             queue_max_ms: 400.0,
             inflight_ms: 50.0,
             rate_margin: 0.05,
@@ -778,6 +782,7 @@ impl TxConfig {
         }
         for (name, v, lo, hi) in [
             ("mux_delay_ms", self.mux_delay_ms, 50.0, 10000.0),
+            ("keyframe_frames", self.keyframe_frames, 0.0, 30.0),
             ("queue_max_ms", self.queue_max_ms, 50.0, 5000.0),
             ("inflight_ms", self.inflight_ms, 10.0, 1000.0),
             ("rate_margin", self.rate_margin, 0.0, 0.5),

@@ -27,12 +27,20 @@ impl Rng {
     }
 }
 
-/// A synthetic H.265 + Opus encoder: 25 fps at `video_bps` (key frames 5 x
-/// a P frame, every 2 s), Opus 20 ms frames at `opus_bps`.
+/// A synthetic H.265 + Opus encoder: `fps` at `video_bps` (key frames 5 x
+/// a P frame, every 2 s; the P frames' sizes vary, so that the stuffing of
+/// the PES's last packets averages out as with a real encoder, but as a
+/// CBR encoder keeps its buffer: P frame k is (1 + u_k - u_k-1) x the
+/// nominal size, u uniform in +-0.5, so the sum over any run of frames is
+/// within a frame),
+/// Opus frames of `opus_ms` at `opus_bps`.
 struct Enc {
+    rng: Rng,
+    u: f64,
     fps: f64,
     video_bps: f64,
     opus_bps: f64,
+    opus_ms: i64,
     frame: u64,
     aframe: u64,
     seq: (u32, u32),
@@ -45,22 +53,26 @@ impl Enc {
         let p = self.video_bps / 8.0 / self.fps * gop as f64 / (gop as f64 + 4.0);
         loop {
             let tv = (self.frame as f64 * 1e6 / self.fps) as i64;
-            let ta = self.aframe as i64 * 20_000;
+            let ta = self.aframe as i64 * self.opus_ms * 1000;
             if tv.min(ta) > t_us {
                 break;
             }
             if tv <= ta {
                 let key = self.frame.is_multiple_of(gop);
-                let n = (if key { 5.0 * p } else { p }) as usize;
+                let u = (self.rng.next() % 1000) as f64 / 1000.0 - 0.5;
+                let jitter = 1.0 + u - std::mem::replace(&mut self.u, u);
+                let n = (if key { 5.0 * p } else { p * jitter }) as usize;
                 let mut au = vec![0, 0, 0, 1, if key { 0x26 } else { 0x02 }, 0x01];
                 au.extend((0..n).map(|i| (i as u8) | 1));
                 out.push((tv, up_msg(KIND_UP_VIDEO, 2, self.seq.0, key, tv, (1e6 / self.fps) as u32, &au)));
                 self.seq.0 += 1;
                 self.frame += 1;
             } else {
-                let mut f = vec![0xFCu8]; // TOC: config 31, 20 ms
-                f.resize((self.opus_bps * 0.02 / 8.0) as usize, 0x5A);
-                out.push((ta, up_msg(KIND_UP_AUDIO, 19, self.seq.1, true, ta, 20_000, &f)));
+                // TOC: config 31 (20 ms), code 3 (n frames) for 40 / 60 ms
+                let n = (self.opus_ms / 20).max(1) as u8;
+                let mut f = if n == 1 { vec![0xFCu8] } else { vec![0xFFu8, n] };
+                f.resize((self.opus_bps * self.opus_ms as f64 / 1e3 / 8.0) as usize, 0x5A);
+                out.push((ta, up_msg(KIND_UP_AUDIO, 19, self.seq.1, true, ta, (self.opus_ms * 1000) as u32, &f)));
                 self.seq.1 += 1;
                 self.aframe += 1;
             }
@@ -83,11 +95,18 @@ struct Run {
 /// `secs` of air time at `sym_rate`; the encoder at `overshoot` x the
 /// target; stalls of the TX thread of `stall_ms` every 7 s.
 fn run(sym_rate: f64, secs: f64, overshoot: f64, stall_ms: i64, check: impl FnOnce(&FakeTxDevice, &Run)) {
+    run_cfg(TxConfig { sym_rate, ..cfg() }, secs, overshoot, stall_ms, check)
+}
+
+fn cfg() -> TxConfig {
+    TxConfig { modcod: ModcodSel::Fixed(Modcod::from_index(5).unwrap()), callsign: "M0XYZ".into(), ..Default::default() }
+}
+
+fn run_cfg(cfg: TxConfig, secs: f64, overshoot: f64, stall_ms: i64, check: impl FnOnce(&FakeTxDevice, &Run)) {
     let t = Arc::new(AtomicI64::new(1_000_000));
     let fake = FakeTxDevice::with_clock(12e6, None, Clock::Virtual(t.clone()));
     fake.keep_frames(true);
     let mut hw = fake.open().unwrap();
-    let cfg = TxConfig { sym_rate, modcod: ModcodSel::Fixed(Modcod::from_index(5).unwrap()), callsign: "M0XYZ".into(), ..Default::default() };
     let up = Mutex::new(Uplink::new());
     up.lock().unwrap().declare(StreamDecl { video: Some((Codec::H265, None)), audio: Some((Codec::Opus, 48000, 2, None)) });
     let now = || t.load(Ordering::SeqCst);
@@ -99,7 +118,7 @@ fn run(sym_rate: f64, secs: f64, overshoot: f64, stall_ms: i64, check: impl FnOn
         u.audio_pes_us = (p.plan.audio_pes_ms * 1e3) as i64;
         u.set_timeline(Some(p.timeline()));
     }
-    let mut enc = Enc { fps: p.plan.row.fps, video_bps: p.plan.video_bps * overshoot, opus_bps: p.plan.audio_bps, frame: 0, aframe: 0, seq: (0, 0) };
+    let mut enc = Enc { rng: Rng(1234), u: 0.0, fps: p.plan.row.fps, video_bps: p.plan.video_bps * overshoot, opus_bps: p.plan.audio_bps, opus_ms: p.plan.opus_frame_ms as i64, frame: 0, aframe: 0, seq: (0, 0) };
     let mut rng = Rng(77);
     let t_end = now() + (secs * 1e6) as i64;
     let mut pend: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -210,6 +229,11 @@ fn a_minute_at_33_ksps() {
             assert!(r.pcr_jitter_s < 0.002 + r.dummy_s, "{}", r.pcr_jitter_s);
             assert!(c.video_aus > 300, "8 fps: {}", c.video_aus);
             assert!(c.service().is_some());
+            // TR 101 290: PAT / PMT at most every 0.5 s, the SDT every 2 s
+            let gap = |pid: u16| c.pid_max_gap_s.get(&pid).copied().unwrap_or(f64::INFINITY);
+            eprintln!("33 kS/s: largest gaps PAT {:.3} s, PMT {:.3} s, SDT {:.3} s", gap(0), gap(0x1000), gap(0x11));
+            assert!(gap(0) <= 0.5 && gap(0x1000) <= 0.5, "{} {}", gap(0), gap(0x1000));
+            assert!(gap(0x11) <= 2.0, "{}", gap(0x11));
         });
     });
 }
@@ -229,5 +253,33 @@ fn overshoot_drops_video_to_key_frames_audio_kept_latency_bounded() {
         assert!(r.up.video_dropped > 0 && r.up.keyframe_requests > 0);
         assert_eq!(r.up.audio_dropped, 0, "audio is never dropped for video");
         assert!(r.max_queue_ms < 2.0 * 400.0 + 50.0, "latency stays bounded: {}", r.max_queue_ms);
+    });
+}
+
+/// Steady state at the target rate (no stalls): with the default delay
+/// rule (the key frame's air time covered) no access unit leaves the muxer
+/// after its DTS, at every standard rate; without the key frame term
+/// (`keyframe_frames` 0, the old rule) the key frames are late at 1 MS/s.
+#[test]
+fn no_late_access_units_in_steady_state() {
+    for sr in plutosatd::config::TX_SYM_RATES {
+        let secs = if sr < 100e3 { 60.0 } else { 20.0 };
+        run(sr, secs, 1.0, 0, |fake, r| {
+            let (pids, pcr_only, n) = fake.with_check(|c| {
+                let mut v: Vec<(u16, u64)> = c.pids.iter().map(|(a, b)| (*a, *b)).collect();
+                v.sort();
+                (v, c.pcr_only, c.packets)
+            });
+            eprintln!(
+                "{sr}: delay {:.0} ms, {} video AUs, late {} ({} video), dropped {}, {n} packets {pids:x?} ({pcr_only} PCR only)",
+                r.delay_ms, r.stats.video_aus, r.stats.late_aus, r.stats.late_video, r.up.video_dropped
+            );
+            assert_eq!(r.stats.late_aus, 0, "{sr}: late AUs at delay {:.0} ms", r.delay_ms);
+            assert_eq!(r.up.video_dropped, 0, "{sr}");
+        });
+    }
+    run_cfg(TxConfig { sym_rate: 1e6, keyframe_frames: 0.0, ..cfg() }, 20.0, 1.0, 0, |_, r| {
+        eprintln!("1 MS/s without the key frame term: delay {:.0} ms, late {} ({} video)", r.delay_ms, r.stats.late_aus, r.stats.late_video);
+        assert!(r.stats.late_video > 0, "{:?}", r.stats);
     });
 }

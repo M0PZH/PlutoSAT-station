@@ -62,6 +62,13 @@ impl Clock {
 pub struct TsCheck {
     pub packets: u64,
     pub nulls: u64,
+    /// Packets per PID (nulls included) and the adaptation-field-only PCR
+    /// packets among them.
+    pub pids: HashMap<u16, u64>,
+    pub pcr_only: u64,
+    /// Largest gap between two packets of a PID (air time, s).
+    pub pid_max_gap_s: HashMap<u16, f64>,
+    pid_last_s: HashMap<u16, f64>,
     pub cc_errors: u64,
     cc: HashMap<u16, u8>,
     pub pcrs: u64,
@@ -91,6 +98,14 @@ impl TsCheck {
         let Ok(pk) = Packet::parse(p) else {
             return;
         };
+        *self.pids.entry(pk.pid).or_default() += 1;
+        if let Some(t) = self.pid_last_s.insert(pk.pid, air_s) {
+            let g = self.pid_max_gap_s.entry(pk.pid).or_default();
+            *g = g.max(air_s - t);
+        }
+        if pk.payload.is_empty() && pk.af.is_some_and(|a| a.pcr.is_some()) {
+            self.pcr_only += 1;
+        }
         if pk.pid == PID_NULL {
             self.nulls += 1;
             return;
