@@ -35,6 +35,9 @@ const USER = args.user ?? 'user', ADMIN = args.admin ?? 'admin';
 const SHOTS = args.shots ?? null;
 const RATES = args.rates ? String(args.rates).split(',').map(Number) : [];
 const QUICK = !!args.quick;          // skip the slow watchdog steps (arm timeout, time limit)
+const LATENCY_ONLY = !!args['latency-only'];   // only the --rates measurement (e.g. against the board: --url, --path loopback)
+const RX_PATH = args.path ?? 'auto';           // the preview's rx0 path for "Tune rx0 to TX"
+const MEASURE_S = +(args['measure-s'] ?? 0);   // extra seconds on air per rate (more samples)
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
 let daemon = null;
@@ -110,7 +113,45 @@ async function goOnAir(page) {
 
 const offRest = (page) => page.evaluate(() => fetch('/api/tx/0/off', { method: 'POST' }).then((r) => r.status));
 
+async function measureRates(a) {
+  const table = [];
+  await a.selectOption('select[name=rxpath]', RX_PATH);
+  for (const sr of RATES) {
+    await a.evaluate((x) => window.plutosat.tx.configure({ sym_rate: x }), sr);
+    await waitFor(a, (x) => window.plutosat.state.tx0?.config?.sym_rate === x, sr, 5000);
+    await a.click('.hd-card[data-type="tx-preview"] button:has-text("Tune rx0 to TX")');
+    await goOnAir(a);
+    const n = sr < 100000 ? 12 : 30;
+    await waitFor(a, (k) => (window.plutosat.state.txLatency?.downlink?.count ?? 0) >= k, n, 90000);
+    if (MEASURE_S) await sleep(MEASURE_S * 1000);
+    const rx = await a.evaluate(() => ({ lat: window.plutosat.state.txLatency.downlink, mer: window.plutosat.state.status0?.mer_db, locked: window.plutosat.state.status0?.locked }));
+    await a.click('.hd-card[data-type="tx-preview"] .ham-seg button[data-value="tx0"]');
+    await waitFor(a, (k) => (window.plutosat.state.txLatency?.preview?.count ?? 0) >= k, n, 60000);
+    if (MEASURE_S) await sleep(MEASURE_S * 500);
+    const r = await a.evaluate(() => ({ lat: window.plutosat.state.txLatency, st: window.plutosat.state.txStatus, loc: window.plutosat.state.txLocal }));
+    const row = { sym_rate: sr, preview: r.lat.preview, downlink: rx.lat, rx_locked: rx.locked, mer_db: rx.mer, daemon_to_air_ms: r.st.latency?.daemon_to_air_ms, encode_ms: +r.loc.enc.encodeMs?.toFixed(1),
+      estimate_ms: Math.round(r.loc.glassToAir ?? 0), rtt_ms: r.loc.rtt != null ? +r.loc.rtt.toFixed(1) : null, video: `${r.loc.enc.video.width}x${r.loc.enc.video.height}`, video_bps: r.loc.enc.video.bitrate,
+      skip: r.loc.enc.video.skip, dropped: r.st.uplink.video_dropped, late_aus: r.st.mux.late_aus, frames: r.st.frames, cpu_pct: r.st.cpu_pct };
+    table.push(row);
+    console.log(`latency ${sr}: ${JSON.stringify(row)}`);
+    await a.click('.ps-tx-off');
+    await waitState(a, 'off');
+    await a.click('.hd-card[data-type="tx-preview"] .ham-seg button[data-value="rx0"]').catch(() => {});
+  }
+  check('latency measured at every rate', table.every((r) => r.preview?.count && r.downlink?.count), table.map((r) => r.sym_rate).join(','));
+  if (SHOTS) writeFileSync(join(SHOTS, `latency${args.label ? `-${args.label}` : ''}.json`), JSON.stringify(table, null, 1));
+  return table;
+}
+
 try {
+  if (LATENCY_ONLY) {
+    const a = await newPage();
+    await login(a, ADMIN);
+    check('admin: TX view', await openTx(a));
+    await measureRates(a);
+    await offRest(a);
+    throw Object.assign(new Error('done'), { done: true });
+  }
   // ------------------------------------------------------------ a user: no TX
   const u = await newPage();
   await login(u, USER);
@@ -270,30 +311,10 @@ try {
   }
 
   // latency at other symbol rates
-  const table = [];
-  for (const sr of RATES) {
-    await a.evaluate((x) => window.plutosat.tx.configure({ sym_rate: x }), sr);
-    await waitFor(a, (x) => window.plutosat.state.tx0?.config?.sym_rate === x, sr, 5000);
-    await a.click('.hd-card[data-type="tx-preview"] button:has-text("Tune rx0 to TX")');
-    await goOnAir(a);
-    const n = sr < 100000 ? 12 : 30;
-    await waitFor(a, (k) => (window.plutosat.state.txLatency?.downlink?.count ?? 0) >= k, n, 90000);
-    await a.click('.hd-card[data-type="tx-preview"] .ham-seg button[data-value="tx0"]');
-    await waitFor(a, (k) => (window.plutosat.state.txLatency?.preview?.count ?? 0) >= k, n, 60000);
-    const r = await a.evaluate(() => ({ lat: window.plutosat.state.txLatency, st: window.plutosat.state.txStatus, loc: window.plutosat.state.txLocal }));
-    const row = { sym_rate: sr, preview: r.lat.preview, downlink: r.lat.downlink, daemon_to_air_ms: r.st.latency?.daemon_to_air_ms, encode_ms: +r.loc.enc.encodeMs?.toFixed(1),
-      estimate_ms: Math.round(r.loc.glassToAir ?? 0), video: `${r.loc.enc.video.width}x${r.loc.enc.video.height}`, video_bps: r.loc.enc.video.bitrate, dropped: r.st.uplink.video_dropped, late_aus: r.st.mux.late_aus };
-    table.push(row);
-    console.log(`latency ${sr}: ${JSON.stringify(row)}`);
-    await a.click('.ps-tx-off');
-    await waitState(a, 'off');
-    await a.click('.hd-card[data-type="tx-preview"] .ham-seg button[data-value="rx0"]').catch(() => {});
-  }
   if (RATES.length) {
-    check('latency measured at every rate', table.every((r) => r.preview?.count && r.downlink?.count), table.map((r) => r.sym_rate).join(','));
+    await measureRates(a);
     await a.evaluate(() => window.plutosat.tx.configure({ sym_rate: 333000 }));
     await a.click('.hd-card[data-type="tx-preview"] .ham-seg button[data-value="tx0"]').catch(() => {});
-    if (SHOTS) writeFileSync(join(SHOTS, 'latency.json'), JSON.stringify(table, null, 1));
   }
 
   // the page closes while on air: the daemon switches off (connection closed)
@@ -336,7 +357,7 @@ try {
   await offRest(u);
   check('left off', (await u.evaluate(() => fetch('/api/tx/0').then((r) => r.json()).then((s) => s.state))) === 'off');
 } catch (err) {
-  check('test ran', false, err.stack);
+  if (!err.done) check('test ran', false, err.stack);
 } finally {
   await browser.close();
 }

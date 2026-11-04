@@ -213,9 +213,9 @@ body.ps-is-on-air .ps-dash .hd-toolbar { box-shadow: inset 0 -3px 0 var(--ham-tx
 @media (max-width: 600px) {
   .ps-tx-state-word { font-size: 28px; }
   .ps-tx-buttons .ham-btn { min-height: 64px; }
-  .ps-dash[data-view="tx"] .hd-board > [data-type="tx-control"][data-size="L"] { grid-row: span 4; }
+  .ps-dash[data-view="tx"] .hd-board > [data-type="tx-control"][data-size="L"] { grid-row: span 5; }
   .ps-dash[data-view="tx"] .hd-board > [data-type="tx-source"][data-size="L"],
   .ps-dash[data-view="tx"] .hd-board > [data-type="tx-settings"][data-size="L"] { grid-row: span 6; }
-  .ps-dash[data-view="tx"] .hd-board > [data-type="tx-preview"][data-size="L"] { grid-row: span 2; }
+  .ps-dash[data-view="tx"] .hd-board > [data-type="tx-preview"][data-size="L"] { grid-row: span 3; }
   .ps-tx-local { flex-basis: 100%; }
 }

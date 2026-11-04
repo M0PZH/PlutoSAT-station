@@ -33,8 +33,14 @@ export default {
     const segEl = el('div', { class: 'ham-seg ham-seg-sm' });
     const seg = new Segmented(segEl, { label: 'Preview source', items: [{ value: 'tx0', label: 'Sent (tx0)' }, { value: 'rx0', label: 'Downlink (rx0)' }], value: tx.prefs.preview === 'rx0' ? 'rx0' : 'tx0' });
     const tune = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost', type: 'button', text: 'Tune rx0 to TX' });
+    // where rx0 finds the own signal: the daemon does not say whether the AD9363 loopback is on
+    const path = el('select', { class: 'ham-select ham-input-sm ps-tx-path', name: 'rxpath', 'aria-label': 'Downlink path for rx0' }, [
+      ['auto', 'Auto'], ['loopback', 'Loopback'], ['qo100', 'Via QO-100']].map(([v, t]) => el('option', { value: v, text: t })));
+    path.value = tx.prefs.rxPath ?? 'auto';
+    path.title = 'Auto: the loopback in --sim, else the QO-100 downlink (uplink + 8089.5 MHz). Loopback: AD9363 digital loopback (debugfs loopback = 1).';
+    path.addEventListener('change', () => tx.setPrefs({ rxPath: path.value }));
     const latEl = el('span', { class: 'ps-tx-lat ham-mono', title: 'Glass to screen: the test pattern\'s clock code read back from the shown frame' });
-    bar.append(segEl, tune, el('span', { class: 'ham-spacer' }), latEl);
+    bar.append(segEl, tune, path, el('span', { class: 'ham-spacer' }), latEl);
     const box = el('div', { class: 'ps-video' });
     wrap.append(bar, box);
     ctx.el.append(wrap);
@@ -90,7 +96,9 @@ export default {
     tune.addEventListener('click', async () => {
       const c = store.state.tx0?.config, r = store.state.radio;
       if (!c) return;
-      const { loop, patch } = rxForTx(c, { hardware: store.state.info?.hardware, rxLoHz: r?.rx_lo_hz ?? 0, lnbLo: store.state.lnbLo });
+      const hw = store.state.info?.hardware;
+      const loopback = path.value === 'auto' ? hw === 'sim' : path.value === 'loopback';
+      const { loop, patch } = rxForTx(c, { hardware: hw, rxLoHz: r?.rx_lo_hz ?? 0, lnbLo: store.state.lnbLo, loopback });
       try {
         await station.configureSlot(0, patch, { start: true });
         if (which !== 'rx0') seg.select('rx0');
