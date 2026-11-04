@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "test": "node --test \"test/unit/*.test.js\"",
     "make-test-ts": "node tools/make-test-ts.mjs test-ts",
-    "e2e": "node test/e2e/e2e.mjs"
+    "e2e": "node test/e2e/e2e.mjs",
+    "e2e:nb": "node test/e2e/nb.mjs"
   },
   "dependencies": {
     "hamui": "github:M0PZH/HamUI#cfe92323efc5f2cb987f829d2e2dad2238f41d9b",

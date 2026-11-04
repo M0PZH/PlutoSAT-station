@@ -84,3 +84,44 @@ html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(
 /* video card: HamUI's VideoPanel (hamui/css/video, aspect 'fill') fills the flush
    card body; the card already draws the frame, so the panel has none */
 .ps-video.ham-video { border: 0; border-radius: 0; }
+
+/* view switch in the toolbar */
+.ps-view { flex: 0 0 auto; }
+
+/* narrowband: overview / zoom panadapters (the plan strip is part of the spectrum) */
+.ps-nb-pan.is-idle .ham-spectrum { opacity: 0.92; }
+.hd-card-body:has(> .ps-pan-msg) { position: relative; }
+.ps-pan-msg { position: absolute; inset: auto 0 45% 0; text-align: center; color: var(--ham-fg-muted); font-size: var(--ham-text-sm); pointer-events: none; }
+
+/* narrowband receiver card */
+.ps-nb-rx { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; overflow: auto; }
+.ps-nb-controls { display: flex; flex-direction: column; gap: 10px; }
+.ps-nb-controls.is-off .ps-nb-smeter { opacity: 0.55; }
+.ps-nb-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ps-nb-freq { min-width: 0; }
+.ps-nb-row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.ps-nb-audio { gap: 14px; }
+.ps-nb-audio .ham-btn.is-active { color: var(--ham-warn); border-color: color-mix(in srgb, var(--ham-warn) 50%, transparent); }
+.ps-nb-note { padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--ham-warn) 45%, transparent); border-radius: var(--ham-radius-md);
+  background: color-mix(in srgb, var(--ham-warn) 8%, var(--ham-surface)); display: flex; flex-direction: column; gap: 6px; font-size: var(--ham-text-sm); }
+.ps-nb-note p { margin: 0; }
+.ps-nb-holders { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 2px 12px; }
+.ps-nb-holders li { display: contents; }
+@media (max-width: 600px) { .ps-nb-freq .ham-freq { font-size: 26px; } }
+
+/* narrowband receivers table */
+.ps-nb-users { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ps-nb-users th { text-align: left; color: var(--ham-fg-muted); font-weight: 500; padding: 2px 6px 4px 0; }
+.ps-nb-users td { padding: 3px 6px 3px 0; border-top: 1px solid var(--ham-border); white-space: nowrap; }
+.ps-nb-users tr.is-mine td { color: var(--ham-accent); }
+.ps-nb-users tr[data-state="free"] td { color: var(--ham-fg-faint); }
+.ps-nb-users tbody tr[tabindex] { cursor: pointer; }
+.ps-nb-users tbody tr[tabindex]:hover td { background: var(--ham-surface-2); }
+/* phones, narrowband view: a taller overview and zoom (the plan strip and the
+   axis take a fixed height), and room for the whole receiver card */
+@media (max-width: 600px) {
+  .ps-dash[data-view="nb"] .hd-board > [data-type="nb-overview"][data-size="M"],
+  .ps-dash[data-view="nb"] .hd-board > [data-type="nb-zoom"][data-size="M"] { grid-row: span 3; }
+  .ps-dash[data-view="nb"] .hd-board > [data-type="nb-receiver"][data-size="L"] { grid-row: span 5; }
+  .ps-toolbar-right > .ham-badge { display: none; }
+}

@@ -1,10 +1,20 @@
 # PlutoSAT web front end
 
-The browser UI of the PlutoSAT station (milestone M3: DATV receive). Plain
-JavaScript (ES modules), built with Vite, served by `plutosatd`
-(`http.web_root`). It talks to the daemon only through the protocol in
-[`../docs/api.md`](../docs/api.md): REST under `/api/` and the multiplexed
-WebSocket `/ws`.
+The browser UI of the PlutoSAT station: DATV receive (milestone M3) and
+narrowband SSB / CW receive (M4). Plain JavaScript (ES modules), built with
+Vite, served by `plutosatd` (`http.web_root`). It talks to the daemon only
+through the protocol in [`../docs/api.md`](../docs/api.md) (version 1.1):
+REST under `/api/` and the multiplexed WebSocket `/ws`.
+
+Two views, switched in the toolbar (each its own dashboard layout):
+
+* **DATV RX**: wideband spectrum with the channel strip, video and sound,
+  receiver status, constellation, settings of the selected receive slot.
+* **Narrowband**: the narrowband transponder overview (600 kHz waterfall
+  with the band plan and everyone's receivers), this browser's receiver
+  (VFO, mode, filter, AGC, S-meter, sound), its zoom, and who listens
+  where. Entering the view opens a receiver on the station, leaving it
+  closes it (see "Narrowband receive").
 
 UI framework: [HamUI](https://github.com/M0PZH/HamUI) (spectrum, waterfall,
 channel strip, constellation, MER meter, lock steps, the video panel, forms,
@@ -45,21 +55,73 @@ here.
   DecodeList styles are not shipped.
 * `bandplans.qo100Wideband` (the alias for the newest plan, currently
   `qo100Wideband2021v3`) for the channel strip.
+* Narrowband: `Panadapter` (overview and zoom, `setMarkers` for the other
+  users' receivers), `FrequencyDisplay` (the VFO digits), `Knob` (tuning,
+  volume), `Meter` type `s` (the S-meter, `set(dBm)`), `Segmented`, and
+  `AudioStreamPlayer` with 12 kHz `Int16Array` input.
+* Local until HamUI has them (requested upstream): the QO-100 narrowband
+  band plan (`src/nb/bandplan.js`, HamUI's plan format, from the AMSAT-DL
+  plan) and the timeline-epoch rules in front of `SyncCore`
+  (`src/media/epoch.js`).
 
 ## Requirements
 
 * Node.js 20 or newer (developed with Node.js 24.21.0) and npm.
 * For video and sound the browser needs WebCodecs (`VideoDecoder`,
-  `AudioDecoder`) and `AudioWorklet`. Browsers only offer these on a
-  **secure context**: HTTPS, or `http://localhost`. Plain HTTP to the
-  board's LAN address works for everything except video and sound (the page
-  says so). Until the daemon serves HTTPS, use an SSH tunnel:
-  `ssh -L 8080:localhost:8080 root@<board>` and open `http://localhost:8080`.
+  `AudioDecoder`) and `AudioWorklet` (the narrowband sound too). Browsers
+  only offer these on a **secure context**: HTTPS, or `http://localhost`.
+  Plain HTTP to the board's LAN address works for everything except video
+  and sound (the page says so). Serve HTTPS from the board (next section),
+  or use an SSH tunnel: `ssh -L 8080:localhost:8080 root@<board>` and open
+  `http://localhost:8080`.
 * Codecs: whatever the browser's WebCodecs offers. Chrome / Edge on desktop:
   H.264, H.265 (with hardware support), AV1; AAC, Opus, MP3/MP2. Safari:
   H.264, H.265, AV1 on recent hardware; `AudioDecoder` only in recent
   versions (without it the page plays video only and says so). The page
   checks `isConfigSupported` and names what is missing.
+
+## HTTPS on the board
+
+In `/etc/plutosat/plutosatd.toml`:
+
+```toml
+[http]
+tls = "auto"                     # a self-signed certificate, made once
+redirect_listen = "0.0.0.0:80"   # http://<board> redirects to https://<board>:8080
+```
+
+With `tls = "auto"` and no `tls_cert` / `tls_key`, the daemon makes a
+self-signed certificate on its first start (for `localhost`, the host name,
+`<name>.local` and every interface address) and keeps it next to the config
+(`plutosatd-tls-cert.pem`, `plutosatd-tls-key.pem`). It makes a new one when
+the board gets a new address or name; then the browsers ask again. Open
+`https://<board>:8080` (or `http://<board>`, which redirects). The page and
+its WebSocket (`wss://`) use the same certificate. A real certificate (your
+own CA, or one for a public name): `tls = "on"`, `tls_cert`, `tls_key`.
+
+Accepting the self-signed certificate once per browser:
+
+* **Chrome / Edge** (macOS, Windows, Linux, Android): "Your connection is
+  not private" → *Advanced* → *Proceed to <board> (unsafe)*. Chrome keeps
+  the exception for a while (days to weeks, or until it is restarted with
+  cleared data); then click through again. For a permanent trust, add the
+  certificate to the system store (macOS: below; Windows: `certmgr`,
+  "Trusted Root Certification Authorities").
+* **Safari on macOS**: "This Connection Is Not Private" → *Show Details* →
+  *visit this website* → *Visit Website*, then confirm with the Mac's
+  password: Safari stores the certificate in the login keychain as trusted
+  for this host (Chrome on the Mac then trusts it too). Alternatively import
+  `plutosatd-tls-cert.pem` in Keychain Access and set *Trust* → *Always
+  Trust*.
+* **iPhone / iPad** (Safari, and Chrome, which uses Safari's engine there):
+  the page's *Show Details* → *visit this website* exception does not always
+  carry over to the WebSocket, so install the certificate instead: copy
+  `plutosatd-tls-cert.pem` from the board (`scp
+  root@<board>:/etc/plutosat/plutosatd-tls-cert.pem .`) and AirDrop or mail
+  it to the device, open it ("Profile Downloaded"), install it under
+  *Settings* → *General* → *VPN & Device Management*, then turn on full
+  trust under *Settings* → *General* → *About* → *Certificate Trust
+  Settings*. Repeat when the daemon has made a new certificate.
 
 ## Develop
 
@@ -79,7 +141,7 @@ checkouts instead of the pinned git dependencies.
 ## Build
 
 ```sh
-npm run build        # -> dist/ (about 168 kB JS / 57 kB gzipped, 50 kB CSS / 10 kB gzipped; no web fonts, no CDN)
+npm run build        # -> dist/ (about 209 kB JS / 69 kB gzipped, 52 kB CSS / 10 kB gzipped; no web fonts, no CDN)
 ```
 
 Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
@@ -88,12 +150,15 @@ Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
 ## Test
 
 ```sh
-npm test             # unit tests (node:test): binary frames, sequence gaps, reconnect, server clock,
-                     # frequency helpers, the hamui/media imports and the AudioStreamPlayer contract
-                     # the player uses (A/V sync and the audio clock control are tested in HamUI)
+npm test             # unit tests (node:test): binary frames (NB audio / meter, the media epoch), sequence gaps,
+                     # subscriptions, reconnect, server clock, frequency and symbol-rate helpers, the
+                     # narrowband arithmetic (S-meter, click-to-tune, mode changes, passbands), the NB
+                     # audio timeline, the band plan, the epoch rules on HamUI's SyncCore, the
+                     # hamui/media imports and the AudioStreamPlayer contract the player uses
 npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
 npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
+npm run e2e:nb -- --daemon ../rust/target/debug/plutosatd --shots /tmp/shots
 ```
 
 The end-to-end test starts a fresh `plutosatd --sim` (its own config with
@@ -109,6 +174,19 @@ or AAC decoders: use the AV1 + Opus file for the decode checks; with the other
 files the test checks that the page explains the missing codec and disables
 mute and volume (with the reason as their tooltip) for the undecodable audio.
 `--url http://host:port` runs against an already running daemon instead.
+
+The narrowband test (`test/e2e/nb.mjs`) drives up to six browser contexts
+against the simulated transponder: the view opens a receiver; the overview,
+zoom, audio and meter streams arrive at their rates; CW mode and a click on
+the overview and then on the zoom put the simulated CW station's carrier
+on the dial (within 60 Hz, inside the 500 Hz passband); the sound plays
+(`AudioStreamPlayer` stats: no underruns or drops after the start-up), the
+S-meter follows the keying; USB and a click into a voice station put the
+dial 1 kHz below the click; a second browser gets a second session on
+another channel and the first one shows its marker; the fifth browser gets
+"no free channel" with the four holders listed, can watch the overview only
+and gets a receiver when another browser leaves the view; the phone layout
+puts the waterfall and the receiver (VFO, S-meter, sound) first.
 
 ### Simulated daemon
 
@@ -140,7 +218,12 @@ streams must stay below that (the generator uses a 400 kbit/s mux rate).
 index.html, vite.config.js
 src/main.js              boot: theme, session, login page or the station
 src/station.js           REST state + /ws connection -> the dashboard store; actions (tune, start, radio)
-src/freq.js              downlink <-> IF <-> slot offset, symbol rate rules, formatting
+src/freq.js              downlink <-> IF <-> slot offset, symbol rate presets and rules, formatting
+src/nb/
+  controller.js          the narrowband session: nb.open / nb.set / nb.close, replies, the channel table
+  tuning.js              S-meter, click-to-tune, mode changes, passbands (pure)
+  audio.js, timeline.js  12 kHz PCM into AudioStreamPlayer, the sample-counter / gap rules
+  bandplan.js            QO-100 NB band plan (AMSAT-DL) in HamUI's channel-plan format
 src/api/
   rest.js                REST client, ServerClock (daemon monotonic clock -> performance.now())
   socket.js              /ws: reconnect with backoff, resubscribe, ping, sequence gaps
@@ -148,14 +231,17 @@ src/api/
 src/media/
   player.js              one Player per slot: VideoDecoder, AudioDecoder, the audio output
                          (hamui/media AudioStreamPlayer), canvas, stats
+  epoch.js               timeline epochs (protocol 1.1) in front of hamui/media's SyncCore
   codecs.js              codec ids, codec strings from SPS / sequence headers, ADTS, MPEG audio, Opus
 src/ui/
   app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
   login.js               login page and admin dialog
-  widgets/               dashboard cards: spectrum, video, status, constellation, control, radio, events
+  widgets/               dashboard cards: spectrum, video, status, constellation, control, radio, events;
+                         nb-overview, nb-receiver, nb-zoom, nb-users (narrowband)
 src/css/app.css          page layout and card internals
 test/unit/               node:test unit tests
-test/e2e/e2e.mjs         headless browser test against plutosatd --sim
+test/e2e/e2e.mjs         headless browser test against plutosatd --sim (DATV)
+test/e2e/nb.mjs          the same for the narrowband view
 tools/                   make-test-ts.mjs, ws-probe.mjs
 ```
 
@@ -194,12 +280,26 @@ messages.
 * **Without audio** (video-only service, audio codec not decodable, sound not
   switched on) the clock follows the arrival times: a PI-controlled delay that
   keeps a small jitter margin, with the same anti-growth rules.
-* **Timelines.** PTS are unwrapped (33 bit). A video discontinuity flag or a
-  PTS jump over 1 s starts a new timeline: decoder reset, old frames and
-  buffered audio dropped, both streams restart together at the key frame
-  (audio from the key frame's stream time). An audio discontinuity with a
-  continuous PTS is only a gap. Video starts at the first key frame and audio
-  at the same stream time.
+* **Timelines.** PTS are unwrapped (33 bit). The daemon (protocol 1.1)
+  numbers its timelines: the epoch at offset 48 of every video / audio
+  message changes on a new timeline (acquisition, MODCOD, service / PMT, PCR
+  or PTS discontinuity), not when data was dropped. So:
+  * a **new epoch** starts a new timeline: decoder reset, old frames and
+    buffered audio dropped, both streams restart together at the next key
+    frame (audio from the key frame's stream time);
+  * the discontinuity flag with the **same epoch** (this client's queue
+    dropped video GOPs, or audio frames, or TS packets were lost) keeps the
+    timeline: the audio plays on, video resyncs at the key frame the server
+    resumes with (the decoder restarts there), and the PTS step of the
+    dropped data is not taken for a jump. (Before 1.1 such a video drop
+    restarted both streams and skipped the audio forward to the key frame.)
+  * Without epochs (a 1.0 daemon, 48-byte headers) the old rules apply: a
+    video discontinuity flag or a PTS jump over 1 s starts a new timeline;
+    an audio discontinuity with a continuous PTS is only a gap.
+
+  Video starts at the first key frame and audio at the same stream time.
+  `src/media/epoch.js` adapts the frames in front of HamUI's `SyncCore`,
+  which has no epochs yet.
 * **Stats** (the video panel's Stats button): bit rates, frames shown / late /
   skipped, audio buffer fill and target, resampling ratio in ppm, underruns and
   drops, A/V offset, arrival jitter, latency from arrival in the browser to
@@ -207,10 +307,57 @@ messages.
   mapped with `/api/info` `clock` and `pong.mono_us`), PTS minus PCR, server
   queue drops and sequence gaps.
 
+## Narrowband receive
+
+* **Session.** Entering the Narrowband view sends `nb.open` with this
+  browser's last settings (kept in the browser); leaving it sends
+  `nb.close` (the channel is free for others at once). The session belongs
+  to the WebSocket connection: after a reconnect the page opens a new one.
+  `nb.set` carries every change, at most every 40 ms while dragging (the
+  newest values merged). The page shows the wanted settings at once; the
+  daemon's reply to the newest request is adopted (it may clamp or default
+  something). The other users' sessions are polled (`GET /api/nb`, 2 s).
+* **Tuning.** Frequencies are shown as downlink (IF + LNB LO). The dial is
+  the suppressed carrier in USB / LSB and the carrier heard at the CW pitch
+  in CW (api.md 6.1). A click on the overview or the zoom puts the clicked
+  signal at the mode's pitch: USB dial = click - 1 kHz, LSB click + 1 kHz
+  (the SSB click pitch is a setting), CW: the carrier itself. On the
+  overview, pressing and dragging keeps tuning; on the zoom a drag moves the
+  dial with the pointer, the wheel / two-finger scroll and the arrow keys
+  tune in 10 Hz (CW) or 50 Hz (SSB) steps (Shift: x10; Ctrl + wheel zooms).
+  The frequency digits tune per digit (wheel, drag, keys), the Tune knob in
+  fine steps. A mode change keeps the signal heard at the pitch where it
+  was (USB -> CW moves the dial up by the CW pitch, and back). The band
+  plan strip's beacons tune with their mode.
+* **S-meter.** From the 10 Hz meter messages: the passband level in dBFS,
+  shown as dBm = dBFS + calibration on HamUI's S scale (S9 = -73 dBm, 6 dB
+  per S unit). The calibration is a setting (Settings → Narrowband),
+  default -24 dB: the band noise of the simulated transponder (-93.5 dBFS
+  in USB 2.7 kHz) then reads S1-S2. The board does not know the level at
+  the antenna; set the calibration so that the empty band reads S1-S2.
+* **Sound.** The 12 kHz int16 blocks go to `AudioStreamPlayer` with their
+  arrival time (the socket stamps each message) and the sample counter as
+  the stream time; its jitter-adaptive target starts at 80 ms (the
+  receiver card's option, 40-300 ms). A gap (the flag, or a counter that
+  skips) of up to 250 ms is filled with silence at its place; a longer one,
+  or a new session, flushes the buffer (playback restarts at the target).
+  Retunes and mode changes are no gaps. Clicking the Narrowband tab starts
+  the sound (a user gesture); otherwise the receiver shows "Turn sound on".
+* **No free channel.** With all receivers taken, `nb.open` fails
+  (`no_free_channel`): the receiver card lists who holds them and offers
+  "Watch the overview only" (the overview and the markers stay live) and
+  "Try again".
+
 ## Notes
 
-* The LNB LO (downlink = IF + LNB LO, default 9750 MHz) is a per-browser
-  setting under Settings: the daemon does not know it.
+* The LNB LO (downlink = IF + LNB LO) comes from the daemon
+  (`radio.lnb_lo_hz`, one plan for everyone; an admin changes it in the
+  Radio card). Only when a daemon sends none is the Settings field used
+  (kept in the browser, default 9750 MHz).
+* Symbol rates are chosen from the standard QO-100 values (33, 66, 125, 250,
+  333, 500 kS, 1, 1.5, 2 MS), sent as integer kS; the daemon runs the exact
+  rate of the nearest decimation of 12 MS/s, which the settings show next to
+  the choice ("333 kS (running 333.333 kS/s, 2 x 9)").
 * Admin-only controls (the Radio card) are offered only to admins; the daemon
   enforces the roles anyway.
 * Receive slot 1 is shown as unavailable while `/api/info` / `/api/rx` say so.
