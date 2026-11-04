@@ -145,80 +145,64 @@ fn random_ts(rng: &mut Rng, n: usize) -> Vec<u8> {
 
 // ------------------------------------------------------------------ DVB-S2 TX
 
-fn tx_harness() -> Option<PathBuf> {
-    let root = fw_root()?;
-    let src = write_tmp(
-        "tx_harness.c",
-        &format!(
-            r#"#define main dvbs2_tx_main
-#include "{}/dvbs2/sw/dvbs2_tx.c"
-#undef main
-/* tx_harness SPS ROLLOFF GOLD OFFSET FS: the values dvbs2-tx loads */
-int main(int argc, char **argv)
-{{
-	(void)argc;
-	int sps = atoi(argv[1]);
-	int32_t c[MAX_SPS * TPP];
-	rrc_coefs(sps, atof(argv[2]), c);
-	for (int p = 0; p < sps; p++)
-		for (int j = 0; j < TPP; j++)
-			printf("%u ", (uint32_t)c[p + sps * j] & 0x3FFFF);
-	printf("\n");
-	for (int i = 0; i < sps * TPP; i++)
-		printf("%d ", c[i]);
-	uint32_t gold = strtoul(argv[3], NULL, 0);
-	double offset = atof(argv[4]), fs = atof(argv[5]);
-	printf("\n%u %u\n%u\n", gold_x(gold), gold_x(gold + 131072),
-	       (uint32_t)(int64_t)llround(offset / fs * 4294967296.0));
-	return 0;
-}}
-"#,
-            root.display()
-        ),
-    );
-    build("tx_harness", &[src, root.join("dvbs2/sw/bbframe.c")], &[])
+fn tx_tool() -> Option<PathBuf> {
+    let sw = fw_root()?.join("dvbs2/sw");
+    build("dvbs2-tx", &[sw.join("dvbs2_tx.c"), sw.join("bbframe.c")], &[])
+}
+
+/// `dvbs2-tx --dump-coefs` with `args` (exit code, stdout, stderr) vs
+/// TxParams::setup: the same output, or the same refusal.
+fn tx_compare(exe: &Path, args: &[String], p: &tx::TxParams) -> bool {
+    let o = Command::new(exe).args(args).output().unwrap();
+    let (out, err) = (String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap());
+    match p.setup() {
+        Ok(s) => {
+            assert!(o.status.success(), "{args:?}: C refuses ({}) but we accept", err.trim());
+            assert_eq!(s.dump_coefs(), out, "{args:?}");
+            true
+        }
+        Err(e) => {
+            assert_eq!(o.status.code(), Some(2), "{args:?}: we refuse ({}) but C accepts", e.0);
+            assert_eq!(err.trim(), e.0, "{args:?}");
+            false
+        }
+    }
 }
 
 #[test]
-fn tx_setup_vs_dvbs2_tx_c() {
-    let Some(h) = tx_harness() else { return skip("dvbs2_tx.c harness") };
+fn tx_dump_coefs_vs_dvbs2_tx_c() {
+    let Some(exe) = tx_tool() else { return skip("dvbs2-tx") };
     let mut n = 0;
-    for sps in (2..=64).step_by(1) {
-        for ro in ["0.35", "0.25", "0.20", "0.2", "0.3"] {
-            if sps > 8 && sps % 5 != 0 && ro != "0.35" {
-                continue;
-            }
-            let gold = [0u32, 1, 7, 1000, 131071, 262142][sps % 6];
-            let (fs, off) = [(12e6, 0.0), (12e6, -1.5e6), (30.72e6, 123456.789), (12e6, 5.99e6)][sps % 4];
-            let out = run(&h, &[&sps.to_string(), ro, &gold.to_string(), &off.to_string(), &fs.to_string()], b"");
-            let text = String::from_utf8(out.stdout).unwrap();
-            let lines: Vec<&str> = text.lines().collect();
-            let p = tx::TxParams {
-                sym_rate: fs / sps as f64,
-                fs,
-                rolloff: ro.parse().unwrap(),
-                gold,
-                offset_hz: off,
-                ..Default::default()
-            };
-            let s = p.setup().unwrap();
-            assert_eq!(s.sps as usize, sps);
-            let words: Vec<i64> = s.coef_words.iter().map(|&w| w as i64).collect();
-            assert_eq!(ints(lines[0]), words, "coef words sps {sps} rolloff {ro}");
-            let coefs: Vec<i64> = s.coefs.iter().map(|&w| w as i64).collect();
-            assert_eq!(ints(lines[1]), coefs);
-            assert_eq!(ints(lines[2]), vec![s.gold_xa as i64, s.gold_xb as i64]);
-            assert_eq!(ints(lines[3]), vec![s.nco_finc as i64], "finc {off} {fs}");
+    let mut ok = 0;
+    // every samples-per-symbol 1..2100 at 12 MS/s (RRC alone, RRC x CIC, unsupported)
+    for sps in 1..=2100u32 {
+        let ro = ["0.35", "0.25", "0.20"][sps as usize % 3];
+        let gold = [0u32, 1, 7, 1000, 131071, 262142][sps as usize % 6];
+        let off = [0.0, -1.5e6, 123456.789, 5.99e6][sps as usize % 4];
+        let sr = 12e6 / sps as f64;
+        let args: Vec<String> =
+            ["--dump-coefs", "-s", &format!("{sr:?}"), "-r", ro, "-g", &gold.to_string(), "-o", &format!("{off:?}")].iter().map(|s| s.to_string()).collect();
+        let p = tx::TxParams { sym_rate: sr, rolloff: ro.parse().unwrap(), gold, offset_hz: off, ..Default::default() };
+        ok += tx_compare(&exe, &args, &p) as u32;
+        n += 1;
+    }
+    // the 100 ppm rule, other DAC rates, Gold out of range
+    for (sr, fs) in [(33333.0, 12e6), (33000.0, 12e6), (32967.0, 12e6), (66667.0, 12e6), (65934.0, 12e6), (333000.0, 12e6), (333300.0, 12e6),
+                     (125e3, 12e6), (500e3, 30.72e6), (480e3, 30.72e6), (1e6, 61.44e6), (2e6, 12e6), (5e6, 12e6), (6e6, 12e6), (7e6, 12e6)] {
+        for gold in [0u32, 262143] {
+            let args: Vec<String> = ["--dump-coefs", "-s", &format!("{sr:?}"), "-F", &format!("{fs:?}"), "-g", &gold.to_string()].iter().map(|s| s.to_string()).collect();
+            let p = tx::TxParams { sym_rate: sr, fs, gold, ..Default::default() };
+            ok += tx_compare(&exe, &args, &p) as u32;
             n += 1;
         }
     }
-    eprintln!("dvbs2-tx: {n} configurations identical");
+    eprintln!("dvbs2-tx --dump-coefs: {n} option sets identical (output or error message), {ok} supported");
 }
 
 #[test]
 fn tx_vs_txmodel_py() {
     let mut cfg = Vec::new();
-    for sps in [2usize, 3, 4, 8, 12, 16, 24, 25, 48, 64] {
+    for sps in [2usize, 3, 4, 8, 12, 16, 24, 25, 48, 64, 66, 96, 128, 180, 182, 360, 364, 2048] {
         for ro in [0.35, 0.25, 0.2] {
             cfg.push((sps, ro));
         }
@@ -231,8 +215,12 @@ fn tx_vs_txmodel_py() {
     let mut ties = 0;
     for &(sps, ro) in &cfg {
         let l = lines.next().unwrap();
-        let py = ints(l.strip_prefix("rrc ").unwrap());
-        let ours: Vec<i64> = tx::rrc_coefs(sps, ro).iter().map(|&c| c as i64).collect();
+        let py = ints(l.strip_prefix("cfg ").unwrap());
+        let (p, r) = tx::tx_split(sps as u32).unwrap();
+        assert_eq!(&py[..3], &[p as i64, r as i64, tx::cic_shift_for(r) as i64], "tx_config({sps})");
+        let py = py[3..].to_vec();
+        let ours: Vec<i64> = tx::rrc_coefs(p as usize, r, ro).iter().map(|&c| c as i64).collect();
+        assert_eq!(py.len(), ours.len());
         // the model rounds half to even, the C tool half away from zero
         for (a, b) in py.iter().zip(&ours) {
             if a != b {

@@ -10,7 +10,7 @@ one line of space-separated values per item (or writes files).
       rxfixed.timing_coefs, ddc_coefs, ddc_config (R D cic_shift shift coefs, or none),
       timing_gains, pll_gains, fs_threshold
   txmodel '<json list of [sps, rolloff]>' '<json list of gold codes>'
-      txmodel.rrc_coefs(sps, rolloff, 16), gold_init
+      txmodel.tx_config(sps, rolloff): P R cic_shift coefs, gold_init
   grframes RATE_IDX ROLLOFF NPKT SEED TS_OUT FRAMES_OUT
       the TS of test_bbframe/test_bbdeframe (np.random.default_rng(SEED))
       and gr-dtv's dvb_bbheader_bb BBFRAMEs for it (packed bytes)
@@ -68,7 +68,11 @@ elif cmd == "rxfixed":
 elif cmd == "txmodel":
     import txmodel as m
     for sps, ro in json.loads(args[0]):
-        line("rrc", *m.rrc_coefs(sps, ro, 16).tolist())
+        if hasattr(m, "tx_config"):
+            c = m.tx_config(sps, ro)
+            line("cfg", c["P"], c["R"], c["cic_shift"], *c["coefs"].tolist())
+        else:
+            line("cfg", sps, 1, 0, *m.rrc_coefs(sps, ro, 16).tolist())
     for g in json.loads(args[1]):
         line("gold", *m.gold_init(g))
     for r in m.RATES:
