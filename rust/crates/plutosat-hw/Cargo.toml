@@ -1,0 +1,11 @@
+[package]
+name = "plutosat-hw"
+version = "0.1.0"
+edition = "2021"
+description = "PlutoSAT hardware access: UIO cores, DMA buffers, axi_dmac, AD9363 via sysfs/debugfs"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"
+plutosat-regs = { path = "../plutosat-regs" }
