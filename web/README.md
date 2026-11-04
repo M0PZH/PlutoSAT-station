@@ -7,10 +7,34 @@ JavaScript (ES modules), built with Vite, served by `plutosatd`
 WebSocket `/ws`.
 
 UI framework: [HamUI](https://github.com/M0PZH/HamUI) (spectrum, waterfall,
-channel strip, constellation, MER meter, lock steps, forms, dark theme) and
-[HamUI-Dashboard](https://github.com/M0PZH/HamUI-Dashboard) (the card
-layout: users can rearrange, resize, add and remove cards; the layout is kept
-per browser, separately for wide and narrow screens).
+channel strip, constellation, MER meter, lock steps, the video panel, forms,
+dark theme), its `hamui/media` entry (A/V sync, audio playout ring buffer,
+PTS helpers) and [HamUI-Dashboard](https://github.com/M0PZH/HamUI-Dashboard)
+(the card layout: users can rearrange, resize, add and remove cards; the
+layout is kept per browser, separately for wide and narrow screens).
+
+### What comes from HamUI
+
+Pinned in `package.json`: HamUI `6f8f1c9`, HamUI-Dashboard `4ac253a`.
+The video panel and the media core started in this front end and moved to
+HamUI at `6f8f1c9`; they are no longer copied here.
+
+* `VideoPanel` (`hamui`, styles in `hamui/css`): the video card's canvas,
+  title, message and stats overlays, the "Turn sound on" chip, and the
+  control bar with mute, volume, level meter, Stats and full screen (keys M
+  and F). Used with `aspect: 'fill'`; the card listens to `ham:volume` and
+  `ham:unmute`.
+* `hamui/media`: `SyncCore` (timelines, resync rules), `AudioClock`,
+  `ArrivalClock`, `JitterEstimator`, `audioTarget`, `VideoQueue`,
+  `backlogPolicy`, the PTS helpers, and the AudioWorklet processor
+  (`loadWorklet`, `PROCESSOR_NAME`; it runs `AudioRing` and `FillController`).
+  Their unit tests live in HamUI (`npm test` there).
+* Not used: `AudioStreamPlayer`. It measures the arrival jitter when decoded
+  PCM is pushed; `player.js` measures it when the encoded frame arrives
+  (before the decoder and before audio is held for a key frame), so it keeps
+  its own small audio output built from the parts above.
+* `bandplans.qo100Wideband` (the alias for the newest plan, currently
+  `qo100Wideband2021v3`) for the channel strip.
 
 ## Requirements
 
@@ -45,7 +69,7 @@ checkouts instead of the pinned git dependencies.
 ## Build
 
 ```sh
-npm run build        # -> dist/ (about 165 kB JS / 56 kB gzipped, 48 kB CSS; no web fonts, no CDN)
+npm run build        # -> dist/ (about 165 kB JS / 56 kB gzipped, 52 kB CSS / 10 kB gzipped; no web fonts, no CDN)
 ```
 
 Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
@@ -54,7 +78,9 @@ Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
 ## Test
 
 ```sh
-npm test             # unit tests (node:test): frames, A/V sync, audio clock control, reconnect, frequency helpers
+npm test             # unit tests (node:test): binary frames, sequence gaps, reconnect, server clock,
+                     # frequency helpers, the hamui/media imports (A/V sync and the audio clock
+                     # control are tested in HamUI)
 npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
 npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
@@ -65,8 +91,9 @@ passwords `user` / `admin`, serving `dist/`), drives headless Chromium
 (`playwright-core`; it uses the Chromium that Playwright has cached in
 `~/.cache/ms-playwright`, run `npx playwright-core install chromium` if there
 is none) through login, tuning (settings form and a click on the spectrum),
-lock, sound on, decoded video, audio clock and A/V offset, the resync at the
-discontinuity when the simulated TS file loops, admin login, and the phone and
+lock, sound on (the panel's chip), decoded video, audio clock and A/V offset,
+level meter, mute / unmute, the resync at the discontinuity when the
+simulated TS file loops, admin login, and the phone and
 tablet layouts, and saves screenshots. Headless Chromium has no H.264, H.265
 or AAC decoders: use the AV1 + Opus file for the decode checks; with the other
 files the test checks that the page explains the missing codec.
@@ -108,14 +135,9 @@ src/api/
   socket.js              /ws: reconnect with backoff, resubscribe, ping, sequence gaps
   frames.js              binary message parser (api.md 3.4)
 src/media/
-  player.js              one Player per slot: VideoDecoder, AudioDecoder, AudioWorklet, canvas
-  sync.js                timeline rules, audio clock, arrival clock (video only), video queue, jitter
-  audio-core.js          AudioRing + FillController: the worklet's buffer, resampler and PI loop
-  audio-worklet.js       the AudioWorkletProcessor (loaded together with audio-core.js)
+  player.js              one Player per slot: VideoDecoder, AudioDecoder, the AudioWorklet output
+                         (hamui/media), canvas, stats
   codecs.js              codec ids, codec strings from SPS / sequence headers, ADTS, MPEG audio, Opus
-  pts.js                 33-bit PTS unwrap
-src/components/
-  video-panel.js         VideoPanel: canvas + title, message, stats overlay, control bar (generic)
 src/ui/
   app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
   login.js               login page and admin dialog
@@ -128,7 +150,9 @@ tools/                   make-test-ts.mjs, ws-probe.mjs
 
 ## How playback works
 
-One `Player` per receive slot owns both decoders and one clock.
+One `Player` per receive slot owns both decoders and one clock. The sync
+rules, the clocks and the worklet's ring buffer are HamUI's `hamui/media`
+classes; `player.js` wires them to WebCodecs and the daemon's messages.
 
 * **Audio is the master clock.** Decoded audio goes to an AudioWorklet that
   reads it from a queue of PTS-stamped buffers through a linear-interpolation
@@ -143,6 +167,9 @@ One `Player` per receive slot owns both decoders and one clock.
   step. The target is the user's setting (default 120 ms, 40-500 ms in the
   video card's options), raised automatically to cover the measured arrival
   jitter of the last 10 s.
+* **Sound** starts only from a click or tap (the panel's "Turn sound on"
+  chip, or unmuting in its control bar). Mute and volume only set the output
+  gain: a muted stream keeps the audio clock.
 * **Video** frames are shown when their PTS comes due on the audio clock;
   frames later than one frame interval are dropped; every `VideoFrame` is
   closed. AUs are held encoded and given to the decoder (`optimizeForLatency`)
@@ -158,7 +185,7 @@ One `Player` per receive slot owns both decoders and one clock.
   (audio from the key frame's stream time). An audio discontinuity with a
   continuous PTS is only a gap. Video starts at the first key frame and audio
   at the same stream time.
-* **Stats** (the video card's Stats button): bit rates, frames shown / late /
+* **Stats** (the video panel's Stats button): bit rates, frames shown / late /
   skipped, audio buffer fill and target, resampling ratio in ppm, underruns and
   drops, A/V offset, arrival jitter, latency from arrival in the browser to
   screen and speaker, and from the daemon's receive time stamp (`recv_us`,
