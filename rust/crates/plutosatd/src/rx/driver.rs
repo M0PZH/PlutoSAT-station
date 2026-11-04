@@ -97,6 +97,10 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for PlRx<R, D, B> {
         d.wr(reg::PLL_KP, s.pll_kp);
         d.wr(reg::PLL_KI, s.pll_ki);
         d.wr(reg::LDPC_MAX_IT, s.ldpc_max_it);
+        // the timing integrator's start value (core 1.2): taken at the soft reset below
+        if RxSetup::has_timing_integ(version) {
+            d.write32(reg::TIMING_INTEG.offset, s.timing_integ0 as u32);
+        }
         // DMA: reset the controller, queue transfers
         self.ring.start().map_err(|e| e.to_string())?;
         // soft reset again so the core starts with the new configuration
@@ -206,6 +210,31 @@ pub fn qpsk_mer_db(pts: &[(i16, i16)]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_integrator_written_on_core_1_2() {
+        use crate::rx::fake::{FakeRxDevice, FakeSignal, TsSource};
+        let fake = FakeRxDevice::new(FakeSignal {
+            modcod: plutosat_dsp::modcod::Modcod::DEFAULT,
+            pilots: false,
+            sym_rate: 333000.0,
+            gold: 0,
+            offset_hz: 0.0,
+            esn0_db: 9.0,
+            adc_rate: 12e6,
+            ts: TsSource::Null,
+        });
+        let c = crate::config::RxConfig { sym_rate: 333000.0, ..Default::default() };
+        let s = c.rx_params(12e6, plutosat_dsp::modcod::Modcod::DEFAULT, false).setup().unwrap();
+        assert_eq!(s.timing_integ0, 33588);
+        let mut hw = fake.open().unwrap();
+        hw.start(&s).unwrap();
+        let w = fake.regs().writes();
+        assert_eq!(reg::CORE.version_value >= 0x0001_0200, w.contains(&(reg::TIMING_INTEG.offset, 33588)));
+        let i = w.iter().position(|x| x.0 == reg::TIMING_INTEG.offset);
+        let last_reset = w.iter().rposition(|x| x.0 == reg::CTRL.offset && x.1 == reg::ctrl::RESET.val(1));
+        assert!(i.is_none() || i < last_reset, "before the soft reset");
+    }
 
     #[test]
     fn mer() {

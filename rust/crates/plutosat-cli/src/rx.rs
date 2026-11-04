@@ -102,6 +102,7 @@ impl RxArgs {
             offset_hz: self.offset,
             ddc_gain: self.ddc_gain,
             iterations: self.iterations,
+            requested_rate: None,
         }
     }
 }

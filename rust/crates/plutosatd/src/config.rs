@@ -265,8 +265,11 @@ impl RxConfig {
     /// The receiver parameters for a hypothesis (plutosat-dsp picks the
     /// decimation R x D).
     pub fn rx_params(&self, adc_rate: f64, modcod: Modcod, pilots: bool) -> plutosat_dsp::dvbs2::rx::RxParams {
+        let exact = snap_sym_rate(self.sym_rate, adc_rate);
         plutosat_dsp::dvbs2::rx::RxParams {
-            sym_rate: snap_sym_rate(self.sym_rate, adc_rate),
+            sym_rate: exact,
+            // the signal's rate (a transmitter at 333000 S/s): the timing loop starts there
+            requested_rate: (exact != self.sym_rate).then_some(self.sym_rate),
             adc_rate: adc_rule(adc_rate),
             decim: None,
             modcod,

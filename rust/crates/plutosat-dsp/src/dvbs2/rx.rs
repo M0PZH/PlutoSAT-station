@@ -77,6 +77,20 @@ pub const CIC_RMAX: u32 = 32;
 pub const DEC_MAX: u32 = CIC_RMAX * DDC_FIR_ONLY_MAX;
 /// First core version with the CIC (VERSION register).
 pub const VERSION_CIC: u32 = 0x0001_0100;
+/// First core version whose TIMING_INTEG takes a start value (written
+/// before the soft reset): the timing loop starts at the rate offset.
+pub const VERSION_TIMING_INTEG: u32 = 0x0001_0200;
+
+/// Start value of the timing integrator (TIMING_INTEG, Q.24 samples per
+/// symbol): `round(2 (nominal / actual - 1) 2^24)`, nominal = the exact
+/// rate of the decimation fs / (2 dec), actual = the rate asked for (the
+/// transmitter's): 333000 at decimation 18 gives +33588.
+pub fn timing_integ0(nominal: f64, actual: f64) -> i32 {
+    if !(actual > 0.0 && nominal > 0.0) {
+        return 0;
+    }
+    (2.0 * (nominal / actual - 1.0) * 16_777_216.0).round() as i32
+}
 /// Core clock (sys_cpu_clk); the DDC's speed limit derives from it.
 pub const CORE_CLK: f64 = 100e6;
 
@@ -329,6 +343,10 @@ pub struct RxParams {
     pub ddc_gain: u32,
     /// LDPC iterations 1..=63 (default 30).
     pub iterations: u32,
+    /// The rate the signal really has when `sym_rate` was snapped to the
+    /// decimation's exact rate (plutosatd: within 0.5 %); sets
+    /// [`RxSetup::timing_integ0`]. None: the exact rate.
+    pub requested_rate: Option<f64>,
 }
 
 impl Default for RxParams {
@@ -344,6 +362,7 @@ impl Default for RxParams {
             offset_hz: 0.0,
             ddc_gain: 4,
             iterations: 30,
+            requested_rate: None,
         }
     }
 }
@@ -387,6 +406,9 @@ pub struct RxSetup {
     pub pll_kp: u32,
     pub pll_ki: u32,
     pub ldpc_max_it: u32,
+    /// TIMING_INTEG start value ([`timing_integ0`]; 0 without a requested
+    /// rate); write it only to cores with VERSION >= [`VERSION_TIMING_INTEG`].
+    pub timing_integ0: i32,
 }
 
 impl RxParams {
@@ -465,6 +487,7 @@ impl RxParams {
             ddc_coefs: cfg.coefs,
             rrc_words: bank.iter().flatten().map(|&c| c as u32 & 0x3FFFF).collect(),
             rrc_bank: bank,
+            timing_integ0: self.requested_rate.map(|a| timing_integ0(sr, a)).unwrap_or(0),
             timing_gains: TIMING_KP | TIMING_KI << 16,
             fs_thresh: FS_THRESH,
             pll_kp: PLL_KP,
@@ -495,6 +518,11 @@ impl RxSetup {
     /// Whether DDC_CIC exists on a core of this version (write it then).
     pub fn has_cic_register(version: u32) -> bool {
         version >= VERSION_CIC
+    }
+
+    /// Whether a core of this VERSION takes the TIMING_INTEG start value.
+    pub fn has_timing_integ(version: u32) -> bool {
+        version >= VERSION_TIMING_INTEG
     }
 
     /// The text `dvbs2-rx --dump-coefs` prints (32 RRC lines, the DDC
@@ -791,6 +819,17 @@ mod tests {
         assert_eq!(timing_gains(0.002), (TIMING_KP, TIMING_KI));
         assert_eq!(pll_gains(0.002), (PLL_KP, PLL_KI));
         assert_eq!(fs_threshold(0.2), FS_THRESH);
+    }
+
+    #[test]
+    fn timing_integrator_start() {
+        assert_eq!(timing_integ0(12e6 / 36.0, 333000.0), 33588);
+        assert_eq!(timing_integ0(12e6 / 182.0, 66000.0), -33521);
+        assert_eq!(timing_integ0(12e6 / 364.0, 33000.0), -33521);
+        let s = RxParams { sym_rate: 12e6 / 36.0, requested_rate: Some(333000.0), ..Default::default() }.setup().unwrap();
+        assert_eq!(s.timing_integ0, 33588);
+        assert_eq!(RxParams { sym_rate: 333333.0, ..Default::default() }.setup().unwrap().timing_integ0, 0);
+        assert!(!RxSetup::has_timing_integ(VERSION_CIC) && RxSetup::has_timing_integ(VERSION_TIMING_INTEG));
     }
 
     #[test]
