@@ -820,7 +820,8 @@ Linux host (macOS untested) (a fake DVB-S2 receiver that "receives" `sim_ts` or 
 generated test stream, a simulated spectrum, a fake AD9363, a fake nbiq
 core with a synthetic QO-100 narrowband transponder: the CW beacons at
 10489.505 / 10489.995 MHz, a PSK beacon at 10489.750, keyed CW and
-voice-like SSB stations over noise; its overview and zooms are FFTs of the
+voice-like SSB stations, FT8 / FT4 near 10489.545 (section 6.5) over
+noise; its overview and zooms are FFTs of the
 simulated channel samples), with the same API, for front-end development.
 
 **HTTPS.** With `tls = "auto"` and no `tls_cert` / `tls_key`, the daemon

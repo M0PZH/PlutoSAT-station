@@ -18,6 +18,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 libc = "0.2"
 plutosat-dsp = { path = "../plutosat-dsp" }
+plutosat-ft8 = { path = "../plutosat-ft8" }
 plutosat-hw = { path = "../plutosat-hw" }
 plutosat-regs = { path = "../plutosat-regs" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

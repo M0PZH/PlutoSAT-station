@@ -719,6 +719,7 @@ dependencies = [
  "futures-util",
  "libc",
  "plutosat-dsp",
+ "plutosat-ft8",
  "plutosat-hw",
  "plutosat-regs",
  "rcgen",

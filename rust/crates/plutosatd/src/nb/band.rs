@@ -1,5 +1,5 @@
 //! A synthetic QO-100 narrowband transponder for the simulated nbiq core:
-//! beacons, SSB voice-like signals and keyed CW over white noise, at
+//! beacons, SSB voice-like signals, keyed CW and FT8 / FT4 over white noise, at
 //! absolute frequencies (AD9363 RF / IF Hz) and levels in dBFS (0 dBFS = a
 //! full-scale ADC tone, i.e. amplitude 16384 in the nbiq int16 samples at
 //! the core's default gain 8).
@@ -7,9 +7,14 @@
 //! [`Generator`] makes the samples of one channel (centre, rate) in real
 //! time order; every signal's envelope and pitch are functions of the
 //! absolute time, so the overview and the user channels show the same
-//! band.
+//! band. FT8 / FT4 signals are keyed in the UTC slots of the host's wall
+//! clock (SystemTime), not of the band time, so that a decoder slotting
+//! the audio by the system clock finds them where they belong.
 
+use plutosat_ft8::wave::{gfsk_pulse, PhaseGen};
 use std::f64::consts::PI;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Amplitude of a 0 dBFS tone in the nbiq samples (gain 8).
 pub const FS_AMP: f64 = 16384.0;
@@ -25,6 +30,11 @@ pub enum Kind {
     Voice { pitch: f64 },
     /// BPSK with half-sine pulses at `baud` (a PSK beacon).
     Bpsk { baud: f64 },
+    /// FT8 / FT4 sending `text` (GFSK from plutosat-ft8's synthesizer; the
+    /// signal's `freq_hz` is its tone 0) in the UTC slots k of the wall
+    /// clock with k % `every` == `phase`, starting 0.5 s after the slot
+    /// boundary as the modes prescribe.
+    Ft8 { text: String, mode: plutosat_ft8::Mode, every: u32, phase: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +61,8 @@ impl Band {
         let f = |mhz: f64| mhz * 1e6 - lnb_lo_hz;
         let s = |mhz, level, kind, seed| Signal { freq_hz: f(mhz), level_dbfs: level, kind, seed };
         let cw = |wpm: f64, t: &str| Kind::Cw { wpm, text: t.into() };
+        let ft = |mode, t: &str, every, phase| Kind::Ft8 { text: t.into(), mode, every, phase };
+        use plutosat_ft8::Mode::{Ft4, Ft8};
         Band {
             noise_dbfs_hz: -128.0,
             signals: vec![
@@ -67,6 +79,13 @@ impl Band {
                 s(10489.855, -86.0, Kind::Voice { pitch: 110.0 }, 11),
                 s(10489.930, -91.0, Kind::Voice { pitch: 160.0 }, 12),
                 s(10489.995, -78.0, cw(20.0, "QO100 UPPER BEACON"), 13),
+                // FT8 / FT4 at audio 1000, 1600, 2200 Hz of the USB dial
+                // 10489.544 MHz (the background decoder's default): a CQ in
+                // the even FT8 slots, an answer in the odd ones, an FT4 CQ in
+                // every FT4 slot; SNR in 2500 Hz -1, -3, -4 dB
+                s(10489.5450, -95.0, ft(Ft8, "CQ DL1SIM JO62", 2, 0), 14),
+                s(10489.5456, -97.0, ft(Ft8, "DL1SIM G4SIM IO91", 2, 1), 15),
+                s(10489.5462, -98.0, ft(Ft4, "CQ DL2SIM JO31", 1, 0), 16),
             ],
         }
     }
@@ -151,12 +170,62 @@ pub fn morse_units(text: &str) -> Vec<bool> {
 }
 
 /// Envelope state of one signal.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Env {
     Carrier,
     Cw { unit_s: f64, units: Vec<bool> },
     Voice { pitch: f64, k: usize },
     Bpsk { baud: f64 },
+    Ft8(Ft8Env),
+}
+
+/// An FT8 / FT4 signal's keying and GFSK phase.
+#[derive(Clone)]
+struct Ft8Env {
+    /// Phase (cycles) and envelope of one transmission at 12 kHz.
+    gen: Arc<PhaseGen>,
+    period: f64,
+    every: i64,
+    phase: i64,
+    /// Unix time minus band time, s.
+    unix_off: f64,
+}
+
+impl Ft8Env {
+    fn new(mode: plutosat_ft8::Mode, text: &str, every: u32, phase: u32) -> Option<Ft8Env> {
+        let (_, tones) = plutosat_ft8::encode(mode, text, &mut Default::default()).ok()?;
+        let pulse = gfsk_pulse(mode.symbol_samples(), mode.bt() as f64);
+        Some(Ft8Env {
+            gen: Arc::new(PhaseGen::new(mode, &tones, &pulse)),
+            period: mode.slot_time() as f64,
+            every: every.max(1) as i64,
+            phase: phase as i64,
+            unix_off: 0.0,
+        })
+    }
+
+    /// The 12 kHz sample of the transmission on the air at band time t.
+    fn sample(&self, t: f64) -> Option<usize> {
+        let u = t + self.unix_off;
+        let k = (u / self.period).floor();
+        if (k as i64).rem_euclid(self.every) != self.phase % self.every {
+            return None;
+        }
+        let tau = u - k * self.period - plutosat_ft8::TX_START as f64;
+        let i = (tau * plutosat_ft8::SAMPLE_RATE as f64).floor();
+        (i >= 0.0 && (i as usize) < self.gen.len()).then_some(i as usize)
+    }
+
+    /// Frequency deviation from tone 0 at transmission sample i, Hz.
+    fn dev_hz(&self, i: usize) -> f64 {
+        let i = i.min(self.gen.len() - 2);
+        (self.gen.phase(i + 1) - self.gen.phase(i)) * plutosat_ft8::SAMPLE_RATE as f64
+    }
+}
+
+/// Unix time now, s.
+fn unix_now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 /// One phasor of the generator.
@@ -192,6 +261,7 @@ impl Sig {
                 }
                 a / 5.0
             }
+            Env::Ft8(f) => f.sample(t).map(|i| f.gen.envelope(i) as f64).unwrap_or(0.0),
             Env::Voice { .. } => {
                 // talk spurts of 6 s (75 % of them), syllables at ~4 Hz
                 let seg = ((t + self.seed as f64 * 1.7) / 6.0).floor() as i64 as u64;
@@ -219,6 +289,7 @@ impl Sig {
                 let g = |c: f64, w: f64| (-((f - c) / w).powi(2)).exp();
                 (self.off + f, g(600.0, 300.0) + 0.5 * g(1500.0, 400.0) + 0.25 * g(2400.0, 300.0) + 0.04)
             }
+            Env::Ft8(f) => (self.off + f.sample(t).map(|i| f.dev_hz(i)).unwrap_or(0.0), 1.0),
             _ => (self.off, 1.0),
         }
     }
@@ -250,12 +321,27 @@ pub struct Generator {
     rng: u64,
     /// Fractional sample carried between calls.
     frac: f64,
+    /// Unix time minus band time (FT8 keying), s.
+    unix_off: f64,
+    /// Follow the wall clock (steps of the system clock re-align the FT8
+    /// keying); false: a fixed `unix_off` (tests).
+    wall: bool,
 }
 
 impl Generator {
     /// The channel centred at `centre_hz` with output rate `fout`; `t0`: the
-    /// band time of its first sample.
+    /// band time of its first sample, which is now (the FT8 / FT4 signals
+    /// are keyed by the wall clock from there on).
     pub fn new(band: &Band, centre_hz: f64, fout: f64, t0: f64) -> Generator {
+        let mut g = Self::with_clock(band, centre_hz, fout, t0, unix_now());
+        g.wall = true;
+        g
+    }
+
+    /// [`Generator::new`] with a fixed clock: band time `t0` is Unix time
+    /// `unix_t0` (tests that run faster than real time).
+    pub fn with_clock(band: &Band, centre_hz: f64, fout: f64, t0: f64, unix_t0: f64) -> Generator {
+        let unix_off = unix_t0 - t0;
         let mut sigs = Vec::new();
         let mut comps = Vec::new();
         for s in &band.signals {
@@ -265,10 +351,14 @@ impl Generator {
                 Kind::Cw { wpm, text } => (Env::Cw { unit_s: 1.2 / wpm, units: morse_units(text) }, 100.0),
                 Kind::Voice { pitch } => (Env::Voice { pitch: *pitch, k: (2800.0 / (pitch * 0.88)) as usize }, 3000.0),
                 Kind::Bpsk { baud } => (Env::Bpsk { baud: *baud }, 2.0 * baud),
+                Kind::Ft8 { text, mode, every, phase } => match Ft8Env::new(*mode, text, *every, *phase) {
+                    Some(f) => (Env::Ft8(Ft8Env { unix_off, ..f }), 2.0 * mode.num_tones() as f64 * mode.tone_spacing() as f64),
+                    None => continue, // an unpackable text
+                },
             };
             // what the channel filter passes (partly passed signals: the
             // components beyond +-0.45 fout are silent)
-            let (lo, hi) = if matches!(env, Env::Voice { .. }) { (off, off + width) } else { (off - width / 2.0, off + width / 2.0) };
+            let (lo, hi) = if matches!(env, Env::Voice { .. } | Env::Ft8(_)) { (off, off + width) } else { (off - width / 2.0, off + width / 2.0) };
             if hi < -0.45 * fout || lo > 0.45 * fout {
                 continue;
             }
@@ -291,7 +381,21 @@ impl Generator {
         }
         // white noise: variance per complex sample = density x rate
         let var = FS_AMP * FS_AMP * 10f64.powf(band.noise_dbfs_hz / 10.0) * fout;
-        Generator { fout, sigs, comps, sigma: (var / 2.0).sqrt(), t: t0, rng: 0x1234_5678 ^ (centre_hz as u64), frac: 0.0 }
+        Generator { fout, sigs, comps, sigma: (var / 2.0).sqrt(), t: t0, rng: 0x1234_5678 ^ (centre_hz as u64), frac: 0.0, unix_off, wall: false }
+    }
+
+    /// The wall clock was stepped (by more than 50 ms against the band
+    /// time): the FT8 / FT4 keying follows it.
+    fn follow_wall_clock(&mut self) {
+        let off = unix_now() - self.t;
+        if (off - self.unix_off).abs() > 0.05 {
+            self.unix_off = off;
+            for s in self.sigs.iter_mut() {
+                if let Env::Ft8(f) = &mut s.env {
+                    f.unix_off = off;
+                }
+            }
+        }
     }
 
     fn noise(&mut self) -> f64 {
@@ -358,6 +462,9 @@ impl Generator {
             self.t = t1;
             left -= m;
         }
+        if self.wall {
+            self.follow_wall_clock();
+        }
     }
 }
 
@@ -404,7 +511,47 @@ mod tests {
         let g = Generator::new(&b, 739.75e6, 48e3, 0.0);
         assert_eq!(g.sigs.len(), 1, "only the PSK beacon within +-21.6 kHz");
         let g = Generator::new(&b, 739.75e6, 600e3, 0.0);
-        assert_eq!(g.sigs.len(), 13);
+        assert_eq!(g.sigs.len(), 16);
         assert!(voice_norm(150.0) > 0.0);
+    }
+
+    /// The real part of 15 s (FT4: 7.5 s) of a 12 kS/s channel centred on
+    /// the FT8 dial from Unix time `t0` (USB audio, in effect).
+    fn slot_audio(t0: f64, secs: f64) -> Vec<f32> {
+        let b = Band::qo100(9750e6);
+        let mut g = Generator::with_clock(&b, 739.544e6, 12000.0, 100.0, t0);
+        let mut v = Vec::new();
+        g.generate((secs * 12000.0) as usize, &mut v);
+        v.chunks(2).map(|c| c[0] as f32).collect()
+    }
+
+    #[test]
+    fn ft8_keyed_by_the_wall_clock_and_decodable() {
+        use plutosat_ft8::{Decoder, DecoderConfig, Mode};
+        let t0 = 1_762_250_400.0; // a slot boundary, even FT8 slot (k = 117483360)
+        assert_eq!((t0 / 15.0) as i64 % 2, 0);
+        // the keying: on from 0.5 s to 0.5 + 12.64 s of the even slots, off in the odd ones
+        let b = Band::qo100(9750e6);
+        let g = Generator::with_clock(&b, 739.544e6, 12000.0, 0.0, t0);
+        let cq = g.sigs.iter().find(|s| (s.off - 1000.0).abs() < 1e-3).unwrap();
+        for (t, on) in [(0.4, 0.0), (0.6, 1.0), (13.0, 1.0), (13.2, 0.0), (15.6, 0.0), (30.6, 1.0)] {
+            assert_eq!(cq.gate(t), on, "t = {t}");
+        }
+        let mut d = Decoder::new(DecoderConfig::new(Mode::Ft8));
+        let texts = |ds: &[plutosat_ft8::Decode]| ds.iter().map(|d| (d.message.text.clone(), d.freq_hz.round() as i32, d.dt)).collect::<Vec<_>>();
+        let r = d.decode(&slot_audio(t0, 15.0), 0);
+        let t = texts(&r);
+        assert!(t.iter().any(|(m, f, dt)| m == "CQ DL1SIM JO62" && (*f - 1000).abs() <= 1 && dt.abs() < 0.05), "{t:?}");
+        assert!(!t.iter().any(|(m, ..)| m.contains("G4SIM")), "{t:?}");
+        let r = d.decode(&slot_audio(t0 + 15.0, 15.0), 0);
+        let t = texts(&r);
+        assert!(t.iter().any(|(m, f, _)| m == "DL1SIM G4SIM IO91" && (*f - 1600).abs() <= 1), "{t:?}");
+        let mut d4 = Decoder::new(DecoderConfig::new(Mode::Ft4));
+        let r = d4.decode(&slot_audio(t0 + 7.5, 7.5), 0);
+        let t = texts(&r);
+        assert!(t.iter().any(|(m, f, _)| m == "CQ DL2SIM JO31" && (*f - 2200).abs() <= 1), "{t:?}");
+        // SNR: -1 dB in 2500 Hz minus 3 dB (the real part takes the noise of both sides)
+        let snr = d.decode(&slot_audio(t0, 15.0), 0).iter().find(|d| d.message.text == "CQ DL1SIM JO62").unwrap().snr_db;
+        assert!((-7.0..=-1.0).contains(&snr), "{snr}");
     }
 }
