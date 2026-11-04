@@ -11,7 +11,10 @@ the uplink WebSocket `/ws/tx`.
 Three views, switched in the toolbar (each its own dashboard layout):
 
 * **DATV RX**: wideband spectrum with the channel strip, video and sound,
-  receiver status, constellation, settings of the selected receive slot.
+  receiver status, constellation, settings of the selected receive slot
+  (RX 0 / RX 1 in the toolbar; RX 1 with RX core 2.0, protocol 1.6: both
+  slots run at once, the other running slot shows as a dim marker on the
+  spectrum).
 * **Narrowband**: the narrowband transponder overview (600 kHz waterfall
   with the band plan and everyone's receivers), this browser's receiver
   (VFO, mode, filter, AGC, S-meter, sound, FT8 / FT4 decoding), its zoom,
@@ -657,4 +660,9 @@ the start and then ran with every 2nd frame.
   the choice ("333 kS (running 333.333 kS/s, 2 x 9)").
 * Admin-only controls (the Radio card, the DATV TX view) are offered only to
   admins; the daemon enforces the roles anyway.
-* Receive slot 1 is shown as unavailable while `/api/info` / `/api/rx` say so.
+* Receive slot 1 is shown as unavailable while `/api/info` / `/api/rx` say so
+  (the toolbar's tooltip names the reason: RX core 2.0 needed, `rx_core`).
+  The toolbar marks a running slot. The settings refuse a symbol rate that
+  does not fit with the other slot running (both together at most
+  `sym_rate.total_max`, 2.28 MS/s); the status card shows the LLR queue
+  (waiting / dropped) and the iteration cap of the shared decoder.
