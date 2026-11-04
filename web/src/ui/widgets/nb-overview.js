@@ -110,7 +110,7 @@ export default {
       nb.set({ mode, freq_hz: dialForClick(e.detail.hz - s.lnbLo, mode, { ssbPitch: s.ssbPitch ?? DEFAULT_SSB_PITCH }) });
     });
 
-    offs.push(store.watch(['nbWant', 'nbSession', 'nbTable', 'lnbLo', 'client'], sync));
+    offs.push(store.watch(['nbWant', 'nbSession', 'nbTable', 'lnbLo', 'ft8Selected', 'client'], sync));
     offs.push(store.watch(['nbConfig'], () => status()));
     sync();
     return {

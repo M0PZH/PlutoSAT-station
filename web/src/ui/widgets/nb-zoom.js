@@ -104,7 +104,7 @@ export default {
     };
     host.addEventListener('keydown', onKey, { capture: true });
 
-    offs.push(store.watch(['nbWant', 'nbSession', 'nbState', 'nbTable', 'lnbLo'], sync));
+    offs.push(store.watch(['nbWant', 'nbSession', 'nbState', 'nbTable', 'lnbLo', 'ft8Selected'], sync));
     offs.push(store.on('nb.reset', () => { zoomed = false; }));
     sync();
     return {

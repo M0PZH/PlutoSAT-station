@@ -1,7 +1,8 @@
 # PlutoSAT web front end
 
-The browser UI of the PlutoSAT station: DATV receive (milestone M3) and
-narrowband SSB / CW receive (M4). Plain JavaScript (ES modules), built with
+The browser UI of the PlutoSAT station: DATV receive (milestone M3),
+narrowband SSB / CW receive (M4) and FT8 / FT4 decoding of the narrowband
+receiver's sound in the browser. Plain JavaScript (ES modules), built with
 Vite, served by `plutosatd` (`http.web_root`). It talks to the daemon only
 through the protocol in [`../docs/api.md`](../docs/api.md) (version 1.1):
 REST under `/api/` and the multiplexed WebSocket `/ws`.
@@ -12,8 +13,8 @@ Two views, switched in the toolbar (each its own dashboard layout):
   receiver status, constellation, settings of the selected receive slot.
 * **Narrowband**: the narrowband transponder overview (600 kHz waterfall
   with the band plan and everyone's receivers), this browser's receiver
-  (VFO, mode, filter, AGC, S-meter, sound), its zoom, and who listens
-  where. Entering the view opens a receiver on the station, leaving it
+  (VFO, mode, filter, AGC, S-meter, sound, FT8 / FT4 decoding), its zoom,
+  the FT8 / FT4 decodes, and who listens where. Entering the view opens a receiver on the station, leaving it
   closes it (see "Narrowband receive").
 
 UI framework: [HamUI](https://github.com/M0PZH/HamUI) (spectrum, waterfall,
@@ -68,10 +69,24 @@ Nothing is copied here.
   Tune knob, volume), `Meter` type `s` (the S-meter, `set(dBm)`),
   `Segmented`, and `AudioStreamPlayer` with 12 kHz `Int16Array` input
   (`fillGaps` up to 250 ms, `startReserve: 0`).
+* FT8 / FT4: `DecodeList` (the decodes card and the list under the
+  receiver's S-meter; `ham:select` with the parsed message) and its
+  stylesheet (`hamui/css/decodes`, aliased to `src/css/ham/decodes.css`).
+  The decoder itself is [`plutosat-ft8`](../rust/crates/plutosat-ft8)
+  (Rust, built for `wasm32-unknown-unknown`): its `js/ft8-worker.js`,
+  `js/ft8.js` and `plutosat_ft8.wasm` are imported from the crate.
 
 ## Requirements
 
 * Node.js 20 or newer (developed with Node.js 24.21.0) and npm.
+* Rust with the `wasm32-unknown-unknown` target (`rustup target add
+  wasm32-unknown-unknown`) for the FT8 / FT4 decoder: `npm run wasm` (run
+  by itself before `npm run dev`, `npm run build` and `npm test`) builds
+  `../rust/crates/plutosat-ft8/js/plutosat_ft8.wasm` with cargo (2 s when
+  up to date). Without cargo an existing build is used.
+* FT8 / FT4 needs a module Worker and WebAssembly (every current browser)
+  and a browser clock on UTC (NTP; the operating systems do this by
+  default), see "FT8 / FT4 decoding".
 * For video and sound the browser needs WebCodecs (`VideoDecoder`,
   `AudioDecoder`) and `AudioWorklet` (the narrowband sound too). Browsers
   only offer these on a **secure context**: HTTPS, or `http://localhost`.
@@ -146,7 +161,9 @@ checkouts instead of the pinned git dependencies.
 ## Build
 
 ```sh
-npm run build        # -> dist/ (about 215 kB JS / 71 kB gzipped, 52 kB CSS / 10 kB gzipped; no web fonts, no CDN)
+npm run build        # -> dist/ (about 234 kB JS / 77 kB gzipped, 56 kB CSS / 11 kB gzipped; no web fonts, no CDN)
+                     #    + the FT8 worker (4 kB) and plutosat_ft8.wasm (244 kB, 95 kB gzipped),
+                     #    loaded only when decoding is switched on
 ```
 
 Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
@@ -159,7 +176,9 @@ npm test             # unit tests (node:test): binary frames (NB audio / meter, 
                      # subscriptions, reconnect, server clock, frequency and symbol-rate helpers, the
                      # narrowband arithmetic (S-meter, click-to-tune, mode changes, passbands), the NB
                      # audio timeline and gap filling, HamUI's NB band plan, the epoch rules of HamUI's
-                     # SyncCore, the hamui/media imports and the AudioStreamPlayer contract the player uses
+                     # SyncCore, the hamui/media imports and the AudioStreamPlayer contract the player uses,
+                     # FT8: slot timing, the counter -> UTC mapping, the worker stream, the decode rows,
+                     # and a synthesized slot through NbFt8 and plutosat-ft8's worker with the wasm
 npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
 npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
@@ -191,7 +210,13 @@ dial 1 kHz below the click; a second browser gets a second session on
 another channel and the first one shows its marker; the fifth browser gets
 "no free channel" with the four holders listed, can watch the overview only
 and gets a receiver when another browser leaves the view; the phone layout
-puts the waterfall and the receiver (VFO, S-meter, sound) first.
+puts the waterfall and the receiver (VFO, S-meter, sound) first. FT8: the
+simulated transponder has no FT8 signals, so the test synthesizes a slot
+with three messages (plutosat-ft8's encoder, `test/e2e/ft8-slot.mjs`) and
+feeds it as kind-5 blocks of a fake session into the page's decoder (from
+`NbFt8.push` on: the UTC mapping, the bundled worker and wasm, the
+DecodeList, a click highlighting the signal), with the callsign set in
+Settings; on the phone the list opens under the S-meter.
 
 ### Simulated daemon
 
@@ -227,7 +252,9 @@ src/freq.js              downlink <-> IF <-> slot offset, symbol rate presets an
 src/nb/
   controller.js          the narrowband session: nb.open / nb.set / nb.close, replies, the channel table
   tuning.js              S-meter, click-to-tune, mode changes, passbands (pure)
-  audio.js, timeline.js  12 kHz PCM into AudioStreamPlayer, the sample-counter / gap rules
+  audio.js, timeline.js  12 kHz PCM into AudioStreamPlayer, the sample-counter / restart rules
+  ft8.js                 FT8 / FT4: the session's audio into plutosat-ft8's worker, the decodes
+  ft8-time.js            slot timing, sample counter -> UTC, the contiguous stream for the worker (pure)
 src/api/
   rest.js                REST client, ServerClock (daemon monotonic clock -> performance.now())
   socket.js              /ws: reconnect with backoff, resubscribe, ping, sequence gaps
@@ -240,12 +267,12 @@ src/ui/
   app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
   login.js               login page and admin dialog
   widgets/               dashboard cards: spectrum, video, status, constellation, control, radio, events;
-                         nb-overview, nb-receiver, nb-zoom, nb-users (narrowband)
+                         nb-overview, nb-receiver, nb-zoom, nb-decodes, nb-users (narrowband)
 src/css/app.css          page layout and card internals
 test/unit/               node:test unit tests
 test/e2e/e2e.mjs         headless browser test against plutosatd --sim (DATV)
-test/e2e/nb.mjs          the same for the narrowband view
-tools/                   make-test-ts.mjs, ws-probe.mjs
+test/e2e/nb.mjs          the same for the narrowband view (and FT8: ft8-slot.mjs synthesizes a slot)
+tools/                   make-test-ts.mjs, ws-probe.mjs, build-ft8-wasm.mjs
 ```
 
 ## How playback works
@@ -360,6 +387,55 @@ messages.
   (`no_free_channel`): the receiver card lists who holds them and offers
   "Watch the overview only" (the overview and the markers stay live) and
   "Try again".
+
+## FT8 / FT4 decoding
+
+The browser decodes the foreground user's receiver (this browser's
+narrowband session); the board will decode one background channel on its
+ARM (a daemon feature, not this page).
+
+* **On / off.** "Decode: Off · FT8 · FT4" in the receiver card (kept in the
+  browser). Turning it on switches the receiver to USB if it was in LSB or
+  CW (the decoder searches 100 - 3100 Hz of audio; the 3 kHz filter is
+  best, a slow AGC better than a fast one). The decoder runs while the
+  Narrowband view is shown, whether the sound is on or not: it takes the
+  same 12 kHz kind-5 blocks that go to `AudioStreamPlayer`.
+* **The decoder.** plutosat-ft8's module Worker (`js/ft8-worker.js`, the
+  wasm loaded by `js/ft8.js`) collects the audio, cuts it at the UTC slot
+  boundaries (15 s FT8, 7.5 s FT4) and decodes each slot when it is
+  complete (some 20-100 ms in a desktop browser). The worker and the
+  wasm are only fetched when decoding is turned on.
+* **UTC.** The board's wall clock is not used (it may say 2024). Each
+  sample's UTC is derived from the browser's clock and the daemon's
+  monotonic stamps (`src/nb/ft8-time.js`): the kind-5 receive stamp
+  (`recvUs`, when the ring data that completed the block was read) is
+  mapped to the browser's `performance.now()` with the daemon clock offset
+  (`/api/info` `clock.mono_us`, `pong.mono_us`; half the round trip taken
+  as the one-way delay), then to UTC with `Date.now() - performance.now()`;
+  the demodulator delay (`audio_delay_ms`) is subtracted, and the sample
+  counter (12000 per second) places every sample. Stamps can only be late,
+  so the estimate is the minimum over the last 10 s, which also follows the
+  drift between the board's sample clock and the browser's. Before the
+  daemon offset is known, or without `recvUs`, the blocks' arrival times
+  in the browser are used (the status line says which). **Assumption: the
+  browser's clock is on UTC (NTP), as WSJT-X assumes of the PC's clock**;
+  FT8 tolerates about ±2 s (the decodes' DT shows the error). The stream to
+  the worker is kept contiguous (it counts samples): lost blocks and
+  counter gaps are filled with silence, a clock estimate moving back drops
+  as many samples.
+* **Decodes.** In the "FT8 / FT4 decodes" card (HamUI `DecodeList`: rows
+  per slot, CQ and messages to your call highlighted, All / CQ / To me) and,
+  the newest one in a strip under the receiver's S-meter. On phones the
+  layout has no decodes card: a tap on the strip opens the list under the
+  S-meter (in place of the controls), another tap closes it. Clicking a
+  decode selects it: its signal (tone 0 at dial + audio frequency) is
+  marked on the zoom and the overview, no retune needed (no transmit).
+* **My callsign** (Settings, kept in the browser): messages to it are
+  highlighted, and the decoder resolves hashed calls (`<...>`) to it.
+* **Quick-tune buttons**: none. The AMSAT-DL narrowband plan
+  (2020-02-14) defines digimode segments (10489.540-.580 MHz up to 500 Hz,
+  10489.580-.650 MHz up to 2.7 kHz) but no FT8 or FT4 frequencies; the
+  segment the dial is in shows in the receiver card's status.
 
 ## Notes
 

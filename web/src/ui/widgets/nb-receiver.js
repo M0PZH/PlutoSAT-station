@@ -1,6 +1,8 @@
 // This browser's narrowband receiver: the VFO (downlink frequency digits and
 // a tuning knob), mode, filter and AGC presets, the S-meter (from the 10 Hz
-// meter messages), sound (on / volume / mute) and the session's figures.
+// meter messages), sound (on / volume / mute), FT8 / FT4 decoding (off /
+// FT8 / FT4; the newest decode under the S-meter, and on phones the whole
+// list there, opened by a tap) and the session's figures.
 // When all receivers are taken it says who holds them and offers to watch
 // the overview only.
 import { FrequencyDisplay, Knob, Meter, Segmented, bandplans, regionAt } from 'hamui';
@@ -8,6 +10,7 @@ import { sMeter, DEFAULT_S_CAL_DB, modeLabel, fineStep, MODES, DEFAULT_FILTERS, 
 import { formatMHz } from '../../freq.js';
 import { el, kvGrid, showError } from '../util.js';
 import { channelRows } from './nb-common.js';
+import { mountDecodeList, ft8Status } from './nb-decodes.js';
 
 const AGC_LABEL = { fast: 'Fast', medium: 'Med', slow: 'Slow', off: 'Off' };
 const filterLabel = (mode, hz) => (mode === 'cw' ? `${hz} Hz` : `${(hz / 1000).toFixed(1)} k`);
@@ -57,6 +60,17 @@ export default {
     const vol = new Knob(volEl, { min: 0, max: 100, step: 1, value: Math.round(store.state.nbVolume * 100), label: 'Volume', unit: '%', size: 'sm', defaultValue: 80 });
     const muteBtn = el('button', { class: 'ham-btn ham-btn-sm', type: 'button', 'aria-label': 'Mute' });
     const soundBtn = el('button', { class: 'ham-btn ham-btn-sm ham-btn-primary ps-nb-sound', type: 'button', text: 'Turn sound on' });
+    const decEl = el('div', { class: 'ham-seg ham-seg-sm ps-ft8-mode' });
+    const dec = new Segmented(decEl, { label: 'Decode FT8 / FT4', items: [{ value: 'off', label: 'Off' }, { value: 'FT8', label: 'FT8' }, { value: 'FT4', label: 'FT4' }], value: store.state.ft8Mode });
+
+    // FT8 / FT4: the newest decode under the S-meter; a tap opens the list
+    // there (on phones; with a decodes card on the page it scrolls to it)
+    const stripText = el('span', { class: 'ps-ft8-text' });
+    const stripState = el('span', { class: 'ps-ft8-state ham-mono' });
+    const strip = el('button', { class: 'ps-ft8-strip', type: 'button', hidden: true, 'aria-expanded': 'false' }, [
+      el('span', { class: 'ps-ft8-chev', 'aria-hidden': 'true', text: '▸' }), stripState, stripText]);
+    const inline = el('div', { class: 'ps-ft8-inline', hidden: true });
+    let inlineList = null;
 
     const details = kvGrid([
       ['channel', 'Channel'], ['offset', 'Channel offset'], ['buffer', 'Audio buffer'], ['jitter', 'Arrival jitter'],
@@ -66,8 +80,10 @@ export default {
     const controls = el('div', { class: 'ps-nb-controls' }, [
       el('div', { class: 'ps-nb-head' }, [badge, freqEl]),
       meterEl,
+      strip, inline,
       el('div', { class: 'ps-nb-row' }, [modeEl, filterEl, agcEl]),
       el('div', { class: 'ps-nb-row ps-nb-audio' }, [tuneEl, volEl, muteBtn, soundBtn]),
+      el('div', { class: 'ps-nb-row' }, [el('span', { class: 'ps-nb-label', text: 'Decode' }), decEl]),
     ]);
     if (size === 'L' && o.details) controls.append(details.root);
 
@@ -101,6 +117,40 @@ export default {
       render();
     });
     soundBtn.addEventListener('click', () => startSound());
+    offs.push(dec.on('change', (e) => {
+      const m = e.detail.value;
+      // the decoder wants USB (its search range is 100 - 3100 Hz of audio)
+      if (m !== 'off' && store.state.nbWant.mode !== 'usb') nb.set({ mode: 'usb' });
+      nb.ft8.setMode(m);
+    }));
+    const setInline = (open) => {
+      if (open && !inlineList) inlineList = mountDecodeList(inline, store, { compact: true });
+      inline.hidden = !open;
+      controls.classList.toggle('is-decodes', open);
+      strip.setAttribute('aria-expanded', String(open));
+      strip.querySelector('.ps-ft8-chev').textContent = open ? '▾' : '▸';
+      if (open) inlineList.list.scrollToEnd();
+    };
+    strip.addEventListener('click', () => {
+      const card = document.querySelector('.hd-card[data-type="nb-decodes"]');
+      if (card && inline.hidden) { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); return; }
+      setInline(inline.hidden);
+    });
+    const renderFt8 = () => {
+      const s = store.state;
+      dec.select(s.ft8Mode, { silent: true });
+      strip.hidden = s.ft8Mode === 'off';
+      if (strip.hidden && !inline.hidden) setInline(false);
+      const last = nb.ft8.history.at(-1);
+      stripState.textContent = s.ft8State === 'running' ? `${s.ft8Mode} ${s.ft8Stats?.decodes ?? 0}` : s.ft8Mode;
+      stripText.textContent = s.ft8State !== 'running' ? ft8Status(s).replace(/^FT[48] · /, '')
+        : last ? `${utc(last.time)} ${last.snr > 0 ? '+' : ''}${last.snr} ${last.message}` : 'listening… (decodes at the end of each slot)';
+      strip.classList.toggle('is-error', s.ft8State === 'error');
+    };
+    const utc = (ms) => new Date(ms).toISOString().slice(11, 19);
+    offs.push(store.watch(['ft8Mode', 'ft8State', 'ft8Stats'], renderFt8));
+    offs.push(store.on('ft8.decodes', renderFt8));
+    renderFt8();
     watchBtn.addEventListener('click', () => nb.watchOnly());
     retryBtn.addEventListener('click', () => nb.retry());
 
@@ -210,7 +260,8 @@ export default {
       destroy() {
         clearInterval(timer);
         offs.forEach((f) => f());
-        for (const c of [freq, meter, mode, filter, agc, tune, vol]) c.destroy?.();
+        inlineList?.destroy();
+        for (const c of [freq, meter, mode, filter, agc, tune, vol, dec]) c.destroy?.();
       },
     };
   },

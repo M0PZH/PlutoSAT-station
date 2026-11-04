@@ -125,3 +125,25 @@ html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(
   .ps-dash[data-view="nb"] .hd-board > [data-type="nb-receiver"][data-size="L"] { grid-row: span 5; }
   .ps-toolbar-right > .ham-badge { display: none; }
 }
+
+/* FT8 / FT4 decodes: the receiver's strip and inline list, the decodes card */
+.ps-nb-label { color: var(--ham-fg-muted); font-size: 12px; }
+.ps-ft8-strip { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 4px 8px; border: 1px solid var(--ham-border);
+  border-radius: var(--ham-radius-md); background: var(--ham-surface-2); color: var(--ham-fg); font: 12px var(--ham-font-mono); text-align: left; cursor: pointer; }
+.ps-ft8-strip:hover { border-color: var(--ham-border-strong); }
+.ps-ft8-strip.is-error { border-color: color-mix(in srgb, var(--ham-tx) 50%, transparent); }
+.ps-ft8-strip[hidden] { display: none; }
+.ps-ft8-chev { color: var(--ham-fg-faint); flex: none; }
+.ps-ft8-state { color: var(--ham-accent); flex: none; }
+.ps-ft8-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ps-ft8-inline { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 220px; }
+.ps-ft8-inline[hidden] { display: none; }
+/* the inline list replaces the controls below the S-meter while open */
+.ps-nb-controls.is-decodes { flex: 1; min-height: 0; }
+.ps-nb-controls.is-decodes > .ps-nb-row, .ps-nb-controls.is-decodes > .ps-kv { display: none; }
+.ps-ft8-list.ham-decodes { flex: 1 1 auto; min-height: 0; }
+.ps-ft8-list .ham-decodes-body { height: auto; flex: 1 1 0; }
+.hd-card[data-type="nb-decodes"] .hd-card-body { padding: 4px 8px 8px; }
+.ps-ft8-off p { margin: 0 0 8px; }
+.ps-ft8-off[hidden], .ps-ft8-err[hidden] { display: none; }
+.ps-ft8-err { margin: 0; color: var(--ham-tx); font-size: 12px; }

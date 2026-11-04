@@ -15,11 +15,17 @@
 // channel" with the holders listed and can watch the overview only, and gets
 // a receiver once one is free; leaving the view closes the receiver; phone
 // layout (waterfall and receiver first, no horizontal scroll); screenshots.
+// FT8: the simulated band has no FT8 signals, so the test synthesizes a slot
+// (plutosat-ft8's encoder, ft8-slot.mjs) and feeds it as the session's
+// kind-5 blocks into the page's decoder (the real path from NbFt8.push on:
+// UTC mapping, the bundled worker and wasm, DecodeList, select -> marker);
+// the session's own blocks are held back meanwhile.
 import { chromium } from 'playwright-core';
 import { mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
+import { ft8Slot } from './ft8-slot.mjs';
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, v, i, all) => (v.startsWith('--') ? [...a, [v.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : true]] : a), []));
 const URL0 = args.url ?? 'http://127.0.0.1:18094';
@@ -98,6 +104,31 @@ const meterSamples = (page, ms) => page.evaluate((t) => new Promise((res) => {
   const off = window.plutosat.store.on('nb.meter', (f) => out.push(f.levelDb));
   setTimeout(() => { off(); res(out); }, t);
 }), ms);
+
+/**
+ * Feed a synthesized slot into the page's FT8 decoder as kind-5 blocks of a
+ * fake session, on a timeline `ago` seconds in the past (arrival stamps).
+ * Returns the UTC (s) of the slot.
+ */
+async function feedFt8(page, pcm, { lead = 3.2, period = 15, ago = 40 } = {}) {
+  return page.evaluate(async ([b64, lead, period, ago]) => {
+    const raw = atob(b64), bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    const pcm = new Int16Array(bytes.buffer);
+    const ft8 = window.plutosat.nb.ft8;
+    if (!ft8._push) { ft8._push = ft8.push.bind(ft8); ft8.push = () => {}; }   // hold back the session's own audio
+    ft8.reset();
+    const nowUtc = Date.now() / 1000, nowPerf = performance.now() / 1000;
+    const slot = Math.floor((nowUtc - ago) / period) * period;
+    const s0 = slot - lead;              // UTC of counter 0
+    for (let c = 0; c + 360 <= pcm.length; c += 360) {
+      const utcEnd = s0 + (c + 360) / 12000 + 0.003 + (c % 7) / 1000;
+      ft8._push({ session: 9999, counter: c, samples: 360, sampleRate: 12000, recvUs: null, at: utcEnd - nowUtc + nowPerf, pcm: pcm.slice(c, c + 360) });
+      if (c % 36000 === 0) await new Promise((r) => setTimeout(r, 0));
+    }
+    return slot;
+  }, [Buffer.from(pcm.buffer).toString('base64'), lead, period, ago]);
+}
 
 try {
   // ------------------------------------------------------------ A: open, overview, zoom
@@ -183,6 +214,49 @@ try {
   check('A: S-meter higher on the strong SSB station than on the band noise', Math.max(...vm) > -88, `max ${Math.max(...vm).toFixed(1)} dBFS over ${(vm.length / 10).toFixed(1)} s`);
   await shot(a, 'nb-desktop-usb');
 
+  // ------------------------------------------------------------ FT8: callsign, decoder on, a synthesized slot
+  await a.click('button:has-text("Settings")');
+  await a.fill('.ps-settings input[placeholder^="e.g."]', 'dl1abc');
+  await a.click('.ps-settings button:has-text("Done")');
+  check('FT8: my callsign saved (upper case, kept in the browser)', await waitFor(a, () => window.plutosat.state.myCall === 'DL1ABC'
+    && JSON.parse(localStorage.getItem('plutosat-settings')).myCall === 'DL1ABC', null, 3000),
+    JSON.stringify(await a.evaluate(() => [window.plutosat.state.myCall, localStorage.getItem('plutosat-settings')])));
+  await a.click('.hd-card[data-type="nb-receiver"] .ps-ft8-mode button:has-text("FT8")');
+  check('FT8: the decoder (worker + wasm from dist) is running', await waitFor(a, () => window.plutosat.state.ft8State === 'running', null, 10000),
+    JSON.stringify(await a.evaluate(() => [window.plutosat.state.ft8State, window.plutosat.state.ft8Error])));
+  const slotPcm = await ft8Slot([
+    { text: 'CQ G4ABC IO91', freq: 800, snr: -8 },
+    { text: 'DL1ABC F4XYZ JN18', freq: 1650, snr: -14 },
+    { text: 'EA4XYZ ON4ABC -12', freq: 2300, snr: -17 },
+  ]);
+  const t0 = Date.now();
+  const ftSlot = await feedFt8(a, slotPcm);
+  const decoded = await waitFor(a, () => document.querySelectorAll('.hd-card[data-type="nb-decodes"] .ham-decodes-row').length >= 3, null, 10000);
+  const rows = await a.evaluate(() => [...document.querySelectorAll('.hd-card[data-type="nb-decodes"] .ham-decodes-row')].map((r) => ({ text: r.textContent, me: r.classList.contains('is-me'), cq: r.classList.contains('is-cq') })));
+  const st = await a.evaluate(() => window.plutosat.state.ft8Stats);
+  check('FT8: all three decodes in the decode list', decoded && ['CQ G4ABC IO91', 'DL1ABC F4XYZ JN18', 'EA4XYZ ON4ABC -12'].every((m) => rows.some((r) => r.text.includes(m))),
+    `${rows.map((r) => r.text).join(' | ')} (${Date.now() - t0} ms, ${st.ms} ms decode, clock ${st.clock})`);
+  const slotRow = await a.evaluate(() => document.querySelector('.hd-card[data-type="nb-decodes"] .ham-decodes-cycle-row')?.textContent);
+  const hhmmss = new Date(ftSlot * 1000).toISOString().slice(11, 19);
+  check('FT8: the slot time is the UTC of the synthesized slot (browser clock)', slotRow === hhmmss, `${slotRow} (expected ${hhmmss})`);
+  check('FT8: dt about 0 (UTC mapping within 0.1 s)', await a.evaluate(() => window.plutosat.nb.ft8.history.slice(-3).every((r) => Math.abs(r.dt) <= 0.1)),
+    JSON.stringify(await a.evaluate(() => window.plutosat.nb.ft8.history.slice(-3).map((r) => r.dt))));
+  check('FT8: the message to my call is highlighted, the CQ marked', rows.some((r) => r.me && r.text.includes('DL1ABC F4XYZ')) && rows.some((r) => r.cq && r.text.includes('CQ G4ABC')));
+  check('FT8: the newest decode under the S-meter', await a.evaluate(() => /FT8 \d+/.test(document.querySelector('.ps-ft8-strip .ps-ft8-state')?.textContent ?? '')
+    && !!document.querySelector('.ps-ft8-strip .ps-ft8-text')?.textContent.match(/IO91|JN18|-12/)));
+  await a.click('.hd-card[data-type="nb-decodes"] .ham-decodes-row:has-text("CQ G4ABC")');
+  const selMark = await a.evaluate(() => {
+    const s = window.plutosat.state, w = s.nbWant;
+    const m = document.querySelector('.hd-card[data-type="nb-zoom"] .ps-pan').psPan.spectrum.markers.find((x) => x.label === 'G4ABC');
+    return { sel: s.ft8Selected?.call, rf: s.ft8Selected?.rfHz, want: w.freq_hz + s.lnbLo + 800, marker: m?.hz, onOverview: document.querySelector('.hd-card[data-type="nb-overview"] .ps-pan').psPan.spectrum.markers.some((x) => x.label === 'G4ABC') };
+  });
+  check('FT8: a click highlights the signal on the zoom and the overview (dial + audio frequency, no retune)', selMark.sel === 'G4ABC' && Math.abs(selMark.rf - selMark.want) < 3 && selMark.marker === selMark.rf && selMark.onOverview,
+    JSON.stringify(selMark));
+  await sleep(500);
+  await shot(a, 'nb-desktop-ft8');
+  await a.click('.hd-card[data-type="nb-receiver"] .ps-ft8-mode button:has-text("Off")');
+  check('FT8: off stops the decoder', await waitFor(a, () => window.plutosat.state.ft8State === 'off', null, 3000));
+
   // ------------------------------------------------------------ B: a second receiver
   const b = await nbPage();
   check('B: a second session', await waitFor(b, () => window.plutosat.state.nbState === 'open'));
@@ -232,6 +306,24 @@ try {
   await phone.evaluate(() => window.scrollTo(0, 700));
   await sleep(500);
   await shot(phone, 'nb-phone-scrolled');
+
+  // phone: FT8 decodes open under the S-meter (no decodes card in the phone layout)
+  await phone.evaluate(() => window.scrollTo(0, 0));
+  await phone.tap('.hd-card[data-type="nb-receiver"] .ps-ft8-mode button:has-text("FT8")');
+  await waitFor(phone, () => window.plutosat.state.ft8State === 'running', null, 10000);
+  await feedFt8(phone, slotPcm);
+  check('phone: decodes arrive (strip under the S-meter)', await waitFor(phone, () => /IO91|JN18|-12/.test(document.querySelector('.ps-ft8-strip .ps-ft8-text')?.textContent ?? ''), null, 10000));
+  await phone.tap('.ps-ft8-strip');
+  const inl = await phone.evaluate(() => {
+    const card = document.querySelector('.hd-card[data-type="nb-receiver"]');
+    const m = card.querySelector('.ps-nb-smeter').getBoundingClientRect(), l = card.querySelector('.ps-ft8-inline.ham-decodes')?.getBoundingClientRect();
+    return { rows: card.querySelectorAll('.ps-ft8-inline .ham-decodes-row').length, below: l ? l.top >= m.bottom - 1 : false, h: l?.height ?? 0, inCard: l ? l.bottom <= card.getBoundingClientRect().bottom + 1 : false };
+  });
+  check('phone: the decode list opens under the S-meter, inside the receiver card', inl.rows >= 3 && inl.below && inl.inCard && inl.h > 150, JSON.stringify(inl));
+  await sleep(400);
+  await shot(phone, 'nb-phone-ft8');
+  await phone.tap('.ps-ft8-strip');
+  check('phone: and collapses again', await phone.evaluate(() => document.querySelector('.ps-ft8-inline').hidden && !document.querySelector('.ps-nb-row').closest('.is-decodes')));
 
   const errs = [a, b, c, d, e, phone].flatMap((p) => p.errors);
   check('no page errors', errs.length === 0, errs.join(' | '));

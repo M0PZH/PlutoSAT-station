@@ -21,11 +21,13 @@ import nbOverview from './widgets/nb-overview.js';
 import nbReceiver from './widgets/nb-receiver.js';
 import nbZoom from './widgets/nb-zoom.js';
 import nbUsers from './widgets/nb-users.js';
+import nbDecodes from './widgets/nb-decodes.js';
 import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
-for (const w of [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers]) defineWidget(w);
+for (const w of [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes]) defineWidget(w);
 
-// Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first.
+// Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first;
+// the FT8 / FT4 decodes have a card on desktops and open under the receiver's S-meter on phones.
 const VIEWS = {
   datv: {
     label: 'DATV RX', subtitle: 'QO-100 DATV receive', storage: 'plutosat-layout',
@@ -37,8 +39,8 @@ const VIEWS = {
   },
   nb: {
     label: 'Narrowband', subtitle: 'QO-100 narrowband receive', storage: 'plutosat-nb-layout',
-    widgets: ['nb-overview', 'nb-receiver', 'nb-zoom', 'nb-users', 'events'],
-    wide: [['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nb-zoom', 'L'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
+    widgets: ['nb-overview', 'nb-receiver', 'nb-zoom', 'nb-decodes', 'nb-users', 'events'],
+    wide: [['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nb-zoom', 'L'], ['nb-decodes', 'L'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
     narrow: [['nb-overview', 'M'], ['nb-receiver', 'L'], ['nb-zoom', 'M'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
   },
 };
@@ -176,6 +178,7 @@ function openSettings(station) {
   const lnb = el('input', { class: 'ham-input ham-mono', type: 'text', inputmode: 'decimal', value: String(store.state.lnbLo / 1e6), disabled: fromStation });
   const sCal = el('input', { class: 'ham-input ham-mono', type: 'number', step: 1, min: -80, max: 40, value: String(store.state.sCalDb ?? DEFAULT_S_CAL_DB) });
   const pitch = el('input', { class: 'ham-input ham-mono', type: 'number', step: 50, min: 300, max: 2500, value: String(store.state.ssbPitch ?? DEFAULT_SSB_PITCH) });
+  const myCall = el('input', { class: 'ham-input ham-mono', type: 'text', autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false', maxlength: 12, placeholder: 'e.g. M0ABC', value: store.state.myCall || '' });
   const themeSel = el('select', { class: 'ham-select' }, [['dark', 'Dark'], ['light', 'Light'], ['auto', 'Follow the system']].map(([v, t]) => el('option', { value: v, text: t })));
   themeSel.value = theme.get();
   const sup = store.support;
@@ -201,6 +204,8 @@ function openSettings(station) {
         el('div', { class: 'ham-field' }, [el('label', { text: 'SSB click pitch (Hz)' }), pitch,
           el('div', { class: 'ham-field-help', text: 'A click on the waterfall in USB / LSB puts the signal at this audio frequency (CW: at the CW pitch).' })]),
       ]),
+      el('div', { class: 'ham-field' }, [el('label', { text: 'My callsign' }), myCall,
+        el('div', { class: 'ham-field-help', text: 'FT8 / FT4: messages to this call are highlighted in the decode list, and hashed calls (<...>) to it resolve. Kept in this browser.' })]),
       el('div', { class: 'ham-field' }, [el('label', { text: 'Theme' }), themeSel]),
       el('h4', { text: 'This browser' }),
       el('dl', { class: 'ps-kv ps-kv-small' }, supRows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v, 'data-tone': v === 'no' ? 'warn' : '' })])),
@@ -226,6 +231,8 @@ function openSettings(station) {
     const v = parseFloat(String(lnb.value).replace(',', '.'));
     if (!fromStation && Number.isFinite(v) && v > 0) station.saveSettings({ lnbLoOverride: v * 1e6 });
     const c = parseFloat(sCal.value), p = parseFloat(pitch.value);
+    const call = myCall.value.trim().toUpperCase();
+    if (/^[A-Z0-9/]{0,12}$/.test(call) && call !== (store.state.myCall || '')) station.saveSettings({ myCall: call });
     station.saveSettings({
       sCalDb: Number.isFinite(c) && c !== DEFAULT_S_CAL_DB ? Math.max(-80, Math.min(40, c)) : null,
       ssbPitch: Number.isFinite(p) && p !== DEFAULT_SSB_PITCH ? Math.max(300, Math.min(2500, p)) : null,

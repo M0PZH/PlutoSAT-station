@@ -1,6 +1,7 @@
 // Entry point: theme, session check, then the login page or the station.
 import 'hamui/css';          // HamUI core styles (vite.config.js)
 import 'hamui/css/video';    // VideoPanel
+import 'hamui/css/decodes';  // DecodeList (FT8 / FT4)
 import 'hamui-dashboard/css';
 import './css/app.css';
 import { theme } from 'hamui';

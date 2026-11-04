@@ -32,6 +32,10 @@ export function otherReceivers(state) {
  */
 export function receiverMarkers(state, { own = false, others = true } = {}) {
   const lnb = state.lnbLo, out = [];
+  // the FT8 / FT4 decode selected in a decode list: its signal (tone 0 and
+  // the 8 / 4 tones above it), in the default marker colour
+  const sel = state.ft8Selected;
+  if (sel?.rfHz != null) out.push({ hz: sel.rfHz, passband: [0, sel.mode === 'FT4' ? 83 : 50], label: sel.call || sel.from || sel.message?.split(' ')[1] || 'FT8' });
   const w = state.nbWant;
   if (own && state.nbSession && w?.freq_hz) {
     out.push({ hz: w.freq_hz + lnb, passband: rfPassband(w.mode, w.filter_hz, w.cw_pitch_hz), label: `You · ${modeLabel(w.mode)}`, own: true });
