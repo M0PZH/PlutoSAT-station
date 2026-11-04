@@ -486,7 +486,7 @@ request's type) and `id` (the request's `id`, null without one).
 
 `counters`: `frames` .. `overflows` are the RX core's own counters, summed
 over the core restarts of the run (each restart clears them in the core);
-`carrier_acq` its carrier frequency acquisitions, `false_lock` the carrier
+`ldpc_failed` counts frames whose LDPC decoding did not converge within the iteration limit — no loss by itself, BCH decides (`bch_failed`; e.g. a parity bit hit by an interference burst at high SNR before RX core 1.4.2); `carrier_acq` its carrier frequency acquisitions, `false_lock` the carrier
 loop's 1/1476 false-lock corrections (pilots on; the core's
 `CARRIER_ACQ[31:16]`), `retype` the frame types changed by its coherent
 decision. `watchdog` (1.5) counts the daemon's restarts of the core on a

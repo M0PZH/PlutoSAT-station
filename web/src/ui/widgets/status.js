@@ -58,7 +58,7 @@ export default {
     let more = null;
     if (size === 'L' && o.counters) {
       more = kvGrid([
-        ['ldpc', 'LDPC frames / failed'], ['bch', 'BCH corrected / failed'], ['ts_packets', 'TS packets'], ['cc', 'TS CC errors'],
+        ['ldpc', 'LDPC frames / not converged'], ['bch', 'BCH corrected / failed'], ['ts_packets', 'TS packets'], ['cc', 'TS CC errors'],
         ['fs', 'Sync found / lost'], ['acq', 'Carrier acq. / false lock'], ['pkt', 'Packets dropped'], ['agc', 'AGC gain'],
       ], 'ps-kv-2 ps-kv-small');
       root.append(more.root);
@@ -113,7 +113,9 @@ export default {
       const errs = (c.bch_failed || 0) + (c.ts_cc_errors || 0) + (c.crc_errors || 0) + (c.pkt_dropped || 0) + (c.overflows || 0);
       main.set('err', s?.error ? s.error : s ? `${errs}` : '—', s?.error || errs ? 'warn' : '');
       if (more) {
-        more.set('ldpc', `${c.ldpc_frames ?? 0} / ${c.ldpc_failed ?? 0}`, c.ldpc_failed ? 'warn' : '');
+        // LDPC not converged in 30 iterations is no loss by itself: BCH decides
+        // (e.g. a wrong parity bit after an interference burst); BCH failed warns
+        more.set('ldpc', `${c.ldpc_frames ?? 0} / ${c.ldpc_failed ?? 0}`);
         more.set('bch', `${c.bch_corrected ?? 0} / ${c.bch_failed ?? 0}`, c.bch_failed ? 'warn' : '');
         more.set('ts_packets', c.ts_packets ?? 0);
         more.set('cc', c.ts_cc_errors ?? 0, c.ts_cc_errors ? 'warn' : '');
