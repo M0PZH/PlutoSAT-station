@@ -363,14 +363,13 @@ struct Run {
     /// pilots (any code rate) since the last scan update.
     pls_decode: bool,
     /// The false-lock watchdog (fixed MODCOD) and what it saw since its
-    /// last update: decoded / failed frames, a header decode that shows the
-    /// frame sync on the headers.
+    /// last update: decoded / failed frames, a decode of the loaded code.
     wd: Option<Watchdog>,
     wd_ok: u32,
     wd_failed: u32,
     wd_header: bool,
-    /// PLS_DATA's last count and code (u32::MAX: none since the restart).
-    pls_prev: Option<(u16, u32)>,
+    /// PLS_DATA's last decode count.
+    pls_prev: Option<u16>,
 }
 
 /// The debug log's record of one loaded hypothesis.
@@ -516,7 +515,7 @@ impl Run {
         self.pls_found = None;
         self.pls_confirm = false;
         self.pls_decode = false;
-        self.pls_prev = self.hw.pls_data().map(|v| ((v >> 16) as u16, u32::MAX));
+        self.pls_prev = self.hw.pls_data().map(|v| (v >> 16) as u16);
         if let Some(w) = self.wd.as_mut() {
             w.restarted();
         }
@@ -673,26 +672,23 @@ impl Run {
         Ok(())
     }
 
-    /// A PLS_DATA reading for the watchdog: a new decode that shows the
-    /// frame sync on the headers. The frame sync tracks the frame length of
-    /// the loaded pilots setting (the same for every QPSK code rate), so a
-    /// real header it finds is a QPSK normal-frame code with those pilots:
-    /// the loaded code, or another one (a transmitter on another code
-    /// rate) twice in a row. A false lock on nearly identical frames reads
-    /// the same symbols in every frame and may decode them consistently,
-    /// but as other codes (seen on the board: "8psk3/5" in every frame of
-    /// an 8 s false lock with qpsk9/10 pilots loaded, "reserved31").
+    /// A PLS_DATA reading: a new confident decode of a QPSK normal-frame
+    /// code with the loaded pilots (the frame sync tracks their frame
+    /// length, the same for every QPSK code rate) is a header for the scan's
+    /// false-lock signature; one of the loaded code is the watchdog's header
+    /// evidence (`watchdog.rs`: it defers the restart; a false lock on
+    /// nearly identical frames may decode its wrong symbols consistently,
+    /// as some code).
     fn pls_header(&mut self, v: u32) {
         let n = (v >> 16) as u16;
-        if self.pls_prev.is_some_and(|(n0, _)| n0 == n) {
+        if self.pls_prev == Some(n) {
             return;
         }
+        self.pls_prev = Some(n);
         let d = PlsDecode::from_reg(v);
-        let prev = self.pls_prev.map(|(_, c)| c);
-        self.pls_prev = Some((n, d.code()));
         let header = d.valid && d.confident && d.qpsk().is_some() && d.pilots == self.hyp.pilots;
         self.pls_decode |= header;
-        if header && (d.qpsk() == Some(self.hyp.modcod) || prev == Some(d.code())) {
+        if header && d.qpsk() == Some(self.hyp.modcod) {
             self.wd_header = true;
             if self.hyp_dbg.hdr_at.is_none() {
                 self.hyp_dbg.hdr_at = Some(self.hyp_dbg.el());

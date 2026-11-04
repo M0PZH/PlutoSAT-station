@@ -6,30 +6,31 @@
 //! the PLS decoder decodes no header, for seconds (on the board 1-20 s,
 //! once more than 30 s, at 1 MS/s); the next restart has the usual chance
 //! of acquiring right. The watchdog restarts the core when the frame sync
-//! has been locked for [`Watchdog::timeout_s`] without any evidence of a
-//! right acquisition:
+//! has been locked for [`Watchdog::timeout_s`] with at least half that
+//! many failed frames (the core puts out the frames it finds) and
 //!
-//! * a frame that decodes (BCH ok), or
-//! * with the PLS decoder (core >= 1.2) a header decode that shows the
-//!   frame sync on the headers: a confident decode of the loaded code, or
-//!   of another QPSK normal-frame code with the loaded pilots twice in a
-//!   row (a transmitter on another code rate: a restart would not help).
-//!   The frame sync tracks the frame length of the loaded pilots, the same
-//!   for every QPSK code rate, so the headers it finds can only be such
-//!   codes; a false acquisition on nearly identical frames reads the same
-//!   wrong symbols in every frame and may decode them consistently, but
-//!   as other codes (on the board: 8psk3/5 in every frame of an 8 s false
-//!   lock with qpsk9/10 pilots loaded; reserved31) (`slot.rs`
-//!   `pls_header`);
+//! * no frame that decodes (BCH ok), and
+//! * with the PLS decoder (core >= 1.2) no confident decode of the loaded
+//!   code (MODCOD and pilots) (`slot.rs` `pls_header`).
 //!
-//! and with at least half that many failed frames in the interval (the core
-//! puts out the frames it finds). A correctly locked signal that fades keeps
-//! its headers decoding far below the threshold of its frames (the PLS
-//! code is decoded at much lower Es/N0 than any QPSK code rate), so it does
-//! not fire; a fade that takes the headers too and leaves the frame sync
-//! flywheeling for the whole timeout costs one re-acquisition when the
-//! signal comes back. Without the PLS decoder only decoded frames count and
-//! the timeout is twice as long.
+//! A header decode only defers the restart, up to [`HEADER_DEFER`]
+//! timeouts without a decoded frame: a false acquisition on nearly
+//! identical frames reads the same wrong symbols in every frame and may
+//! decode them consistently, as some code (on the board: 8psk3/5,
+//! reserved31, qpsk9/10 without pilots with qpsk9/10 pilots loaded, and
+//! qpsk5/6 pilots for 9.6 s); a decode of the loaded code itself is just
+//! less likely. Decodes of other codes count for nothing: a transmitter on
+//! another code rate (frames failing, the headers of its code decoding)
+//! gets restarts (with the backoff below) that do not help, but cost
+//! nothing either. A correctly locked signal that fades keeps its headers
+//! decoding far below the threshold of its frames (the PLS code is decoded
+//! at much lower Es/N0 than any QPSK code rate), so a fade restarts the
+//! core only after `HEADER_DEFER` timeouts; one that takes the headers too
+//! and leaves the frame sync flywheeling for a timeout costs one
+//! re-acquisition when the signal comes back. Right acquisitions on the
+//! board decoded their first frame at most 1.7 s after their first header
+//! (1 MS/s: about 3 timeouts). Without the PLS decoder only decoded frames count
+//! and the timeout is twice as long.
 //!
 //! The timeout is `max(frames x T_frame, min_s)` (12 frames, at least
 //! 0.5 s: 0.5 s at 1 MS/s, 1.2 s at 333 kS/s, 12 s at 33 kS/s). On the
@@ -41,9 +42,9 @@
 //! for costs its timeout, hence the short timeout. It
 //! runs from the first status reading with the frame sync locked; after
 //! the frame sync has been out of lock for a timeout it starts again. A
-//! run of restarts without evidence in between (no signal the core can
-//! decode, e.g. the frame sync locking on noise or on an undecodable
-//! signal) doubles the timeout from the 6th restart on, up to 8 x.
+//! run of restarts without a decoded frame in between (no signal the core
+//! can decode, e.g. the frame sync locking on noise or on another code
+//! rate) doubles the timeout from the 6th restart on, up to 8 x.
 //!
 //! The MODCOD scan does not use it: it has its own restarts of a hint and
 //! of the found code (`scan.rs`).
@@ -90,10 +91,12 @@ pub struct WdObs {
     pub ok_frames: u32,
     /// Frames that failed (BCH / LDPC).
     pub failed_frames: u32,
-    /// A PLS header decode that shows the frame sync on the headers (see
-    /// the module documentation).
+    /// A confident PLS decode of the loaded code (MODCOD and pilots).
     pub header: bool,
 }
+
+/// Timeouts that header decodes can defer a restart without a decoded frame.
+pub const HEADER_DEFER: f64 = 6.0;
 
 /// Restarts in a row without evidence before the timeout doubles.
 pub const BACKOFF_AFTER: u32 = 5;
@@ -109,9 +112,13 @@ pub struct Watchdog {
     since: Option<f64>,
     /// Failed frames in the suspect interval.
     failed: u32,
+    /// Since the frame sync locked without a decoded frame (header
+    /// decodes do not end it), and its failed frames.
+    nodec: Option<f64>,
+    nodec_failed: u32,
     /// The frame sync is out of lock since.
     unlocked: Option<f64>,
-    /// Restarts since the last evidence.
+    /// Restarts since the last decoded frame.
     streak: u32,
     /// Restarts so far.
     pub fires: u64,
@@ -121,7 +128,7 @@ impl Watchdog {
     /// `frame_s`: the PLFRAME duration of the loaded code; `pls`: the core
     /// has the PLS decoder.
     pub fn new(cfg: WatchdogCfg, frame_s: f64, pls: bool) -> Watchdog {
-        Watchdog { cfg, frame_s, pls, since: None, failed: 0, unlocked: None, streak: 0, fires: 0 }
+        Watchdog { cfg, frame_s, pls, since: None, failed: 0, nodec: None, nodec_failed: 0, unlocked: None, streak: 0, fires: 0 }
     }
 
     pub fn enabled(&self) -> bool {
@@ -144,7 +151,7 @@ impl Watchdog {
         (self.cfg.frames / 2.0 * if self.pls { 1.0 } else { 2.0 }).ceil() as u32
     }
 
-    /// Restarts since the last evidence.
+    /// Restarts since the last decoded frame.
     pub fn streak(&self) -> u32 {
         self.streak
     }
@@ -157,10 +164,8 @@ impl Watchdog {
     /// Feed an observation at time `t`; true: restart the core now (then
     /// call [`Watchdog::restarted`]).
     pub fn update(&mut self, t: f64, o: WdObs) -> bool {
-        if o.ok_frames > 0 || (self.pls && o.header) {
-            self.since = None;
-            self.failed = 0;
-            self.unlocked = None;
+        if o.ok_frames > 0 {
+            self.restarted();
             self.streak = 0;
             return false;
         }
@@ -170,28 +175,39 @@ impl Watchdog {
         if !o.fs_locked {
             let u = *self.unlocked.get_or_insert(t);
             if t - u >= self.base_s() {
-                // the signal went away: a new interval when it comes back
-                self.since = None;
-                self.failed = 0;
+                // the signal went away: new intervals when it comes back
+                self.restarted();
+                self.unlocked = Some(u);
             }
             return false;
         }
         self.unlocked = None;
-        let since = *self.since.get_or_insert(t);
-        self.failed += o.failed_frames;
-        if t - since >= self.timeout_s() && self.failed >= self.min_failed() {
+        let nodec = *self.nodec.get_or_insert(t);
+        self.nodec_failed += o.failed_frames;
+        let timeout = self.timeout_s();
+        let mut fire = t - nodec >= HEADER_DEFER * timeout && self.nodec_failed >= self.min_failed();
+        if self.pls && o.header {
+            self.since = None;
+            self.failed = 0;
+        } else {
+            let since = *self.since.get_or_insert(t);
+            self.failed += o.failed_frames;
+            fire |= t - since >= timeout && self.failed >= self.min_failed();
+        }
+        if fire {
             self.fires += 1;
             self.streak += 1;
-            return true;
         }
-        false
+        fire
     }
 
-    /// The core was restarted (by the watchdog or reloaded): a new
-    /// interval; the backoff stays.
+    /// The core was restarted (by the watchdog or reloaded): new
+    /// intervals; the backoff stays.
     pub fn restarted(&mut self) {
         self.since = None;
         self.failed = 0;
+        self.nodec = None;
+        self.nodec_failed = 0;
         self.unlocked = None;
     }
 }
@@ -312,14 +328,22 @@ mod tests {
         for _ in 0..10 {
             assert!(!step(&mut w, &mut t, WdObs { fs_locked: true, ok_frames: 6, ..Default::default() }));
         }
-        // a fade: frames fail, the headers keep decoding: never
-        for _ in 0..300 {
-            assert!(!step(&mut w, &mut t, WdObs { fs_locked: true, failed_frames: 6, header: true, ..Default::default() }));
-        }
-        // headers decoded now and then (every 1.8 s): never
-        for k in 0..300 {
-            let o = WdObs { fs_locked: true, failed_frames: 6, header: k % 2 == 0, ..Default::default() };
-            assert!(!step(&mut w, &mut t, o));
+        // a fade: frames fail, the headers keep decoding (now and then):
+        // a restart only after HEADER_DEFER timeouts without a decoded frame
+        for every in [1, 2] {
+            let t0 = t;
+            let mut fired = None;
+            for k in 0..300 {
+                let o = WdObs { fs_locked: true, failed_frames: 6, header: k % every == 0, ..Default::default() };
+                if step(&mut w, &mut t, o) {
+                    fired = Some(t - t0);
+                    break;
+                }
+            }
+            let f = fired.expect("no restart");
+            assert!(f >= HEADER_DEFER * w.base_s() && f <= HEADER_DEFER * w.base_s() + 0.41, "{f}");
+            w.restarted();
+            step(&mut w, &mut t, WdObs { fs_locked: true, ok_frames: 6, ..Default::default() });
         }
         // the frame sync loses lock (signal gone): never, however long
         for _ in 0..300 {
@@ -399,6 +423,25 @@ mod tests {
         for k in 1..100 {
             assert!(!w.update(k as f64 * 0.2, WdObs { fs_locked: true, failed_frames: 2, ..Default::default() }));
         }
+    }
+
+    #[test]
+    fn a_false_lock_that_decodes_the_loaded_code() {
+        // the board's false acquisitions decode their wrong symbols
+        // consistently now and then; even as the loaded code they defer
+        // the restart HEADER_DEFER timeouts at most
+        let tf = frame_s(true, 333_333.3);
+        let mut w = Watchdog::new(WatchdogCfg::default(), tf, true);
+        let mut fired = None;
+        for k in 1..200 {
+            let o = WdObs { fs_locked: true, failed_frames: 2, header: k % 4 == 0, ..Default::default() };
+            if w.update(k as f64 * 0.2, o) {
+                fired = Some(k as f64 * 0.2);
+                break;
+            }
+        }
+        let f = fired.expect("no restart");
+        assert!((f - 0.2 - HEADER_DEFER * w.base_s()).abs() < 0.21, "{f}");
     }
 
     #[test]
