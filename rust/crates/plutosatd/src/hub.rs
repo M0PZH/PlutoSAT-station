@@ -44,6 +44,8 @@ pub enum Stream {
     /// The preview of what the TX slot sends (its TS demultiplexed).
     TxVideo(u8),
     TxAudio(u8),
+    /// The background FT8 / FT4 decoder's decodes.
+    Ft8,
 }
 
 impl Stream {
@@ -61,6 +63,7 @@ impl Stream {
             Stream::TxStatus(n) => format!("tx{n}.status"),
             Stream::TxVideo(n) => format!("tx{n}.video"),
             Stream::TxAudio(n) => format!("tx{n}.audio"),
+            Stream::Ft8 => "ft8".into(),
         }
     }
 
@@ -80,6 +83,7 @@ impl Stream {
             "nb.zoom" => return Some(Stream::NbZoom),
             "radio" => return Some(Stream::Radio),
             "events" => return Some(Stream::Events),
+            "ft8" => return Some(Stream::Ft8),
             _ => {}
         }
         if let Some(rest) = s.strip_prefix("tx") {
@@ -404,7 +408,7 @@ mod tests {
 
     #[test]
     fn names() {
-        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::NbSpectrum, Stream::NbZoom, Stream::Radio, Stream::Events, Stream::TxStatus(0), Stream::TxVideo(0), Stream::TxAudio(0)] {
+        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::NbSpectrum, Stream::NbZoom, Stream::Radio, Stream::Events, Stream::TxStatus(0), Stream::TxVideo(0), Stream::TxAudio(0), Stream::Ft8] {
             assert_eq!(Stream::parse(&s.name()), Some(s));
         }
         assert_eq!(Stream::parse("rx2.video"), None);

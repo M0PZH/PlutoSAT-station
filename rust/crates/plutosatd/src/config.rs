@@ -17,6 +17,7 @@ pub struct Config {
     pub rx1: SlotCfg,
     pub spectrum: SpectrumCfg,
     pub nb: NbCfg,
+    pub ft8: Ft8Cfg,
     pub tx: TxCfg,
     pub ws: WsCfg,
     pub hardware: HwCfg,
@@ -34,7 +35,8 @@ impl Config {
     }
 
     pub fn parse(s: &str) -> Result<Config, String> {
-        let c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        let mut c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        c.ft8 = c.ft8.normalised();
         c.radio.validate()?;
         for (i, s) in [&c.rx0, &c.rx1].iter().enumerate() {
             s.rx.validate(c.radio.adc_rate_hz).map_err(|e| format!("rx{i}: {e}"))?;
@@ -42,6 +44,7 @@ impl Config {
         }
         c.spectrum.validate()?;
         c.nb.validate().map_err(|e| format!("nb: {e}"))?;
+        c.ft8.validate().map_err(|e| format!("ft8: {e}"))?;
         c.tx.validate(c.radio.adc_rate_hz).map_err(|e| format!("tx: {e}"))?;
         Ok(c)
     }
@@ -488,6 +491,108 @@ impl NbCfg {
             return Err(format!("recentre_hz {} outside 2000..15000", self.recentre_hz));
         }
         Ok(())
+    }
+}
+
+/// The background FT8 / FT4 decoder (`[ft8]`, `PUT /api/ft8`; api.md 6.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Ft8Cfg {
+    /// Run the decoder.
+    pub enabled: bool,
+    /// "FT8" or "FT4".
+    pub mode: String,
+    /// "channel": a narrowband channel of its own (one of the four user
+    /// channels); "session": the audio of a user's session tuned to
+    /// `freq_hz` in USB (no channel taken; idle while there is none).
+    pub source: String,
+    /// USB dial frequency, IF Hz (downlink = + radio.lnb_lo_hz).
+    pub freq_hz: f64,
+    /// Channel source: SSB filter (2400, 2700, 3000) and AGC preset.
+    pub filter_hz: f64,
+    pub agc: String,
+    /// Decoder passes (1 = no signal subtraction; each pass costs about
+    /// 0.5 .. 1.5 s of an A9 core on a busy slot).
+    pub passes: usize,
+    /// Candidates per pass (0 = the mode's default, 300 FT8 / 200 FT4).
+    pub max_candidates: usize,
+    /// Audio range searched, Hz.
+    pub freq_min_hz: f64,
+    pub freq_max_hz: f64,
+    /// Decodes kept for `GET /api/ft8/decodes`.
+    pub history: usize,
+    /// Nice value of the decoder thread (0..19): the receive threads come first.
+    pub nice: i32,
+}
+
+impl Default for Ft8Cfg {
+    fn default() -> Self {
+        Ft8Cfg {
+            enabled: false,
+            mode: "FT8".into(),
+            source: "channel".into(),
+            freq_hz: 739.544e6,
+            filter_hz: 3000.0,
+            agc: "slow".into(),
+            passes: 2,
+            max_candidates: 0,
+            freq_min_hz: 100.0,
+            freq_max_hz: 3100.0,
+            history: 1000,
+            nice: 10,
+        }
+    }
+}
+
+impl Ft8Cfg {
+    /// Validate and normalise (mode in capitals, source in lower case).
+    pub fn validate(&self) -> Result<(), String> {
+        if !["FT8", "FT4"].contains(&self.mode.as_str()) {
+            return Err(format!("mode '{}' (FT8 or FT4)", self.mode));
+        }
+        if !["channel", "session"].contains(&self.source.as_str()) {
+            return Err(format!("source '{}' (channel or session)", self.source));
+        }
+        if !(1e6..=6e9).contains(&self.freq_hz) {
+            return Err(format!("freq_hz {} outside 1 MHz .. 6 GHz", self.freq_hz));
+        }
+        if !crate::nb::session::SSB_FILTERS.contains(&self.filter_hz) {
+            return Err(format!("filter_hz {} ({:?})", self.filter_hz, crate::nb::session::SSB_FILTERS));
+        }
+        if !crate::nb::session::AGC_PRESETS.contains(&self.agc.as_str()) {
+            return Err(format!("agc '{}' (fast, medium, slow, off)", self.agc));
+        }
+        if !(1..=3).contains(&self.passes) {
+            return Err(format!("passes {} outside 1..3", self.passes));
+        }
+        if self.max_candidates > 1000 {
+            return Err(format!("max_candidates {} above 1000", self.max_candidates));
+        }
+        if !(0.0..=4000.0).contains(&self.freq_min_hz) || !(self.freq_min_hz + 100.0..=4000.0).contains(&self.freq_max_hz) {
+            return Err(format!("freq_min_hz / freq_max_hz {} / {} (0 .. 4000, min + 100 <= max)", self.freq_min_hz, self.freq_max_hz));
+        }
+        if !(1..=100_000).contains(&self.history) {
+            return Err(format!("history {} outside 1..100000", self.history));
+        }
+        if !(0..=19).contains(&self.nice) {
+            return Err(format!("nice {} outside 0..19", self.nice));
+        }
+        Ok(())
+    }
+
+    /// The same with `mode` / `source` case-normalised.
+    pub fn normalised(mut self) -> Ft8Cfg {
+        self.mode = self.mode.to_ascii_uppercase();
+        self.source = self.source.to_ascii_lowercase();
+        self
+    }
+
+    pub fn ft8_mode(&self) -> plutosat_ft8::Mode {
+        if self.mode == "FT4" {
+            plutosat_ft8::Mode::Ft4
+        } else {
+            plutosat_ft8::Mode::Ft8
+        }
     }
 }
 

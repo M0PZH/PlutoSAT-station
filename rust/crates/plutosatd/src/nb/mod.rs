@@ -5,8 +5,9 @@
 //! exists or someone watches the overview; released [`NbCfg::linger_s`]
 //! after the last use, so `plutosat nbiq` can take it again). Every 10 ms
 //! period (the core's interrupt) it reads each session's ring once (the
-//! data of a channel goes to exactly one consumer: its session now, a
-//! background decoder later) and runs the session's [`dsp::ChannelDsp`];
+//! data of a channel goes to exactly one consumer: its session, or the
+//! background FT8 / FT4 decoder's own channel, [`crate::ft8d`]) and runs the
+//! session's [`dsp::ChannelDsp`] (the decoder's audio goes to its thread);
 //! the overview channel's ring is never read (its samples reach the PL FFT
 //! through the core's tap). Audio blocks and meter readings go straight to
 //! the session's WebSocket client.
@@ -103,6 +104,8 @@ pub struct NbShared {
     next_id: AtomicU32,
     /// What the last `nb.sessions` broadcast carried (sent on a change).
     sessions_sig: Mutex<String>,
+    /// The background FT8 / FT4 decoder (set by [`crate::ft8d::Ft8d::new`]).
+    pub ft8: Mutex<Option<Arc<crate::ft8d::Link>>>,
 }
 
 impl NbShared {
@@ -240,6 +243,7 @@ impl Nb {
             fft: Mutex::new(Vec::new()),
             next_id: AtomicU32::new(1),
             sessions_sig: Mutex::new(String::new()),
+            ft8: Mutex::new(None),
         });
         let (tx, thread) = match factory.filter(|_| available) {
             Some(f) => {
@@ -349,6 +353,10 @@ fn thread_cpu_ns() -> u64 {
 
 struct Sess {
     id: u32,
+    owner: Owner,
+    /// The background decoder's own channel (not a user's: no client, not
+    /// listed in `nb.sessions`).
+    bg: bool,
     client: u64,
     ch: usize,
     cfg: SessionCfg,
@@ -386,6 +394,9 @@ struct Engine {
     periods: u64,
     fft: crate::spectrum::Fft,
     win: Vec<f32>,
+    /// The session whose audio goes to the FT8 decoder.
+    ft8_tap: Option<u32>,
+    ft8_retry: Instant,
 }
 
 impl Engine {
@@ -407,6 +418,8 @@ impl Engine {
             periods: 0,
             fft: crate::spectrum::Fft::new(ZOOM_N),
             win: crate::spectrum::blackman_harris(ZOOM_N),
+            ft8_tap: None,
+            ft8_retry: now,
         }
     }
 
@@ -522,7 +535,7 @@ impl Engine {
     }
 
     fn publish_views(&self) {
-        let v: Vec<Value> = self.sess.iter().map(|s| self.session_json(s)).collect();
+        let v: Vec<Value> = self.sess.iter().filter(|s| !s.bg).map(|s| self.session_json(s)).collect();
         // everyone learns about opened / closed / retuned sessions (nb.sessions)
         let sig: String = v
             .iter()
@@ -545,7 +558,7 @@ impl Engine {
             let c = self.cfg().centre_hz;
             f.push(FftSrc { ch: OVERVIEW_CH as u8, fs: OVERVIEW_RATE, centre_hz: self.place(c).1, client: None });
         }
-        for s in &self.sess {
+        for s in self.sess.iter().filter(|s| !s.bg) {
             f.push(FftSrc { ch: s.ch as u8, fs: USER_RATE, centre_hz: s.centre, client: Some(s.client) });
         }
         *self.sh.fft.lock().unwrap() = f;
@@ -564,10 +577,17 @@ impl Engine {
     }
 
     fn open(&mut self, client: u64, cfg: SessionCfg) -> Result<Value, NbError> {
+        self.open_as(None, client, cfg).map(|(v, _)| v)
+    }
+
+    /// A user's session, or (`bg`: the owner) a background decoder's
+    /// channel; returns the session object and its id.
+    fn open_as(&mut self, bg: Option<Owner>, client: u64, cfg: SessionCfg) -> Result<(Value, u32), NbError> {
         let id = self.sh.next_id.fetch_add(1, Ordering::Relaxed);
-        let ch = self.sh.alloc.lock().unwrap().allocate(Owner::Session { id }).map_err(|e| NbError::new(409, "no_free_channel", e.to_string()))?;
+        let owner = bg.clone().unwrap_or(Owner::Session { id });
+        let ch = self.sh.alloc.lock().unwrap().allocate(owner.clone()).map_err(|e| NbError::new(409, "no_free_channel", e.to_string()))?;
         if let Err(e) = self.open_hw() {
-            self.sh.alloc.lock().unwrap().release(&Owner::Session { id });
+            self.sh.alloc.lock().unwrap().release(&owner);
             return Err(e);
         }
         let nc = self.cfg();
@@ -577,7 +597,7 @@ impl Engine {
         let dsp = match ChannelDsp::new(cfg.demod_config(), cfg.freq_hz - centre, block, meter_every) {
             Ok(d) => d,
             Err(e) => {
-                self.sh.alloc.lock().unwrap().release(&Owner::Session { id });
+                self.sh.alloc.lock().unwrap().release(&owner);
                 return Err(NbError::bad(e));
             }
         };
@@ -585,6 +605,8 @@ impl Engine {
         self.hw.as_mut().unwrap().program(ch, plan.design(ch), nc.src(), finc);
         let s = Sess {
             id,
+            owner,
+            bg: bg.is_some(),
             client,
             ch,
             cfg,
@@ -604,10 +626,13 @@ impl Engine {
             zoom_seq: 0,
         };
         let v = self.session_json(&s);
-        tracing::info!("nb: session {id} (client {client}) on channel {ch}, {:.0} Hz {}", s.cfg.freq_hz, s.cfg.mode);
+        match &s.owner {
+            Owner::Background { name } => tracing::info!("nb: {name} on channel {ch}, {:.0} Hz {}", s.cfg.freq_hz, s.cfg.mode),
+            _ => tracing::info!("nb: session {id} (client {client}) on channel {ch}, {:.0} Hz {}", s.cfg.freq_hz, s.cfg.mode),
+        }
         self.sess.push(s);
         self.publish_views();
-        Ok(v)
+        Ok((v, id))
     }
 
     fn update(&mut self, id: u32, cfg: SessionCfg) -> Result<Value, NbError> {
@@ -642,12 +667,12 @@ impl Engine {
     fn close(&mut self, id: u32, reason: &str) -> Result<(), NbError> {
         let k = self.sess.iter().position(|s| s.id == id).ok_or_else(|| NbError::new(404, "no_session", format!("no session {id}")))?;
         let s = self.sess.remove(k);
-        self.sh.alloc.lock().unwrap().release(&Owner::Session { id });
+        self.sh.alloc.lock().unwrap().release(&s.owner);
         if let Some(h) = self.hw.as_mut() {
             h.disable(s.ch);
         }
         tracing::info!("nb: session {id} closed ({reason})");
-        if reason != "client" {
+        if reason != "client" && !s.bg {
             self.notify(s.client, json!({"type": "nb.closed", "id": id, "reason": reason}));
         }
         self.publish_views();
@@ -740,6 +765,8 @@ impl Engine {
     /// Read every session's new ring data and run its DSP.
     fn read_rings(&mut self) {
         let t_read = proto::mono_us();
+        let read_us = crate::util::unix_us();
+        let ft8 = self.ft8_tap.and_then(|id| self.sh.ft8.lock().unwrap().clone().map(|l| (id, l)));
         let cfg = self.cfg();
         let max_ms = cfg.audio_max_ms;
         let hop = ((USER_RATE / cfg.zoom_fps).round() as usize).clamp(ZOOM_N / 2, ZOOM_N);
@@ -755,8 +782,13 @@ impl Engine {
                 s.zoom.clear();
             }
             let (ch, id) = (s.ch as u8, s.id);
+            let tap = ft8.as_ref().filter(|(t, _)| *t == id).map(|(_, l)| l);
+            let delay_us = (s.dsp.delay_ms() * 1000.0) as i64;
             let mut sink = |o: Out| match o {
                 Out::Audio { counter, samples, gap } => {
+                    if let Some(l) = tap {
+                        l.push(crate::ft8d::Block { src: id, counter, samples: samples.to_vec(), read_us, delay_us });
+                    }
                     let msg = proto::nb_audio(ch, s.seq_a, counter, id, AUDIO_RATE, t_read, gap, samples);
                     s.seq_a = s.seq_a.wrapping_add(1);
                     s.blocks += 1;
@@ -809,6 +841,77 @@ impl Engine {
         }
     }
 
+    fn ft8_wants_channel(&self) -> bool {
+        let l = self.sh.ft8.lock().unwrap().clone();
+        l.is_some_and(|l| matches!(*l.want.lock().unwrap(), Some(crate::ft8d::Want::Channel(_))))
+    }
+
+    fn ft8_check(&self, cfg: &SessionCfg) -> Result<(), NbError> {
+        let r = self.sh.radio.lock().unwrap().clone();
+        cfg.validate(self.cfg().centre_hz, r.rx_lo_hz, r.adc_rate_hz).map_err(NbError::bad)
+    }
+
+    /// Give the FT8 decoder what it wants: its own channel (opened,
+    /// retuned, closed here; retried every 3 s while none is free), or the
+    /// audio of a user's USB session at its dial.
+    fn ft8_sync(&mut self) {
+        use crate::ft8d::{LinkState, Want};
+        let Some(link) = self.sh.ft8.lock().unwrap().clone() else { return };
+        let want = link.want.lock().unwrap().clone();
+        let mut st = LinkState::default();
+        let bg = self.sess.iter().position(|s| s.bg);
+        match want {
+            Some(Want::Channel(cfg)) => {
+                let r = match bg {
+                    Some(k) if self.sess[k].cfg == cfg => Ok(self.sess[k].id),
+                    Some(k) => {
+                        // retuned (or re-filtered): in place, or closed if it does not fit
+                        let id = self.sess[k].id;
+                        let r = self.ft8_check(&cfg).and_then(|_| self.update(id, cfg.clone()));
+                        if r.is_err() {
+                            let _ = self.close(id, "ft8");
+                        }
+                        r.map(|_| id)
+                    }
+                    None if self.hw.is_some() && Instant::now() >= self.ft8_retry => self
+                        .ft8_check(&cfg)
+                        .and_then(|_| self.open_as(Some(Owner::Background { name: "ft8".into() }), 0, cfg.clone()))
+                        .map(|(_, id)| id),
+                    None => Err(link.state.lock().unwrap().error.clone().map(NbError::bad).unwrap_or_else(|| NbError::bad("waiting for the narrowband core"))),
+                };
+                match r {
+                    Ok(id) => {
+                        st.channel = self.sess.iter().find(|s| s.id == id).map(|s| s.ch);
+                        st.session = Some(id);
+                        self.ft8_tap = Some(id);
+                    }
+                    Err(e) => {
+                        if Instant::now() >= self.ft8_retry {
+                            self.ft8_retry = Instant::now() + Duration::from_secs(3);
+                        }
+                        st.error = Some(e.message);
+                        self.ft8_tap = None;
+                    }
+                }
+            }
+            other => {
+                if let Some(k) = bg {
+                    let id = self.sess[k].id;
+                    let _ = self.close(id, "ft8");
+                }
+                self.ft8_tap = match other {
+                    Some(Want::Session { freq_hz }) => {
+                        self.sess.iter().find(|s| !s.bg && s.cfg.mode == "usb" && (s.cfg.freq_hz - freq_hz).abs() < 1.0).map(|s| s.id)
+                    }
+                    _ => None,
+                };
+                st.session = self.ft8_tap;
+                st.channel = self.ft8_tap.and_then(|id| self.sess.iter().find(|s| s.id == id)).map(|s| s.ch);
+            }
+        }
+        *link.state.lock().unwrap() = st;
+    }
+
     fn stats(&mut self) {
         let now = Instant::now();
         let dt = (now - self.stats_at).as_secs_f64();
@@ -831,7 +934,8 @@ impl Engine {
             .map(|s| {
                 let pct = (s.cpu_ns - s.cpu_last) as f64 / 1e9 / dt * 100.0;
                 s.cpu_last = s.cpu_ns;
-                json!({"id": s.id, "channel": s.ch, "cpu_pct": round(pct, 2), "lost_samples": s.lost, "audio_blocks": s.blocks, "recentres": s.recentres})
+                json!({"id": s.id, "channel": s.ch, "cpu_pct": round(pct, 2), "lost_samples": s.lost, "audio_blocks": s.blocks, "recentres": s.recentres,
+                       "background": s.bg})
             })
             .collect();
         let plan_load = self.sh.plan.as_ref().map(|p| p.load).unwrap_or(0.0);
@@ -872,7 +976,7 @@ impl Engine {
                 break;
             }
             // own the core while it is needed
-            let need = !self.sess.is_empty() || self.hub.count(Stream::NbSpectrum) > 0;
+            let need = !self.sess.is_empty() || self.hub.count(Stream::NbSpectrum) > 0 || self.ft8_wants_channel();
             if need {
                 self.idle_since = None;
                 if self.hw.is_none() && Instant::now() >= self.retry_at {
@@ -884,6 +988,7 @@ impl Engine {
                     self.close_hw();
                 }
             }
+            self.ft8_sync();
             let Some(hw) = self.hw.as_mut() else { continue };
             if let Err(e) = hw.wait(Duration::from_millis(500)) {
                 self.set_error(Some(format!("nbiq: {e}")));

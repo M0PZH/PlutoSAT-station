@@ -16,6 +16,7 @@
 //! | [`spectrum`], [`fftsched`] | spectrum sources (PL FFT, simulation), FFT time-sharing, broadcast |
 //! | [`tx`] | DATV transmit: TX core driver, simulated core, plan, browser uplink, slot thread |
 //! | [`nb`] | narrowband receive: nbiq driver, simulated core, channel allocation, sessions, demodulation |
+//! | [`ft8d`] | the background FT8 / FT4 decoder |
 //! | [`radio`] | AD9363 settings |
 //! | [`api`], [`ws`] | HTTP routes and the `/ws` protocol |
 //! | [`tls`] | HTTPS (rustls): configured or self-signed certificate, HTTP redirect |
@@ -25,6 +26,7 @@ pub mod app;
 pub mod auth;
 pub mod config;
 pub mod fftsched;
+pub mod ft8d;
 pub mod hub;
 pub mod media;
 pub mod nb;

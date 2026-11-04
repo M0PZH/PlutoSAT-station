@@ -204,6 +204,8 @@ pub struct App {
     pub fake: Option<FakeRxDevice>,
     pub fake_nbiq: Option<FakeNbiq>,
     pub nb: Nb,
+    /// The background FT8 / FT4 decoder.
+    pub ft8: crate::ft8d::Ft8d,
     /// The DATV transmit slot(s) (one).
     pub tx: Vec<TxSlot>,
     pub fake_tx: Option<FakeTxDevice>,
@@ -228,6 +230,7 @@ impl App {
             })
             .collect();
         let nb = Nb::new(cfg.nb.clone(), cfg.radio.clone(), hub.clone(), hw.nbiq);
+        let ft8 = crate::ft8d::Ft8d::new(cfg.ft8.clone(), hub.clone(), nb.shared.clone());
         let tx = vec![TxSlot::new(0, cfg.tx.clone(), cfg.radio.adc_rate_hz, hub.clone(), hw.radio.clone(), hw.tx)];
         let spectrum = Spectrum::spawn(
             hw.spectrum,
@@ -248,6 +251,7 @@ impl App {
             fake: hw.fake,
             fake_nbiq: hw.fake_nbiq,
             nb,
+            ft8,
             tx,
             fake_tx: hw.fake_tx,
             cert_pem: Mutex::new(None),
@@ -282,6 +286,7 @@ impl App {
         for s in &self.slots {
             s.shutdown();
         }
+        self.ft8.shutdown();
         self.nb.shutdown();
         self.spectrum.shutdown();
     }

@@ -83,6 +83,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/nb", get(nb_get).put(nb_put))
         .route("/api/nb/sessions", get(nb_sessions).post(nb_open))
         .route("/api/nb/sessions/{id}", get(nb_session_get).put(nb_session_put).delete(nb_session_delete))
+        .route("/api/ft8", get(ft8_get).put(ft8_put))
+        .route("/api/ft8/decodes", get(ft8_decodes))
         .route("/api/tx", get(tx_list))
         .route("/api/tx/plan", get(tx_plan))
         .route("/api/tx/plan/table", get(tx_plan_table))
@@ -505,6 +507,44 @@ fn tx_index(app: &App, n: u8) -> Result<usize, ApiError> {
 
 fn tx_err(e: crate::tx::slot::TxError) -> ApiError {
     ApiError(StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message)
+}
+
+// ------------------------------------------------------------------ FT8 / FT4 decoder
+
+async fn ft8_get(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(app.ft8.status_json())
+}
+
+async fn ft8_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let cur = app.cfg.lock().unwrap().ft8.clone();
+    let new: crate::config::Ft8Cfg = patched(&cur, &body).map_err(bad)?;
+    let new = new.normalised();
+    new.validate().map_err(bad)?;
+    app.cfg.lock().unwrap().ft8 = new.clone();
+    app.ft8.set_config(new);
+    let mut m = app.ft8.status_json();
+    m["type"] = "ft8.status".into();
+    app.hub.publish_control(&[Stream::Ft8], Message::Text(m.to_string().into()));
+    ok(app.ft8.status_json())
+}
+
+async fn ft8_decodes(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    let since = match q.get("since") {
+        Some(s) => Some(s.parse::<f64>().map_err(|_| bad(format!("since '{s}': UTC seconds")))?),
+        None => None,
+    };
+    let limit = match q.get("limit") {
+        Some(s) => s.parse::<usize>().map_err(|_| bad(format!("limit '{s}'")))?,
+        None => 500,
+    };
+    ok(app.ft8.decodes_json(since, limit))
 }
 
 async fn tx_list(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
