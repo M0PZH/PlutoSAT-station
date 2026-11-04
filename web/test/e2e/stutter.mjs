@@ -12,7 +12,7 @@
 //
 //   node test/e2e/stutter.mjs --url http://127.0.0.1:18080 --admin try --secs 90 --out DIR [--label lb]
 //        [--audio] [--source pattern|camera] [--sym-rate 333000] [--modcod qpsk2/3]
-//        [--rate-scale 1] [--keyint auto|S] [--no-configure] [--key-factor K]
+//        [--rate-scale 1] [--keyint auto|S] [--no-configure] [--tx-config '{"keyframe_frames": 12}'] [--key-factor K]
 //        [--fake-video FILE.y4m --no-overlay]   (a camera file with its own clock code: camera to screen)
 //   node test/e2e/stutter.mjs --daemon ../rust/target/release/plutosatd ...   (starts plutosatd --sim)
 //
@@ -144,6 +144,7 @@ function instrument() {
     const cfgV = p._configureVideo.bind(p);
     p._configureVideo = (f) => { ev('configureVideo', { pts: f.pts }); return cfgV(f); };
     const arr = p.arrival, arrive = arr.arrive.bind(arr);
+    if (S.arrivalOpts) Object.assign(arr, S.arrivalOpts);   // --arrival-rise, --arrival-target (ArrivalClock fields)
     arr.arrive = (ticks, t) => {
       const trims = arr.stats.trims, d0 = arr.delay;
       const slack = arrive(ticks, t);
@@ -218,10 +219,11 @@ try {
   if (args.keyint) prefs.keyint = args.keyint === 'auto' ? 'auto' : +args.keyint;
   await page.evaluate((p) => window.plutosat.tx.setPrefs(p), prefs);
   if (!args['no-configure']) {
-    const patch = { sym_rate: +(args['sym-rate'] ?? 333000), modcod: args.modcod ?? 'qpsk2/3', pilots: !!args.pilots };
+    const patch = { sym_rate: +(args['sym-rate'] ?? 333000), modcod: args.modcod ?? 'qpsk2/3', pilots: !!args.pilots, ...(args['tx-config'] ? JSON.parse(args['tx-config']) : {}) };
     await page.evaluate((x) => window.plutosat.tx.configure(x), patch);
   }
-  await page.evaluate((k) => { window.__stut = { keyFactor: k }; }, +(args['key-factor'] ?? 0));
+  const arrivalOpts = Object.fromEntries([['rise', args['arrival-rise']], ['target', args['arrival-target']]].filter(([, v]) => v != null).map(([k, v]) => [k, +v]));
+  await page.evaluate(([k, a]) => { window.__stut = { keyFactor: k, arrivalOpts: Object.keys(a).length ? a : null }; }, [+(args['key-factor'] ?? 0), arrivalOpts]);
   await page.evaluate(instrument);
   // a camera picture gets the clock code drawn over it (the pattern has it)
   if (SOURCE !== 'pattern' && !args['no-overlay']) {

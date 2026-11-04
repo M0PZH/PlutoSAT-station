@@ -16,9 +16,11 @@
 // AudioStreamPlayer.noteArrival() when it comes in and pushes the decoded PCM
 // with `arrival: false`.
 import { SyncCore, ArrivalClock, VideoQueue, backlogPolicy, AudioStreamPlayer, ticksToUs, usToTicks, PTS_HZ } from 'hamui/media';
+import { smoothArrival } from './arrival.js';
 import { CODEC, codecName, videoCodecString, GENERIC_VIDEO_CODEC, isDisposable, parseAdts, adtsToAsc, parseMpegAudio, AAC_RATES } from './codecs.js';
 
 const VIDEO_CODECS = new Set([CODEC.H264, CODEC.H265, CODEC.AV1]);
+const SmoothArrivalClock = smoothArrival(ArrivalClock);
 const now = () => performance.now() / 1000;
 // decode video this far ahead of its decode time (decoder latency + margin)
 const DECODE_LEAD = 0.25;
@@ -75,7 +77,8 @@ export class Player extends EventTarget {
     // the audio output and master clock; the user's target is its minimum, arrival jitter raises it
     this.asp = new AudioStreamPlayer({ target: this.audioTarget });
     this.asp.addEventListener('statechange', () => this._emit());
-    this.arrival = new ArrivalClock();
+    // the clock without audio; a late frame does not freeze the picture (arrival.js)
+    this.arrival = new SmoothArrivalClock();
     this.vq = new VideoQueue();
     this.media = null;
     this.vdec = null; this.vcfg = null; this.vState = 'idle'; this.vMsg = '';
