@@ -218,6 +218,18 @@ iterations the decoder can give every frame of both slots
 `plutosat rx` CLI) when the first slot starts and released when the last
 one stops.
 
+Measured on pluto2 (2026-11-04, AD9363 digital loopback, plutosatd's own
+TX at 1 MS/s QPSK 2/3 pilots, `offset_hz` 1.25 MHz, H.265 + AAC): RX core
+2.0 (`plutosat-rx20b`), rx0 (MODCOD auto) and rx1 (fixed qpsk2/3 pilots)
+both on the signal: both locked, MER 41-43 dB, no lost / bad / CRC / CC
+errors, `llrq` `qhi` 3, `max_it_lo` 38, at most 2 frames waiting, none
+dropped; rx1 stopped and started again while rx0 ran: rx0 received all
+1125 video access units byte-identical (uplink -> rx0 latency median
+121 ms) without a discontinuity, and rx1 locked again. A 1.5 MS/s rx0 next
+to the 1 MS/s rx1: `400`. RX core 1.4.1 (the default bitstream): rx1
+`available: false` (start `409`), rx0 as before (1125 of 1125 AUs, median
+119 ms).
+
 ```json
 {
   "slot": 0,
