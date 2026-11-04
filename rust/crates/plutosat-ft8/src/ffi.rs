@@ -25,6 +25,7 @@ pub struct Ft8Handle {
     out: Vec<u8>,
     pcm: Vec<f32>,
     audio: Vec<f32>,
+    audio_rate: f32,
 }
 
 fn json_str(s: &str, out: &mut String) {
@@ -150,6 +151,7 @@ pub extern "C" fn ft8_decoder_new(mode: u32) -> *mut Ft8Handle {
         out: Vec::new(),
         pcm: Vec::new(),
         audio: Vec::new(),
+        audio_rate: SAMPLE_RATE,
     }))
 }
 
@@ -234,8 +236,10 @@ pub unsafe extern "C" fn ft8_decode(
     h.out.as_ptr()
 }
 
-/// Streaming input: appends `n` samples at `rate` Hz to an internal
-/// buffer (resampled to 12 kHz). [`ft8_decode_buffer`] decodes and clears it.
+/// Streaming input: appends `n` samples at `rate` Hz (the same rate for
+/// the whole slot) to an internal buffer; [`ft8_decode_buffer`] resamples
+/// it to 12 kHz in one go, decodes it and clears it. Returns the number of
+/// buffered input samples.
 ///
 /// # Safety
 /// `h` live handle, `samples` valid for `n` floats.
@@ -247,29 +251,44 @@ pub unsafe extern "C" fn ft8_push(
     rate: f32,
 ) -> usize {
     let h = &mut *h;
-    let x = std::slice::from_raw_parts(samples, n);
-    if (rate - SAMPLE_RATE).abs() < 0.5 {
-        h.audio.extend_from_slice(x);
-    } else {
-        // block-wise resampling has small edge effects every block; push
-        // blocks of >= 0.1 s
-        h.audio.extend(to_12k(x, rate));
+    if h.audio.is_empty() || (h.audio_rate - rate).abs() > 0.5 {
+        h.audio.clear();
+        h.audio_rate = rate;
     }
+    h.audio
+        .extend_from_slice(std::slice::from_raw_parts(samples, n));
     h.audio.len()
 }
 
-/// Decodes the pushed audio as one slot and clears the buffer.
+/// Decodes the pushed audio as one slot (its first sample at the slot
+/// boundary) and clears the buffer. Returns the JSON array.
 ///
 /// # Safety
 /// `h` live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ft8_decode_buffer(h: *mut Ft8Handle, slot_time: f64) -> *const u8 {
     let h = &mut *h;
-    let a = std::mem::take(&mut h.audio);
+    let raw = std::mem::take(&mut h.audio);
+    let a = if (h.audio_rate - SAMPLE_RATE).abs() < 0.5 {
+        raw
+    } else {
+        to_12k(&raw, h.audio_rate)
+    };
     let ds = h.dec.decode(&a, slot_time as i64);
     h.out = decodes_to_json(&ds).into_bytes();
     h.out.push(0);
     h.out.as_ptr()
+}
+
+/// Mode of a decoder (0 FT8, 1 FT4), slot length in ms in the upper bits:
+/// returns `slot_ms * 2 + mode`.
+///
+/// # Safety
+/// `h` live handle.
+#[no_mangle]
+pub unsafe extern "C" fn ft8_mode(h: *const Ft8Handle) -> u32 {
+    let m = (*h).dec.config().mode;
+    (m.slot_time() * 1000.0) as u32 * 2 + (m == Mode::Ft4) as u32
 }
 
 /// Encodes `text` into 12 kHz audio (tone 0 at `f0`, peak 1.0), written

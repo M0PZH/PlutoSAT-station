@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FT8 Decoder Test</title>
+<style>
+  :root { --bg: #fff; --fg: #1d1d1f; --muted: #6e6e73; --line: #d2d2d7; --accent: #0a66c2; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141414; --fg: #f2f2f2; --muted: #9a9a9f; --line: #333; --accent: #5aa9ff; } }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; margin: 0 auto; max-width: 900px; padding: 16px; }
+  button, select, input { font: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+  #status { color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-family: ui-monospace, monospace; font-size: 13px; }
+  td, th { border-bottom: 1px solid var(--line); padding: 2px 6px; text-align: right; white-space: nowrap; }
+  td.msg, th.msg { text-align: left; width: 100%; }
+  tr.cq td.msg { color: var(--accent); }
+</style>
+</head>
+<body>
+<h1>plutosat-ft8 in the browser</h1>
+<p>Decodes FT8 / FT4 from the microphone or a sound card input (one slot at a time, in a Worker), or from a WAV file.
+Serve this directory over HTTP (for example <code>python3 -m http.server</code>) with
+<code>plutosat_ft8.wasm</code> next to this page; build it with <code>./build-wasm.sh</code>.</p>
+<div class="row">
+  <select id="mode"><option>FT8</option><option>FT4</option></select>
+  <button id="mic">Start audio input</button>
+  <button id="stop" disabled>Stop</button>
+  <label>WAV file <input id="file" type="file" accept=".wav,audio/wav"></label>
+  <button id="selftest">Self test</button>
+</div>
+<div class="row" id="status">loading...</div>
+<table>
+  <thead><tr><th>UTC</th><th>dB</th><th>DT</th><th>Freq</th><th class="msg">Message</th></tr></thead>
+  <tbody id="out"></tbody>
+</table>
+<script type="module">
+import { loadFt8, readWav } from './ft8.js';
+
+const $ = (id) => document.getElementById(id);
+let worker = null, ctx = null, stream = null, node = null;
+
+function startWorker() {
+  if (worker) worker.terminate();
+  worker = new Worker(new URL('./ft8-worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'ready') $('status').textContent = `${m.mode} decoder ready (slot ${m.slotSeconds} s)`;
+    if (m.type === 'error') $('status').textContent = 'error: ' + m.message;
+    if (m.type === 'decodes') show(m);
+  };
+  worker.postMessage({ type: 'init', wasm: new URL('./plutosat_ft8.wasm', import.meta.url).href, mode: $('mode').value });
+}
+
+function show(m) {
+  const utc = new Date(m.slot * 1000).toISOString().substring(11, 19);
+  $('status').textContent = `${m.mode} slot ${utc}: ${m.results.length} decodes in ${m.ms} ms`;
+  for (const d of m.results) {
+    const tr = document.createElement('tr');
+    if (d.kind === 'standard' && d.to && d.to.startsWith('CQ')) tr.className = 'cq';
+    tr.innerHTML = `<td>${utc}</td><td>${d.snr}</td><td>${d.dt.toFixed(1)}</td><td>${Math.round(d.freq)}</td><td class="msg"></td>`;
+    tr.lastChild.textContent = d.text + (d.suspect ? ' ?' : '');
+    $('out').prepend(tr);
+  }
+}
+
+$('mode').onchange = startWorker;
+
+$('mic').onclick = async () => {
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  ctx = new AudioContext();
+  await ctx.audioWorklet.addModule(new URL('./ft8-capture-worklet.js', import.meta.url));
+  node = new AudioWorkletNode(ctx, 'ft8-capture');
+  node.port.onmessage = (e) => {
+    // context time -> UTC (input latency not compensated)
+    const ts = ctx.getOutputTimestamp();
+    const utc = (performance.timeOrigin + ts.performanceTime) / 1000 + (e.data.contextTime - ts.contextTime);
+    worker.postMessage({ type: 'audio', samples: e.data.samples, sampleRate: e.data.sampleRate, time: utc }, [e.data.samples.buffer]);
+  };
+  ctx.createMediaStreamSource(stream).connect(node);
+  $('mic').disabled = true; $('stop').disabled = false;
+  $('status').textContent = `listening at ${ctx.sampleRate} Hz; first decode at the end of the slot`;
+};
+
+$('stop').onclick = () => {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (ctx) ctx.close();
+  worker.postMessage({ type: 'flush' });
+  $('mic').disabled = false; $('stop').disabled = true;
+};
+
+$('file').onchange = async () => {
+  const f = $('file').files[0];
+  if (!f) return;
+  const { samples, sampleRate } = readWav(await f.arrayBuffer());
+  worker.postMessage({ type: 'decode', samples, sampleRate, slot: 0 }, [samples.buffer]);
+};
+
+// Encodes a message, adds noise, decodes it on the main thread.
+$('selftest').onclick = async () => {
+  const ft8 = await loadFt8(new URL('./plutosat_ft8.wasm', import.meta.url).href);
+  const d = ft8.decoder($('mode').value);
+  const tx = d.encode('CQ K1ABC FN42', 1500);
+  const slot = new Float32Array(d.slotSeconds * 12000);
+  let seed = 1;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 4294967296);
+  for (let i = 0; i < slot.length; i++) {
+    // Box-Muller noise, unit variance; signal at -10 dB in 2500 Hz
+    slot[i] = Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+  }
+  const amp = Math.sqrt(2 * 2500 / 6000 * Math.pow(10, -10 / 10));
+  slot.set(tx.map((v, i) => slot[6000 + i] + amp * v), 6000);
+  const t0 = performance.now();
+  const r = d.decode(slot, 12000, Math.floor(Date.now() / 1000));
+  const ms = performance.now() - t0;
+  $('status').textContent = `self test: ${r.map((x) => `${x.text} (${x.snr} dB)`).join(', ') || 'nothing decoded'}; ${ms.toFixed(0)} ms`;
+  d.free();
+};
+
+startWorker();
+</script>
+</body>
+</html>
