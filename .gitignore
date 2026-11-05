@@ -2,3 +2,12 @@ target/
 node_modules/
 dist/
 rust/crates/plutosat-ft8/js/*.wasm
+
+# Native iOS build products and local Xcode state
+ios/build/
+ios/DerivedData*/
+*.xcuserstate
+xcuserdata/
+
+.DS_Store
+__pycache__/

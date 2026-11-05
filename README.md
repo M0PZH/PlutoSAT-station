@@ -15,3 +15,7 @@ web/    front end (Vite + HamUI + HamUI-Dashboard)
 
 This repository is a submodule of [M0PZH/PlutoSAT](https://github.com/M0PZH/PlutoSAT)
 at `station/`; the register descriptions live there in `regs/`.
+
+## Native iOS client
+
+The native iPhone/iPad app is in [`ios/`](ios/README.md). Open `ios/PlutoSAT.xcodeproj` to build. It includes DATV receive, narrowband and on-device FT8/FT4 decoding, transmit controls, station administration, and a **Video call** tab for simultaneous phone-camera TX and RX playback.

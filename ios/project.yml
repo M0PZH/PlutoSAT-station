@@ -1,0 +1,49 @@
+name: PlutoSAT
+options:
+  bundleIdPrefix: de.jvim
+  deploymentTarget:
+    iOS: '17.0'
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    TARGETED_DEVICE_FAMILY: '1,2'
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    DEVELOPMENT_TEAM: UW3RU82G9M
+    CODE_SIGN_STYLE: Automatic
+targets:
+  PlutoSAT:
+    type: application
+    platform: iOS
+    sources: [PlutoSAT]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: de.jvim.plutosat
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: PlutoSAT/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: PlutoSAT/FT8Bridge.h
+        LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(PROJECT_DIR)/build/ft8/$(PLATFORM_NAME)/$(CURRENT_ARCH)']
+        OTHER_LDFLAGS: ['$(inherited)', '-lplutosat_ft8', '-lc++', '-liconv', '-lresolv']
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    preBuildScripts:
+      - name: Build native FT8 decoder
+        script: '"$PROJECT_DIR/scripts/build-ft8.sh"'
+        basedOnDependencyAnalysis: false
+  PlutoSATTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [PlutoSATTests]
+    dependencies:
+      - target: PlutoSAT
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: PlutoSAT/FT8Bridge.h
+        LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(PROJECT_DIR)/build/ft8/$(PLATFORM_NAME)/$(CURRENT_ARCH)']
+        OTHER_LDFLAGS: ['$(inherited)', '-lplutosat_ft8', '-lc++', '-liconv', '-lresolv']
+schemes:
+  PlutoSAT:
+    build:
+      targets:
+        PlutoSAT: all
+    test:
+      targets: [PlutoSATTests]

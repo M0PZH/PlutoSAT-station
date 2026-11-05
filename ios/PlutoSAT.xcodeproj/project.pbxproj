@@ -1,0 +1,589 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		021F93815174A2D961C0903B /* ReceiverPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD12F5BC4F28E6AED1D3B980 /* ReceiverPlayer.swift */; };
+		14FC61E16D1F203964C9BA91 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3383962475B18EBAD49EFE8 /* Components.swift */; };
+		1649EB9355F642F8545452FA /* Frames.swift in Sources */ = {isa = PBXBuildFile; fileRef = 624CDF971029506CEA86ECE1 /* Frames.swift */; };
+		1F473DA3F77CDD395844B380 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A60FD69E24C9BFDA474EB00C /* Assets.xcassets */; };
+		286312AD62C0DE113EDD0FE3 /* ProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3D705258CD09F84486E6CFE /* ProtocolTests.swift */; };
+		353B7DB28B013C4325583FC3 /* StationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EFCCDFD0556C55A03A259C2 /* StationView.swift */; };
+		38E27AF79E3D8D55B8149B80 /* Transmitter.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBD691B880DF1EBD0BD0B452 /* Transmitter.swift */; };
+		4AE32605C83FD5C8E7993F7F /* Network.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93B143024048CDE3EB70769B /* Network.swift */; };
+		4EC8008B298CEE393EE5B0D2 /* LocalDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45279AF08FF9FF6464ED765D /* LocalDecoder.swift */; };
+		4FFF984AE5B5DC255CA3D4F8 /* NarrowbandView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E16CD775EB60BCC753DF04FE /* NarrowbandView.swift */; };
+		746C74CA4CDF398ADF893829 /* IntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6799CA7259BEE218A9E2F364 /* IntegrationTests.swift */; };
+		9EB3FF72E97630EAAB198BC5 /* TransmitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B955DBFA6B6F63E1CDA2D731 /* TransmitView.swift */; };
+		B2B149BFD38EBA1135FE370B /* Station.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B185D96A3F8C6564043F8AD /* Station.swift */; };
+		C4CEE86C10C038555593C791 /* PlutoSATApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C155F94781660690CB88B3A /* PlutoSATApp.swift */; };
+		C51E19E723EF182992ADB7EC /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = EDAF61B567A5E1560FC2311C /* PrivacyInfo.xcprivacy */; };
+		C6C7A820E1855033B73C6DD8 /* ConfigEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50DA3AE89ADDB9112E612D98 /* ConfigEditor.swift */; };
+		C8C774BDF960021A182D6266 /* AV1Configuration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84058890CDD7B175C7E594F2 /* AV1Configuration.swift */; };
+		D1BCD3E386A920F0BB23372A /* JSON.swift in Sources */ = {isa = PBXBuildFile; fileRef = A285B178632FFC9855CBEDB1 /* JSON.swift */; };
+		D5E1EA3008E56AAF9CE921BB /* Demo.swift in Sources */ = {isa = PBXBuildFile; fileRef = E79E5627F581C99FDE4779C0 /* Demo.swift */; };
+		E1EDD69DE57C63B07774042E /* NarrowbandAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 816FD0C5D6A6A6B19F31865B /* NarrowbandAudio.swift */; };
+		EFEFB7F64FA4D6CC2A87685C /* FT8Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3301DB459E971671434932D1 /* FT8Tests.swift */; };
+		F2B222AC72D8F19142FDB44B /* ReceiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2CFC45BAFF7BFFCF53A6820 /* ReceiveView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		8472815846359A34910694E1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4FD2C306B5836FB0DF11F50A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 947CF5CB1A99EE1A51D05890;
+			remoteInfo = PlutoSAT;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		2EFCCDFD0556C55A03A259C2 /* StationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StationView.swift; sourceTree = "<group>"; };
+		3301DB459E971671434932D1 /* FT8Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FT8Tests.swift; sourceTree = "<group>"; };
+		45279AF08FF9FF6464ED765D /* LocalDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDecoder.swift; sourceTree = "<group>"; };
+		50DA3AE89ADDB9112E612D98 /* ConfigEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigEditor.swift; sourceTree = "<group>"; };
+		624CDF971029506CEA86ECE1 /* Frames.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Frames.swift; sourceTree = "<group>"; };
+		6799CA7259BEE218A9E2F364 /* IntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationTests.swift; sourceTree = "<group>"; };
+		6B59A432CE5689B2B041E171 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		816FD0C5D6A6A6B19F31865B /* NarrowbandAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NarrowbandAudio.swift; sourceTree = "<group>"; };
+		84058890CDD7B175C7E594F2 /* AV1Configuration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AV1Configuration.swift; sourceTree = "<group>"; };
+		869E2466A4819E9E7BA00D96 /* PlutoSAT.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = PlutoSAT.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8B185D96A3F8C6564043F8AD /* Station.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Station.swift; sourceTree = "<group>"; };
+		93B143024048CDE3EB70769B /* Network.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network.swift; sourceTree = "<group>"; };
+		9C155F94781660690CB88B3A /* PlutoSATApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlutoSATApp.swift; sourceTree = "<group>"; };
+		A285B178632FFC9855CBEDB1 /* JSON.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSON.swift; sourceTree = "<group>"; };
+		A60FD69E24C9BFDA474EB00C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B3D705258CD09F84486E6CFE /* ProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtocolTests.swift; sourceTree = "<group>"; };
+		B955DBFA6B6F63E1CDA2D731 /* TransmitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransmitView.swift; sourceTree = "<group>"; };
+		BD12F5BC4F28E6AED1D3B980 /* ReceiverPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPlayer.swift; sourceTree = "<group>"; };
+		C3383962475B18EBAD49EFE8 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		DCA355020DE983BAEDDF7F61 /* PlutoSATTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PlutoSATTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		DE8BB9382C7DCD584A8F1C7C /* FT8Bridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FT8Bridge.h; sourceTree = "<group>"; };
+		E16CD775EB60BCC753DF04FE /* NarrowbandView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NarrowbandView.swift; sourceTree = "<group>"; };
+		E2CFC45BAFF7BFFCF53A6820 /* ReceiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiveView.swift; sourceTree = "<group>"; };
+		E79E5627F581C99FDE4779C0 /* Demo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Demo.swift; sourceTree = "<group>"; };
+		EDAF61B567A5E1560FC2311C /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		FBD691B880DF1EBD0BD0B452 /* Transmitter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Transmitter.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		3A62482A9E37C5950E9C990D /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				E79E5627F581C99FDE4779C0 /* Demo.swift */,
+				624CDF971029506CEA86ECE1 /* Frames.swift */,
+				A285B178632FFC9855CBEDB1 /* JSON.swift */,
+				93B143024048CDE3EB70769B /* Network.swift */,
+				8B185D96A3F8C6564043F8AD /* Station.swift */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		3B3C12145150B3725620DCF7 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				869E2466A4819E9E7BA00D96 /* PlutoSAT.app */,
+				DCA355020DE983BAEDDF7F61 /* PlutoSATTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		C1F909FDAD09010D243FBAFA /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				C3383962475B18EBAD49EFE8 /* Components.swift */,
+				50DA3AE89ADDB9112E612D98 /* ConfigEditor.swift */,
+				E16CD775EB60BCC753DF04FE /* NarrowbandView.swift */,
+				E2CFC45BAFF7BFFCF53A6820 /* ReceiveView.swift */,
+				2EFCCDFD0556C55A03A259C2 /* StationView.swift */,
+				B955DBFA6B6F63E1CDA2D731 /* TransmitView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		C95A7B72EED72E2DEA5423BB /* PlutoSAT */ = {
+			isa = PBXGroup;
+			children = (
+				A60FD69E24C9BFDA474EB00C /* Assets.xcassets */,
+				DE8BB9382C7DCD584A8F1C7C /* FT8Bridge.h */,
+				6B59A432CE5689B2B041E171 /* Info.plist */,
+				9C155F94781660690CB88B3A /* PlutoSATApp.swift */,
+				EDAF61B567A5E1560FC2311C /* PrivacyInfo.xcprivacy */,
+				3A62482A9E37C5950E9C990D /* Core */,
+				F1D9EBB9145BFF6579843EFB /* Media */,
+				C1F909FDAD09010D243FBAFA /* Views */,
+			);
+			path = PlutoSAT;
+			sourceTree = "<group>";
+		};
+		F0002D5EE43D377DDE26422F /* PlutoSATTests */ = {
+			isa = PBXGroup;
+			children = (
+				3301DB459E971671434932D1 /* FT8Tests.swift */,
+				6799CA7259BEE218A9E2F364 /* IntegrationTests.swift */,
+				B3D705258CD09F84486E6CFE /* ProtocolTests.swift */,
+			);
+			path = PlutoSATTests;
+			sourceTree = "<group>";
+		};
+		F11DF120B48948A090E6C9D1 = {
+			isa = PBXGroup;
+			children = (
+				C95A7B72EED72E2DEA5423BB /* PlutoSAT */,
+				F0002D5EE43D377DDE26422F /* PlutoSATTests */,
+				3B3C12145150B3725620DCF7 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		F1D9EBB9145BFF6579843EFB /* Media */ = {
+			isa = PBXGroup;
+			children = (
+				84058890CDD7B175C7E594F2 /* AV1Configuration.swift */,
+				45279AF08FF9FF6464ED765D /* LocalDecoder.swift */,
+				816FD0C5D6A6A6B19F31865B /* NarrowbandAudio.swift */,
+				BD12F5BC4F28E6AED1D3B980 /* ReceiverPlayer.swift */,
+				FBD691B880DF1EBD0BD0B452 /* Transmitter.swift */,
+			);
+			path = Media;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		77BF367EFAFB4D447CBED12D /* PlutoSATTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 202EF28D49A9F9764EDB7126 /* Build configuration list for PBXNativeTarget "PlutoSATTests" */;
+			buildPhases = (
+				8CE4819D46035C9735C42035 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				4C530D31497EBA358711D722 /* PBXTargetDependency */,
+			);
+			name = PlutoSATTests;
+			packageProductDependencies = (
+			);
+			productName = PlutoSATTests;
+			productReference = DCA355020DE983BAEDDF7F61 /* PlutoSATTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		947CF5CB1A99EE1A51D05890 /* PlutoSAT */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FC6495776DBE91B4A5D29ED3 /* Build configuration list for PBXNativeTarget "PlutoSAT" */;
+			buildPhases = (
+				77B1159CCA7E0A99DF9461F1 /* Build native FT8 decoder */,
+				E13ACD9E7745E7CDA9604958 /* Sources */,
+				35060EB7D5A9A528A434AE67 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PlutoSAT;
+			packageProductDependencies = (
+			);
+			productName = PlutoSAT;
+			productReference = 869E2466A4819E9E7BA00D96 /* PlutoSAT.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		4FD2C306B5836FB0DF11F50A /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					77BF367EFAFB4D447CBED12D = {
+						DevelopmentTeam = UW3RU82G9M;
+						ProvisioningStyle = Automatic;
+					};
+					947CF5CB1A99EE1A51D05890 = {
+						DevelopmentTeam = UW3RU82G9M;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = FA8F2CFD04D323149309B69C /* Build configuration list for PBXProject "PlutoSAT" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = F11DF120B48948A090E6C9D1;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 3B3C12145150B3725620DCF7 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				947CF5CB1A99EE1A51D05890 /* PlutoSAT */,
+				77BF367EFAFB4D447CBED12D /* PlutoSATTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		35060EB7D5A9A528A434AE67 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1F473DA3F77CDD395844B380 /* Assets.xcassets in Resources */,
+				C51E19E723EF182992ADB7EC /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		77B1159CCA7E0A99DF9461F1 /* Build native FT8 decoder */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build native FT8 decoder";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$PROJECT_DIR/scripts/build-ft8.sh\"";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		8CE4819D46035C9735C42035 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EFEFB7F64FA4D6CC2A87685C /* FT8Tests.swift in Sources */,
+				746C74CA4CDF398ADF893829 /* IntegrationTests.swift in Sources */,
+				286312AD62C0DE113EDD0FE3 /* ProtocolTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E13ACD9E7745E7CDA9604958 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C8C774BDF960021A182D6266 /* AV1Configuration.swift in Sources */,
+				14FC61E16D1F203964C9BA91 /* Components.swift in Sources */,
+				C6C7A820E1855033B73C6DD8 /* ConfigEditor.swift in Sources */,
+				D5E1EA3008E56AAF9CE921BB /* Demo.swift in Sources */,
+				1649EB9355F642F8545452FA /* Frames.swift in Sources */,
+				D1BCD3E386A920F0BB23372A /* JSON.swift in Sources */,
+				4EC8008B298CEE393EE5B0D2 /* LocalDecoder.swift in Sources */,
+				E1EDD69DE57C63B07774042E /* NarrowbandAudio.swift in Sources */,
+				4FFF984AE5B5DC255CA3D4F8 /* NarrowbandView.swift in Sources */,
+				4AE32605C83FD5C8E7993F7F /* Network.swift in Sources */,
+				C4CEE86C10C038555593C791 /* PlutoSATApp.swift in Sources */,
+				F2B222AC72D8F19142FDB44B /* ReceiveView.swift in Sources */,
+				021F93815174A2D961C0903B /* ReceiverPlayer.swift in Sources */,
+				B2B149BFD38EBA1135FE370B /* Station.swift in Sources */,
+				353B7DB28B013C4325583FC3 /* StationView.swift in Sources */,
+				9EB3FF72E97630EAAB198BC5 /* TransmitView.swift in Sources */,
+				38E27AF79E3D8D55B8149B80 /* Transmitter.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		4C530D31497EBA358711D722 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 947CF5CB1A99EE1A51D05890 /* PlutoSAT */;
+			targetProxy = 8472815846359A34910694E1 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		2F9AA00AE257459C1137F9A9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/build/ft8/$(PLATFORM_NAME)/$(CURRENT_ARCH)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lplutosat_ft8",
+					"-lc++",
+					"-liconv",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = de.jvim.PlutoSATTests;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = PlutoSAT/FT8Bridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PlutoSAT.app/PlutoSAT";
+			};
+			name = Debug;
+		};
+		453F9189ABB26AB97CAD244A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = UW3RU82G9M;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		6F7D3449E38DF29D0F66CF92 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = PlutoSAT/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/build/ft8/$(PLATFORM_NAME)/$(CURRENT_ARCH)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lplutosat_ft8",
+					"-lc++",
+					"-liconv",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = de.jvim.plutosat;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = PlutoSAT/FT8Bridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A128DEDD4E1FC1BB469A0464 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = PlutoSAT/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/build/ft8/$(PLATFORM_NAME)/$(CURRENT_ARCH)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lplutosat_ft8",
+					"-lc++",
+					"-liconv",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = de.jvim.plutosat;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = PlutoSAT/FT8Bridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A779E7BD193D7750F175E1A0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = UW3RU82G9M;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		D5015DB6269B9D32EB8AC7C9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/build/ft8/$(PLATFORM_NAME)/$(CURRENT_ARCH)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lplutosat_ft8",
+					"-lc++",
+					"-liconv",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = de.jvim.PlutoSATTests;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = PlutoSAT/FT8Bridge.h;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PlutoSAT.app/PlutoSAT";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		202EF28D49A9F9764EDB7126 /* Build configuration list for PBXNativeTarget "PlutoSATTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2F9AA00AE257459C1137F9A9 /* Debug */,
+				D5015DB6269B9D32EB8AC7C9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FA8F2CFD04D323149309B69C /* Build configuration list for PBXProject "PlutoSAT" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				453F9189ABB26AB97CAD244A /* Debug */,
+				A779E7BD193D7750F175E1A0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FC6495776DBE91B4A5D29ED3 /* Build configuration list for PBXNativeTarget "PlutoSAT" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6F7D3449E38DF29D0F66CF92 /* Debug */,
+				A128DEDD4E1FC1BB469A0464 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 4FD2C306B5836FB0DF11F50A /* Project object */;
+}
