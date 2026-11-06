@@ -14,8 +14,9 @@ import { withDisplayDefaults } from './scope.js';
 import { el, showError } from './util.js';
 import { unavailableReason } from '../freq.js';
 import spectrum from './widgets/spectrum.js';
-import { migrateBufferMode } from './layout-upgrade.js';
+import { addWidgetOnce, migrateBufferMode } from './layout-upgrade.js';
 import { Theatre } from './theatre.js';
+import channelLevel from './widgets/channel-level.js';
 import video from './widgets/video.js';
 import status from './widgets/status.js';
 import constellation from './widgets/constellation.js';
@@ -40,7 +41,7 @@ import nbtxCw from './widgets/nbtx-cw.js';
 import nbtxFt8 from './widgets/nbtx-ft8.js';
 import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
-const widgetDefinitions = [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes, nbRecorder,
+const widgetDefinitions = [spectrum, channelLevel, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes, nbRecorder,
   txControl, txSettings, txSource, txStatus, txPlan, txPreview, nbtxControl, nbtxCw, nbtxFt8];
 
 // Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first;
@@ -48,10 +49,10 @@ const widgetDefinitions = [spectrum, video, status, constellation, control, radi
 const VIEWS = {
   datv: {
     label: 'DATV RX', subtitle: 'QO-100 DATV receive', storage: 'plutosat-layout',
-    widgets: ['datv-spectrum', 'datv-video', 'datv-status', 'datv-constellation', 'datv-control', 'events'],
-    wide: [['datv-spectrum', 'XL'], ['datv-video', 'L'], ['datv-status', 'L'],
+    widgets: ['datv-spectrum', 'datv-channel-level', 'datv-video', 'datv-status', 'datv-constellation', 'datv-control', 'events'],
+    wide: [['datv-spectrum', 'XL'], ['datv-channel-level', 'M'], ['datv-video', 'L'], ['datv-status', 'L'],
       ['datv-control', 'L'], ['datv-constellation', 'S'], ['events', 'S'], ['radio', 'M']],
-    narrow: [['datv-video', 'L'], ['datv-status', 'L'], ['datv-spectrum', 'XL'], ['datv-constellation', 'L'],
+    narrow: [['datv-video', 'L'], ['datv-channel-level', 'M'], ['datv-status', 'L'], ['datv-spectrum', 'XL'], ['datv-constellation', 'L'],
       ['datv-control', 'L'], ['events', 'M'], ['radio', 'M']],
   },
   nb: {
@@ -209,6 +210,7 @@ export async function startApp(root, session) {
     const v = VIEWS[view];
     const storageKey = `${v.storage}-${narrow ? 'narrow' : 'wide'}`;
     migrateBufferMode(storageKey);
+    if (view === 'datv') addWidgetOnce(storageKey, 'datv-channel-level', { after: narrow ? 'datv-video' : 'datv-spectrum', size: 'M' });
     dash = new Dashboard(dashEl, {
       store,
       title: 'PlutoSAT',

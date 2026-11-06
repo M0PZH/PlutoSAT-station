@@ -24,6 +24,12 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, hasTouch: true });
   page.setDefaultTimeout(15000);
   page.setDefaultNavigationTimeout(15000);
+  await page.addInitScript(() => {
+    const key = 'plutosat-layout-wide';
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ version: 1, items:
+      [['datv-spectrum', 'XL'], ['datv-video', 'L'], ['datv-status', 'L'], ['datv-control', 'L'], ['datv-constellation', 'S'], ['events', 'S'], ['radio', 'M']]
+        .map(([type, size], i) => ({ id: `legacy-${i}`, type, size })) }));
+  });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(url);
@@ -31,6 +37,17 @@ try {
   await page.locator('.ps-login button[type=submit]').click();
   await page.waitForFunction(() => window.plutosat?.state.spectrumCfg?.display);
   const card = type => page.locator(`.hd-card[data-type="${type}"]`);
+  assert.equal(await card('datv-channel-level').count(), 1, 'existing layouts gain one channel indicator');
+  await page.waitForFunction(() => {
+    const meter = document.querySelector('[data-type="datv-channel-level"] .ham-meter');
+    return meter?.getAttribute('aria-valuenow') != null && meter.textContent.includes('dBFS peak/bin');
+  });
+  await card('datv-channel-level').getByRole('button', { name: 'Reset peak' }).click();
+  await page.evaluate(() => window.plutosat.store.set({ conn: { state: 'closed' } }));
+  assert.equal(await card('datv-channel-level').locator('.ham-meter').evaluate(n => n.classList.contains('is-off')), true);
+  await page.evaluate(() => window.plutosat.store.set({ conn: { state: 'open' } }));
+  await page.waitForFunction(() => !document.querySelector('[data-type="datv-channel-level"] .ham-meter')?.classList.contains('is-off'));
+  console.log('ok selected-channel dBFS meter, peak reset and connection recovery');
   const edit = page.locator('[data-act=edit]');
   await edit.click();
   // drag the receiver settings card's bottom-right corner up to one cell (two rows)
@@ -138,6 +155,7 @@ try {
   });
   await page.locator('.hd-options [data-ham-close]').first().click();
   await edit.click();
+  assert.equal(await card('datv-channel-level').count(), 1);
   console.log('ok numeric ranges, playback buffer and independent height persist');
   await page.evaluate(async () => {
     const res = await fetch('/api/spectrum', { method: 'PUT', headers: { 'content-type': 'application/json' },
