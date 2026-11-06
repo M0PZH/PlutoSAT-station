@@ -693,3 +693,14 @@ Widget regression (after build, optionally with an AV1/Opus test TS):
 node test/e2e/widgets.mjs ../rust/target/release/plutosatd /path/to/av1_opus.ts
 node test/e2e/stutter.mjs --daemon ../rust/target/release/plutosatd --audio --buffer-ms 1200 --secs 30
 ```
+
+
+Channel-selector detection offers **Occupied threshold** (dB above the frame
+noise floor) and **Occupied hysteresis** in widget options. Defaults come
+from `spectrum.display.occupancy_threshold_db` (3 dB) and
+`occupancy_hysteresis_db` (2 dB) in the daemon config. Thus a channel becomes
+occupied above 3 dB and becomes free at or below 1 dB; intermediate values
+keep the previous state. This stabilises colours around the boundary.
+Detection and display ranges each follow the server until edited. Editing
+saves a complete local group in the browser layout; choosing Server defaults
+removes that group's overrides. No user override is sent to the daemon.

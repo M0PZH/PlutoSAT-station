@@ -10,6 +10,7 @@ import { Station } from '../station.js';
 import { api } from '../api/rest.js';
 import { probeSupport } from '../media/player.js';
 import { adminDialog } from './login.js';
+import { withDisplayDefaults } from './scope.js';
 import { el, showError } from './util.js';
 import { unavailableReason } from '../freq.js';
 import spectrum from './widgets/spectrum.js';
@@ -32,8 +33,8 @@ import txPlan from './widgets/tx-plan.js';
 import txPreview from './widgets/tx-preview.js';
 import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
-for (const w of [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes,
-  txControl, txSettings, txSource, txStatus, txPlan, txPreview]) defineWidget(w);
+const widgetDefinitions = [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes,
+  txControl, txSettings, txSource, txStatus, txPlan, txPreview];
 
 // Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first;
 // the FT8 / FT4 decodes have a card on desktops and open under the receiver's S-meter on phones.
@@ -67,6 +68,7 @@ const narrowMq = matchMedia('(max-width: 600px)');
 export async function startApp(root, session) {
   const station = new Station({ onLoggedOut: () => location.reload() });
   const store = station.store;
+  for (const w of widgetDefinitions) defineWidget(withDisplayDefaults(w, store));
   window.plutosat = station;            // for the console and the e2e test
 
   root.replaceChildren();
@@ -195,6 +197,7 @@ export async function startApp(root, session) {
   // a slot change remounts the widgets on the other slot
   store.watch(['slot'], () => { slotSeg.select(String(store.state.slot), { silent: true }); dash.setLayout(dash.getLayout(), { save: false }); });
   store.watch(['rx0', 'rx1', 'info'], updateSlots);
+  store.watch(['spectrumCfg'], () => dash.refreshOptions(['datv-spectrum', 'nb-overview', 'nb-zoom']));
   store.watch(['conn'], updateConn);
   store.watch(['session'], updateRole);
   updateSlots(); updateConn(); updateRole(); updateOnAir();
@@ -267,9 +270,10 @@ function openSettings(station) {
     const automatic = el('input', { type: 'checkbox', checked: d.auto });
     const section = el('div', { class: 'ham-stack' }, [el('h4', { text: 'Station spectrum defaults' }),
       el('label', { class: 'ham-switch' }, [automatic, ' Automatic levels'])]);
-    for (const [key, label] of [['min_db', 'Spectrum minimum'], ['max_db', 'Spectrum maximum'], ['wf_min_db', 'Waterfall minimum'], ['wf_max_db', 'Waterfall maximum']]) {
-      fields[key] = el('input', { type: 'number', class: 'ham-input ham-mono', min: -200, max: 40, step: 1, value: d[key] });
-      section.append(el('div', { class: 'ham-field' }, [el('label', { text: `${label} (dBFS)` }), fields[key]]));
+    for (const [key, label] of [['min_db', 'Spectrum minimum'], ['max_db', 'Spectrum maximum'], ['wf_min_db', 'Waterfall minimum'], ['wf_max_db', 'Waterfall maximum'], ['occupancy_threshold_db', 'Occupied threshold'], ['occupancy_hysteresis_db', 'Occupied hysteresis']]) {
+      const occupancy = key.startsWith('occupancy_');
+      fields[key] = el('input', { type: 'number', class: 'ham-input ham-mono', min: occupancy ? 0 : -200, max: occupancy ? key === 'occupancy_threshold_db' ? 60 : 30 : 40, step: occupancy ? 0.1 : 1, value: d[key] ?? (key === 'occupancy_threshold_db' ? 3 : 2), 'aria-label': label });
+      section.append(el('div', { class: 'ham-field' }, [el('label', { text: `${label} (${occupancy ? 'dB' : 'dBFS'})` }), fields[key]]));
     }
     const save = el('button', { class: 'ham-btn', type: 'button', text: 'Apply station defaults', onclick: async () => {
       save.disabled = true;

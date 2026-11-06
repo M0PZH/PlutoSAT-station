@@ -24,28 +24,62 @@ export function levelSettings(s) {
     dynamicRange: s.range, wfMinDb, wfMaxDb, wfRange: wfMaxDb - wfMinDb };
 }
 
-// Keep all three spectrum fields in agreement when a user commits a number.
+export const channelOptions = [
+  { key: 'occupancyMode', type: 'select', label: 'Channel detection', default: 'server', choices: [
+    { value: 'server', label: 'Server defaults' }, { value: 'manual', label: 'Custom (this browser)' }] },
+  { key: 'occupancyThreshold', type: 'number', label: 'Occupied threshold', min: 0, max: 60, step: 0.1, unit: 'dB', default: 3,
+    help: 'Channel mean above the frame noise floor (20th percentile). Higher means fewer occupied channels.' },
+  { key: 'occupancyHysteresis', type: 'number', label: 'Occupied hysteresis', min: 0, max: 30, step: 0.1, unit: 'dB', default: 2,
+    help: 'An occupied channel becomes free below threshold minus hysteresis; 0 disables hysteresis.' },
+];
+
+const levelKeys = ['minDb', 'maxDb', 'dynamicRange', 'wfMinDb', 'wfMaxDb', 'wfRange'];
+const occupancyKeys = ['occupancyThreshold', 'occupancyHysteresis'];
+const serverKeys = { minDb: 'min_db', maxDb: 'max_db', wfMinDb: 'wf_min_db', wfMaxDb: 'wf_max_db',
+  occupancyThreshold: 'occupancy_threshold_db', occupancyHysteresis: 'occupancy_hysteresis_db' };
+
+/** Only saved user overrides shadow the live daemon defaults. */
+export function withDisplayDefaults(widget, store) {
+  return { ...widget, options: (widget.options || []).map(f => {
+    if (!serverKeys[f.key] && !['dynamicRange', 'wfRange'].includes(f.key)) return f;
+    return { ...f, default: size => {
+      const d = store.state.spectrumCfg?.display;
+      const value = f.key === 'dynamicRange' ? d?.max_db - d?.min_db
+        : f.key === 'wfRange' ? d?.wf_max_db - d?.wf_min_db : d?.[serverKeys[f.key]];
+      return Number.isFinite(value) ? value : typeof f.default === 'function' ? f.default(size) : f.default;
+    } };
+  }) };
+}
+
+// Normalise committed numeric edits, saving a complete local group so later
+// server changes cannot partially alter a custom scale or detection setting.
 export function reconcileLevels(ctx, next, prev) {
   if (!prev) return false;
-  let patch = {};
-  if (next.dynamicRange !== prev.dynamicRange && next.minDb === prev.minDb && next.maxDb === prev.maxDb) {
-    patch.minDb = Math.max(-200, next.maxDb - next.dynamicRange);
-    patch.dynamicRange = next.maxDb - patch.minDb;
-  } else if (next.minDb !== prev.minDb || next.maxDb !== prev.maxDb) {
-    patch.minDb = Math.min(next.minDb, next.maxDb - 1);
-    patch.dynamicRange = next.maxDb - patch.minDb;
+  const patch = {};
+  const levelEdit = levelKeys.some(k => next[k] !== prev[k]);
+  if (next.levelMode === 'server' && prev.levelMode !== 'server' && !levelEdit) {
+    for (const k of levelKeys) patch[k] = undefined;
+  } else if (levelEdit || (next.levelMode === 'manual' && prev.levelMode !== 'manual')) {
+    for (const k of levelKeys) patch[k] = next[k];
+    if (next.dynamicRange !== prev.dynamicRange && next.minDb === prev.minDb && next.maxDb === prev.maxDb)
+      patch.minDb = Math.max(-200, next.maxDb - next.dynamicRange);
+    patch.minDb = Math.min(patch.minDb, patch.maxDb - 1);
+    patch.dynamicRange = patch.maxDb - patch.minDb;
+    if (next.wfRange !== prev.wfRange && next.wfMinDb === prev.wfMinDb && next.wfMaxDb === prev.wfMaxDb)
+      patch.wfMinDb = Math.max(-200, next.wfMaxDb - next.wfRange);
+    patch.wfMinDb = Math.min(patch.wfMinDb, patch.wfMaxDb - 1);
+    patch.wfRange = patch.wfMaxDb - patch.wfMinDb;
+    patch.levelMode = 'manual';
   }
-  if (next.wfRange !== prev.wfRange && next.wfMinDb === prev.wfMinDb && next.wfMaxDb === prev.wfMaxDb) {
-    patch.wfMinDb = Math.max(-200, next.wfMaxDb - next.wfRange);
-    patch.wfRange = next.wfMaxDb - patch.wfMinDb;
-  } else if (next.wfMinDb !== prev.wfMinDb || next.wfMaxDb !== prev.wfMaxDb) {
-    patch.wfMinDb = Math.min(next.wfMinDb, next.wfMaxDb - 1);
-    patch.wfRange = next.wfMaxDb - patch.wfMinDb;
+  const occupancyEdit = occupancyKeys.some(k => next[k] !== prev[k]);
+  if (next.occupancyMode === 'server' && prev.occupancyMode !== 'server' && !occupancyEdit) {
+    for (const k of occupancyKeys) patch[k] = undefined;
+  } else if (occupancyEdit || (next.occupancyMode === 'manual' && prev.occupancyMode !== 'manual')) {
+    for (const k of occupancyKeys) patch[k] = next[k];
+    patch.occupancyMode = 'manual';
   }
-  if (['minDb', 'maxDb', 'dynamicRange', 'wfMinDb', 'wfMaxDb', 'wfRange'].some(k => next[k] !== prev[k])) patch.levelMode = 'manual';
-  patch = Object.fromEntries(Object.entries(patch).filter(([k,v]) => next[k] !== v));
   if (!Object.keys(patch).length) return false;
-  ctx.dashboard.setOptions(ctx.id, patch);
+  ctx.dashboard.setOptions(ctx.id, patch, { source: 'derived' });
   return true;
 }
 
@@ -128,6 +162,10 @@ export function levelControl(pan, { view, defaults, minRange = 50, store, option
   function configure(o) {
     if (!o) return;
     opts = o;
+    const server = store?.state.spectrumCfg?.display;
+    const detection = o.occupancyMode === 'manual' ? o : null;
+    pan.spectrum.setOccupancy({ thresholdDb: detection?.occupancyThreshold ?? server?.occupancy_threshold_db ?? 3,
+      hysteresisDb: detection?.occupancyHysteresis ?? server?.occupancy_hysteresis_db ?? 2 });
     const d = o.levelMode === 'server' ? store?.state.spectrumCfg?.display : null;
     const key = JSON.stringify([o.levelMode, d, o.minDb, o.maxDb, o.wfMinDb, o.wfMaxDb]);
     if (key === configKey) return;
@@ -141,7 +179,7 @@ export function levelControl(pan, { view, defaults, minRange = 50, store, option
     if (!automatic) apply([bottom, top]);
     render();
   }
-  const off = store?.watch(['spectrumCfg'], () => { if (opts?.levelMode === 'server') configure(opts); });
+  const off = store?.watch(['spectrumCfg'], () => { configure(opts); });
   configure(options);
   if (!s.auto) apply([s.ref - s.range, s.ref]);
   render();

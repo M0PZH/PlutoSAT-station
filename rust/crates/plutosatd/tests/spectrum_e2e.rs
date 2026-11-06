@@ -185,10 +185,17 @@ async fn display_defaults_validate_merge_and_broadcast() {
     }).await;
     let (_, initial) = http(d.addr, "GET", "/api/spectrum", None, None).await;
     assert_eq!(initial["display"]["min_db"], -125.0);
+    assert_eq!(initial["display"]["occupancy_threshold_db"], 3.0);
+    assert_eq!(initial["display"]["occupancy_hysteresis_db"], 2.0);
     let mut w = ws(d.addr, json!({"type":"subscribe", "streams":["spectrum"]})).await;
     let (code, _) = http(d.addr, "PUT", "/api/spectrum", Some(&d.tok), Some(json!({"display":{"max_db":-130}}))).await;
     assert_eq!(code, 400);
-    let (code, changed) = http(d.addr, "PUT", "/api/spectrum", Some(&d.tok), Some(json!({"display":{"max_db":-25,"wf_min_db":-115}}))).await;
+    for patch in [json!({"occupancy_threshold_db": -1}), json!({"occupancy_threshold_db": 61}),
+        json!({"occupancy_hysteresis_db": -1}), json!({"occupancy_hysteresis_db": 31})] {
+        let (code, _) = http(d.addr, "PUT", "/api/spectrum", Some(&d.tok), Some(json!({"display": patch}))).await;
+        assert_eq!(code, 400);
+    }
+    let (code, changed) = http(d.addr, "PUT", "/api/spectrum", Some(&d.tok), Some(json!({"display":{"max_db":-25,"wf_min_db":-115,"occupancy_threshold_db":7,"occupancy_hysteresis_db":2.5}}))).await;
     assert_eq!(code, 200);
     assert_eq!(changed["display"]["min_db"], -125.0);
     assert_eq!(changed["display"]["max_db"], -25.0);
@@ -203,6 +210,8 @@ async fn display_defaults_validate_merge_and_broadcast() {
         panic!("missing display broadcast");
     }).await.unwrap();
     assert_eq!(broadcast["display"]["wf_min_db"], -115.0);
+    assert_eq!(broadcast["display"]["occupancy_threshold_db"], 7.0);
+    assert_eq!(broadcast["display"]["occupancy_hysteresis_db"], 2.5);
     let (_, current) = http(d.addr, "GET", "/api/spectrum", None, None).await;
     assert_eq!(current["display"], changed["display"]);
     w.close(None).await.ok();

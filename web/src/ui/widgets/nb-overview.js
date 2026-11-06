@@ -10,7 +10,7 @@ import { dialForClick, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { formatMHz } from '../../freq.js';
 import { el } from '../util.js';
 import { receiverMarkers } from './nb-common.js';
-import { levelOptions, levelSettings, reconcileLevels, levelControl, planWhenInSpan } from '../scope.js';
+import { channelOptions, levelOptions, levelSettings, reconcileLevels, levelControl, planWhenInSpan } from '../scope.js';
 
 // AMSAT-DL's narrowband plan (2020-02-14) as HamUI ships it; region and
 // fixed-channel `data.mode` is the mode a click there suggests
@@ -25,6 +25,7 @@ export default {
   flush: true,
   options: [
     ...levelOptions,
+    ...channelOptions,
     { key: 'colormap', type: 'select', label: 'Waterfall colours', default: 'theme', choices: [
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
@@ -119,8 +120,8 @@ export default {
     offs.push(store.watch(['nbConfig'], () => { status(); rewant(); }));
     sync();
     return {
-      update(n, prev) {
-        if (reconcileLevels(ctx, n, prev)) return;
+      update(n, prev, meta) {
+        if ((!meta || meta.source === 'user') && reconcileLevels(ctx, n, prev)) return;
         levels.configure(n);
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);

@@ -21,8 +21,8 @@
     "wasm": "node tools/build-ft8-wasm.mjs"
   },
   "dependencies": {
-    "hamui": "github:M0PZH/HamUI#8e18fb449f164630bef2387ea917c315075b4a7c",
-    "hamui-dashboard": "github:M0PZH/HamUI-Dashboard#336ce7955d7150ab0b3511cd6c91846213257ac2"
+    "hamui": "github:M0PZH/HamUI#609143e334dfb4569a2cc63131406c54a80dd653",
+    "hamui-dashboard": "github:M0PZH/HamUI-Dashboard#166f15a28cc4ae0c7d574bf1059149e88666cb20"
   },
   "devDependencies": {
     "playwright-core": "1.49.1",

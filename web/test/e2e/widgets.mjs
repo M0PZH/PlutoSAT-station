@@ -13,7 +13,7 @@ await new Promise(r => listener.listen(0, '127.0.0.1', r));
 const port = listener.address().port;
 await new Promise(r => listener.close(r));
 const url = `http://127.0.0.1:${port}`;
-writeFileSync(join(dir, 'sim.toml'), `[http]\nlisten = "127.0.0.1:${port}"\nweb_root = "${resolve('dist')}"\n[auth]\nuser_password = "user"\nadmin_password = "admin"\n[hardware]\nmode = "sim"\n${process.argv[3] ? `sim_ts = "${resolve(process.argv[3])}"` : ''}\n[rx0]\nauto_start = true\nsym_rate = 333333\n`);
+writeFileSync(join(dir, 'sim.toml'), `[http]\nlisten = "127.0.0.1:${port}"\nweb_root = "${resolve('dist')}"\n[auth]\nuser_password = "user"\nadmin_password = "admin"\n[hardware]\nmode = "sim"\n${process.argv[3] ? `sim_ts = "${resolve(process.argv[3])}"` : ''}\n[rx0]\nauto_start = true\nsym_rate = 333333\n[spectrum.display]\nauto = false\nmin_db = -123\nmax_db = -33\nwf_min_db = -117\nwf_max_db = -45\noccupancy_threshold_db = 7.0\noccupancy_hysteresis_db = 2.5\n`);
 const daemon = spawn(resolve(process.argv[2] ?? '../rust/target/release/plutosatd'), ['-c', join(dir, 'sim.toml'), '--sim'], { stdio: 'ignore' });
 let browser;
 try {
@@ -59,9 +59,17 @@ try {
   console.log('ok scroll position and buttons stay stable');
   await edit.click();
   await card('datv-spectrum').locator('.hd-card-options').click();
+  assert.equal(await page.getByLabel('Spectrum minimum', { exact: true }).inputValue(), '-123');
+  assert.equal(await page.getByLabel('Spectrum dynamic range', { exact: true }).inputValue(), '90');
+  assert.equal(await page.getByLabel('Occupied threshold', { exact: true }).inputValue(), '7');
+  assert.equal(await page.getByLabel('Occupied hysteresis', { exact: true }).inputValue(), '2.5');
+  await page.getByLabel('Occupied threshold', { exact: true }).fill('9');
+  await page.getByLabel('Occupied threshold', { exact: true }).press('Tab');
+  await page.getByLabel('Occupied hysteresis', { exact: true }).fill('4');
+  await page.getByLabel('Occupied hysteresis', { exact: true }).press('Tab');
   await page.getByLabel('Spectrum dynamic range', { exact: true }).fill('95');
   await page.getByLabel('Spectrum dynamic range', { exact: true }).press('Tab');
-  assert.equal(await page.getByLabel('Spectrum minimum', { exact: true }).inputValue(), '-135');
+  assert.equal(await page.getByLabel('Spectrum minimum', { exact: true }).inputValue(), '-128');
   assert.equal(await page.getByLabel('Display levels', { exact: true }).inputValue(), 'manual');
   await page.getByLabel('Widget height', { exact: true }).fill('7');
   await page.getByLabel('Widget height', { exact: true }).press('Tab');
@@ -77,16 +85,57 @@ try {
   await page.waitForFunction(() => window.plutosat?.players.get(0)?.audioTarget === 2);
   assert.equal(await card('datv-spectrum').evaluate(n => n.style.gridRow), 'span 7');
   console.log('ok numeric ranges, playback buffer and independent height persist');
+  await page.evaluate(async () => {
+    const res = await fetch('/api/spectrum', { method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ display: { min_db: -155, max_db: -15, occupancy_threshold_db: 11 } }) });
+    if (!res.ok) throw new Error('cannot update server defaults');
+  });
+  await page.waitForFunction(() => window.plutosat.state.spectrumCfg.display.max_db === -15);
+  assert.deepEqual(await page.evaluate(() => {
+    const p = document.querySelector('.ps-pan').psPan;
+    return [p.spectrum.options.minDb, p.spectrum.options.maxDb, p.spectrum.options.occupancyDb];
+  }), [-128, -33, 9], 'complete custom groups survive server changes');
   // Switch back to server defaults, then change them over the admin API.
   await edit.click();
   await card('datv-spectrum').locator('.hd-card-options').click();
   await page.getByLabel('Display levels', { exact: true }).selectOption('server');
   await page.locator('.hd-options [data-ham-close]').first().click();
   await edit.click();
-  const status = await page.evaluate(async () => (await fetch('/api/spectrum', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ display: { auto: false, min_db: -140, max_db: -20, wf_min_db: -130, wf_max_db: -35 } }) })).status);
+  const status = await page.evaluate(async () => (await fetch('/api/spectrum', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ display: { auto: false, min_db: -140, max_db: -20, wf_min_db: -130, wf_max_db: -35, occupancy_threshold_db: 12, occupancy_hysteresis_db: 3 } }) })).status);
   assert.equal(status, 200);
   await page.waitForFunction(() => { const p = document.querySelector('.ps-pan').psPan; return p.spectrum.options.minDb === -140 && p.waterfall.options.maxDb === -35; });
-  console.log('ok server display defaults update a live widget');
+  assert.equal(await page.evaluate(() => document.querySelector('.ps-pan').psPan.spectrum.options.occupancyDb), 9);
+  assert.equal(await page.evaluate(() => document.querySelector('.ps-pan').psPan.spectrum.options.occupancyHysteresisDb), 4);
+  await edit.click();
+  await card('datv-spectrum').locator('.hd-card-options').click();
+  assert.equal(await page.getByLabel('Spectrum minimum', { exact: true }).inputValue(), '-140');
+  assert.equal(await page.getByLabel('Spectrum dynamic range', { exact: true }).inputValue(), '120');
+  assert.equal(await page.getByLabel('Occupied threshold', { exact: true }).inputValue(), '9');
+  await page.getByLabel('Channel detection', { exact: true }).selectOption('server');
+  assert.equal(await page.getByLabel('Occupied threshold', { exact: true }).inputValue(), '12');
+  assert.equal(await page.getByLabel('Occupied hysteresis', { exact: true }).inputValue(), '3');
+  await page.locator('.hd-options [data-ham-close]').first().click();
+  await edit.click();
+  await page.waitForFunction(() => {
+    const c = JSON.parse(localStorage.getItem('plutosat-layout-wide') || '{}').items?.find(c => c.type === 'datv-spectrum');
+    return c?.options?.occupancyMode === 'server' && !('occupancyThreshold' in c.options) && !('minDb' in c.options);
+  });
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('.ps-pan')?.psPan?.spectrum.options.occupancyDb === 12);
+  await edit.click();
+  await card('datv-spectrum').locator('.hd-card-options').click();
+  await page.getByLabel('Spectrum minimum', { exact: true }).fill('-150');
+  await page.getByLabel('Spectrum minimum', { exact: true }).press('Tab');
+  await page.getByLabel('Occupied threshold', { exact: true }).fill('8');
+  await page.getByLabel('Occupied threshold', { exact: true }).press('Tab');
+  await page.locator('.hd-options [data-act=opt-reset]').click();
+  assert.equal(await page.getByLabel('Display levels', { exact: true }).inputValue(), 'server');
+  assert.equal(await page.getByLabel('Spectrum minimum', { exact: true }).inputValue(), '-140');
+  assert.equal(await page.getByLabel('Channel detection', { exact: true }).inputValue(), 'server');
+  assert.equal(await page.getByLabel('Occupied threshold', { exact: true }).inputValue(), '12');
+  await page.locator('.hd-options [data-ham-close]').first().click();
+  await edit.click();
+  console.log('ok live server defaults, independent local overrides and reset persist');
   for (const selector of ['.ham-spectrum', '.ham-waterfall']) {
     const scope = card('datv-spectrum').locator(selector);
     await scope.scrollIntoViewIfNeeded();

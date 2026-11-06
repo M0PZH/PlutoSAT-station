@@ -7,7 +7,7 @@ import { Panadapter, bandplans } from 'hamui';
 import { spectrumRange, requestBins } from '../../api/frames.js';
 import { offsetFor, downlinkOfSlot, checkSymRate, formatSymRate, formatMHz, otherSlotMarkers } from '../../freq.js';
 import { el, showError, slotKeys } from '../util.js';
-import { levelOptions, levelSettings, reconcileLevels, levelControl, planWhenInSpan } from '../scope.js';
+import { channelOptions, levelOptions, levelSettings, reconcileLevels, levelControl, planWhenInSpan } from '../scope.js';
 
 const PLAN = { ...bandplans.qo100Wideband, select: 'rx' };   // receive only in M3
 
@@ -20,6 +20,7 @@ export default {
   flush: true,
   options: [
     ...levelOptions,
+    ...channelOptions,
     { key: 'colormap', type: 'select', label: 'Waterfall colours', default: 'theme', choices: [
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
@@ -132,8 +133,8 @@ export default {
     ];
     sync();
     return {
-      update(n, prev) {
-        if (reconcileLevels(ctx, n, prev)) return;
+      update(n, prev, meta) {
+        if ((!meta || meta.source === 'user') && reconcileLevels(ctx, n, prev)) return;
         levels.configure(n);
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);

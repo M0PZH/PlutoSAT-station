@@ -387,6 +387,9 @@ pub struct SpectrumCfg {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DisplayLevels {
+    /// Channel mean above the frame noise floor, and the occupied-to-free margin (dB).
+    pub occupancy_threshold_db: f64,
+    pub occupancy_hysteresis_db: f64,
     pub auto: bool,
     pub min_db: f64,
     pub max_db: f64,
@@ -396,12 +399,18 @@ pub struct DisplayLevels {
 
 impl Default for DisplayLevels {
     fn default() -> Self {
-        Self { auto: true, min_db: -110.0, max_db: -40.0, wf_min_db: -103.0, wf_max_db: -48.0 }
+        Self { occupancy_threshold_db: 3.0, occupancy_hysteresis_db: 2.0, auto: true, min_db: -110.0, max_db: -40.0, wf_min_db: -103.0, wf_max_db: -48.0 }
     }
 }
 
 impl DisplayLevels {
     pub fn validate(&self) -> Result<(), String> {
+        for (name, value, max) in [("occupancy_threshold_db", self.occupancy_threshold_db, 60.0),
+            ("occupancy_hysteresis_db", self.occupancy_hysteresis_db, 30.0)] {
+            if !value.is_finite() || !(0.0..=max).contains(&value) {
+                return Err(format!("{name} must be finite and within 0..{max} dB"));
+            }
+        }
         for (lo, hi) in [(self.min_db, self.max_db), (self.wf_min_db, self.wf_max_db)] {
             if !lo.is_finite() || !hi.is_finite() || lo < -200.0 || hi > 40.0 || hi - lo < 1.0 {
                 return Err("display levels require -200 <= min < max <= 40 dBFS and at least 1 dB range".into());
@@ -997,6 +1006,20 @@ mod tests {
         assert!(Config::parse("[rx0]\nsym_rate = 1100000\n").is_err(), "not an integer decimation");
         assert!(Config::parse("[rx0]\nsym_rate = 33333\n").is_ok());
         assert!(Config::parse("[rx0]\nmodcod = \"8psk\"\n").is_err());
+    }
+
+    #[test]
+    fn display_defaults_from_toml() {
+        let c = Config::parse("[spectrum.display]\nauto = false\nmin_db = -120\nmax_db = -30\noccupancy_threshold_db = 7.5\noccupancy_hysteresis_db = 2.5\n").unwrap();
+        assert_eq!(c.spectrum.display.min_db, -120.0);
+        assert_eq!(c.spectrum.display.occupancy_threshold_db, 7.5);
+        assert_eq!(c.spectrum.display.occupancy_hysteresis_db, 2.5);
+        for key in ["occupancy_threshold_db", "occupancy_hysteresis_db"] {
+            for bad in ["nan", "inf", "-1", "61"] {
+                assert!(Config::parse(&format!("[spectrum.display]\n{key} = {bad}\n")).is_err());
+            }
+        }
+        assert!(Config::parse("[spectrum.display]\noccupancy_hysteresis_db = 0\n").is_ok());
     }
 
     #[test]

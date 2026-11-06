@@ -108,8 +108,8 @@ export default {
     offs.push(store.on('nb.reset', () => { zoomed = false; }));
     sync();
     return {
-      update(n, prev) {
-        if (reconcileLevels(ctx, n, prev)) return;
+      update(n, prev, meta) {
+        if ((!meta || meta.source === 'user') && reconcileLevels(ctx, n, prev)) return;
         levels.configure(n);
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);

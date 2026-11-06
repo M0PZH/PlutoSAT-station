@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.7)
+# plutosatd API (protocol version 1.8)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -31,7 +31,7 @@ the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
 TS at the channel capacity. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 7 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 8 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -306,7 +306,7 @@ included) goes to the destination while the slot runs and is locked.
 {
   "source": "rx0",          // the wideband view: "rx0" (the AD9363 channel 0 at 12 MS/s)
   "fps": 30,                // target frames per second, 1..60
-  "display": {"auto": true, "min_db": -110, "max_db": -40, "wf_min_db": -103, "wf_max_db": -48}, // 1.7
+  "display": {"auto": true, "min_db": -110, "max_db": -40, "wf_min_db": -103, "wf_max_db": -48, "occupancy_threshold_db": 3, "occupancy_hysteresis_db": 2}, // 1.8
   "fft_len": 4096,          // read-only: the transform length N in use (= bins; 1.4)
   "fft_len_config": 4096,   // the configured N (PUT fft_len): 512, 1024, 2048, 4096; a 1.0 core uses 4096 (1.4)
   "navg": 23,               // read-only: spectra averaged per frame now (fps and the FFT time-sharing decide it)
@@ -459,7 +459,7 @@ audio and meter messages to that client without subscribing.
 `hello` (first message after the upgrade):
 
 ```json
-{"type": "hello", "protocol": 1, "protocol_minor": 7, "server": "plutosatd 0.1.0", "role": "user",
+{"type": "hello", "protocol": 1, "protocol_minor": 8, "server": "plutosatd 0.1.0", "role": "user",
  "client": 7,
  "streams": ["rx0.status", "rx0.constellation", "rx0.video", "rx0.audio",
              "rx1.status", ..., "spectrum", "nb.spectrum", "nb.zoom", "radio", "events", ..., "ft8"]}
@@ -1083,6 +1083,17 @@ source = "rx0"
 fps = 30
 fft_len = 4096                # wideband transform length: 512, 1024, 2048, 4096 (FFT core >= 1.1)
 dma = true                    # results through the FFT's DMA (core >= 1.1); false: AXI-Lite
+
+[spectrum.display]
+# Shared browser defaults. Users can override these in their own widget settings.
+auto = false
+min_db = -110
+max_db = -40
+wf_min_db = -103
+wf_max_db = -48
+# Channel mean above the noise floor; clear occupied below threshold - hysteresis.
+occupancy_threshold_db = 3.0
+occupancy_hysteresis_db = 2.0
 
 [nb]                          # narrowband receive (section 6)
 enabled = true
@@ -2250,3 +2261,17 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
   Web playback buffer is configurable from 40 to 3000 ms and applies to
   audio and silent video. Widget options include an independent grid-row
   height (0 follows the size preset), stored in the browser layout.
+
+* v1.8 (2026-11-06): `spectrum.display` also supplies
+  `occupancy_threshold_db` (default 3, finite 0..60) and
+  `occupancy_hysteresis_db` (default 2, finite 0..30). Channel detection uses
+  the mean of the centre 60% of each channel, relative to the frame's 20th
+  percentile noise floor. A free channel becomes occupied above threshold;
+  an occupied channel becomes free at or below threshold minus hysteresis.
+  Hysteresis is per channel; 0 restores a single threshold. This affects
+  display only, including channel-selector colours, not receiver scanning.
+  All defaults, including spectrum/waterfall min/max, come from the daemon
+  TOML and are broadcast in `spectrum.config`. Widget numeric defaults
+  update with the server without being written into localStorage. User
+  edits save a complete local range/detection group. Selecting Server
+  defaults removes that group's local overrides and follows updates again.
