@@ -715,3 +715,11 @@ narrower than the available resolution show a reason instead of a number.
 For dish alignment, use manual RX gain: AGC can hide changes in input power.
 The widget never changes radio settings. Existing saved DATV layouts gain
 this card once; removing it afterwards keeps it removed.
+
+
+Playback buffering defaults to **Automatic**, preserving the original
+jitter-adaptive audio target and video arrival clock. **Custom** uses the
+entered 40–3000 ms value as a fixed target for sound and silent video,
+without adaptive increases. Both Video and On air show the current buffer
+in milliseconds next to the codec information; the selected mode and custom
+value are saved in the browser widget settings.

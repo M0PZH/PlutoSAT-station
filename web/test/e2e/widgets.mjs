@@ -92,6 +92,8 @@ try {
   await page.getByLabel('Widget height', { exact: true }).press('Tab');
   await page.locator('.hd-options [data-ham-close]').first().click();
   await card('datv-video').locator('.hd-card-options').click();
+  assert.equal(await page.getByLabel('Buffering', { exact: true }).inputValue(), 'auto');
+  await page.getByLabel('Buffering', { exact: true }).selectOption('custom');
   await page.getByLabel('Playback buffer', { exact: true }).fill('2000');
   await page.getByLabel('Playback buffer', { exact: true }).press('Tab');
   await page.waitForFunction(() => { const p = window.plutosat.players.get(0); return p?.audioTarget === 2 && p.asp.minTarget === 2 && p.arrival.target === 2; });
@@ -102,6 +104,21 @@ try {
   await page.waitForFunction(() => window.plutosat?.players.get(0)?.audioTarget === 2);
   assert.equal(await card('datv-spectrum').evaluate(n => n.style.gridRow), 'span 7');
   assert.equal(await card('datv-channel-level').count(), 1);
+  assert.equal(await page.evaluate(() => window.plutosat.players.get(0).asp.adaptive), false);
+  await edit.click();
+  await card('datv-video').locator('.hd-card-options').click();
+  await page.getByLabel('Buffering', { exact: true }).selectOption('auto');
+  await page.waitForFunction(() => {
+    const p = window.plutosat.players.get(0);
+    return p.bufferMode === 'auto' && p.asp.adaptive && p.asp.minTarget === 0.12 && p.arrival.target === 0.08;
+  });
+  await page.getByLabel('Buffering', { exact: true }).selectOption('custom');
+  await page.waitForFunction(() => {
+    const p = window.plutosat.players.get(0);
+    return p.bufferMode === 'custom' && !p.asp.adaptive && p.asp.effTarget === 2;
+  });
+  await page.locator('.hd-options [data-ham-close]').first().click();
+  await edit.click();
   console.log('ok numeric ranges, playback buffer and independent height persist');
   await page.evaluate(async () => {
     const res = await fetch('/api/spectrum', { method: 'PUT', headers: { 'content-type': 'application/json' },

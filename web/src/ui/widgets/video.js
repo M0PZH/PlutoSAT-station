@@ -17,9 +17,11 @@ export default {
   size: 'L',
   flush: true,
   options: [
+    { key: 'bufferMode', type: 'select', label: 'Buffering', default: 'auto', choices: [
+      { value: 'auto', label: 'Automatic' }, { value: 'custom', label: 'Custom' }] },
     { key: 'stats', type: 'toggle', label: 'Show statistics', default: false },
     { key: 'audioTarget', type: 'number', label: 'Playback buffer', min: 40, max: 3000, step: 10, unit: 'ms', default: 120,
-      help: 'Minimum buffer for video and audio, including silent video. Increase this if frames arrive late; arrival jitter can raise the audio buffer further.' },
+      help: 'Used in Custom mode. Automatic keeps the original jitter-adaptive buffer. The current buffer is shown on the video.' },
   ],
   mount(ctx) {
     const { store, options: o } = ctx;
@@ -29,7 +31,7 @@ export default {
     ctx.el.append(box);
     // stats bottom right: at the top they cover the title row in narrow cards
     const vp = new VideoPanel(box, { label: `Video, receive slot ${n}`, aspect: 'fill', statsPosition: 'bottom-right' });
-    const player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: o.audioTarget / 1000 });
+    const player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: o.audioTarget / 1000, bufferMode: o.bufferMode });
     vp.showStats(o.stats);
     station.players.set(n, player);      // for the console and the e2e test
 
@@ -73,7 +75,7 @@ export default {
       const svc = media?.service?.name || status?.service?.name || '';
       const v = media?.video, a = media?.audio;
       const sub = [v ? codecName(v.codec_id) : null, st.video.width ? `${st.video.width}×${st.video.height}` : null,
-        a ? codecName(a.codec_id) : null].filter(Boolean).join(' · ');
+        a ? codecName(a.codec_id) : null, `${st.buffer.mode === 'auto' ? 'Auto' : 'Custom'} buffer ${st.buffer.targetMs.toFixed(0)} ms`].filter(Boolean).join(' · ');
       vp.setTitle(svc, sub);
 
       let msg = null, tone = '';
@@ -119,7 +121,7 @@ export default {
     return {
       update(nopt) {
         vp.showStats(nopt.stats);
-        player.setAudioTarget(nopt.audioTarget / 1000);
+        player.setBuffer(nopt.bufferMode, nopt.audioTarget / 1000);
       },
       resize: () => true,
       destroy() {
