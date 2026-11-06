@@ -18,6 +18,7 @@
 // with `arrival: false`.
 import { SyncCore, ArrivalClock, VideoQueue, backlogPolicy, AudioStreamPlayer, ticksToUs, usToTicks, PTS_HZ } from 'hamui/media';
 import { AudioFrameDecoder, audioSupport } from './audio-decoder.js';
+import { bufferPolicy } from './buffering.js';
 import { smoothArrival } from './arrival.js';
 import { CODEC, codecName, videoCodecString, GENERIC_VIDEO_CODEC, isDisposable, parseAdts, adtsToAsc, parseMpegAudio, AAC_RATES } from './codecs.js';
 
@@ -26,8 +27,6 @@ const SmoothArrivalClock = smoothArrival(ArrivalClock);
 const now = () => performance.now() / 1000;
 // decode video this far ahead of its decode time (decoder latency + margin)
 const DECODE_LEAD = 0.25;
-// the user's audio buffer setting, seconds (the video card offers 40..3000 ms)
-const clampTarget = (s) => Math.max(0.04, Math.min(3, +s || 0.12));
 
 /** What this browser can do, for the support notice. */
 export async function probeSupport() {
@@ -69,20 +68,22 @@ export class Player extends EventTarget {
    * @param {{toLocal(us:number):number|null}} [o.serverClock]  daemon CLOCK_MONOTONIC µs -> performance.now() s
    * @param {number} [o.audioTarget]  audio buffer target, seconds (0.04..3)
    */
-  constructor(canvas, { serverClock = null, audioTarget = 0.12 } = {}) {
+  constructor(canvas, { serverClock = null, audioTarget = 0.12, bufferMode = 'auto' } = {}) {
     super();
     this.canvas = canvas;
     this.ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
     this.serverClock = serverClock;
-    this.audioTarget = clampTarget(audioTarget);
+    const policy = bufferPolicy(bufferMode, audioTarget);
+    this.bufferMode = policy.mode;
+    this.audioTarget = policy.audio;
     // timelines and resync rules; with protocol 1.1 the frames carry the
     // daemon's timeline epoch, and a drop with the same epoch keeps the audio
     this.core = new SyncCore();
     // the audio output and master clock; the user's target is its minimum, arrival jitter raises it
-    this.asp = new AudioStreamPlayer({ target: this.audioTarget });
+    this.asp = new AudioStreamPlayer({ target: this.audioTarget, adaptive: policy.adaptive });
     this.asp.addEventListener('statechange', () => this._emit());
     // the clock without audio; a late frame does not freeze the picture (arrival.js)
-    this.arrival = new SmoothArrivalClock({ target: this.audioTarget });
+    this.arrival = new SmoothArrivalClock({ target: policy.video });
     this.vq = new VideoQueue();
     this.media = null;
     this.vdec = null; this.vcfg = null; this.vState = 'idle'; this.vMsg = '';
@@ -228,13 +229,19 @@ export class Player extends EventTarget {
   /** Signal level for a meter (before the volume): 0..1 on a -60..0 dBFS scale. */
   level() { return this.audioEnabled ? this.asp.level() : 0; }
   /** The user's audio buffer target (40..3000 ms): the minimum; arrival jitter can raise it. */
-  setAudioTarget(sec) {
-    this.audioTarget = clampTarget(sec);
-    this.asp.setTarget(this.audioTarget);
-    const delta = this.audioTarget - this.arrival.target;
-    this.arrival.target = this.audioTarget;
+  setAudioTarget(sec) { this.setBuffer('custom', sec); }
+
+  setBuffer(mode, sec = 0.12) {
+    const p = bufferPolicy(mode, sec);
+    this.bufferMode = p.mode;
+    this.audioTarget = p.audio;
+    this.asp.adaptive = p.adaptive;
+    this.asp.setTarget(p.audio);
+    const delta = p.video - this.arrival.target;
+    this.arrival.target = p.video;
     if (this.arrival.delay != null) this.arrival.delay += delta;
   }
+
 
   /** Drop the buffered audio (and its jitter history): the next audio prefills again. */
   _flushAudio() {
@@ -511,6 +518,7 @@ export class Player extends EventTarget {
       }
     }
     return {
+      buffer: { mode: this.bufferMode, targetMs: (this.core.hasAudio && this.audioEnabled ? out.target : this.arrival.target) * 1000 },
       video: { state: this.vState, message: this.vMsg, codec: this.vcfg?.codec ?? this.media?.video?.codec_string ?? null,
         width: this.size.w, height: this.size.h, fps: this.rates.video.fps, bitrate: this.rates.video.bps,
         decoded: this.counters.decodedVideo, shown: this.vq.stats.shown, late: this.vq.stats.late, overflow: this.vq.stats.overflow,

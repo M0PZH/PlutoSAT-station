@@ -22,6 +22,8 @@ export default {
   size: 'L',
   flush: true,
   options: [
+    { key: 'bufferMode', type: 'select', label: 'Buffering', default: 'auto', choices: [
+      { value: 'auto', label: 'Automatic' }, { value: 'custom', label: 'Custom' }] },
     { key: 'audioTarget', type: 'number', label: 'Playback buffer', min: 40, max: 3000, step: 10, unit: 'ms', default: 120 },
     { key: 'stats', type: 'toggle', label: 'Show statistics', default: false },
   ],
@@ -71,7 +73,7 @@ export default {
       release?.(); offs.forEach((f) => f()); player?.destroy();
       const src = which === 'tx0' ? TX_SOURCE : 0;
       const mediaKey = which === 'tx0' ? 'txMedia0' : 'media0';
-      player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: o.audioTarget / 1000 });
+      player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: o.audioTarget / 1000, bufferMode: o.bufferMode });
       player.setVolume(vp.volume, vp.muted);
       player.onDraw = read;
       release = station.want(which === 'tx0' ? ['tx0.video', 'tx0.audio'] : ['rx0.video', 'rx0.audio', 'rx0.status']);
@@ -119,7 +121,7 @@ export default {
       const media = which === 'tx0' ? s.txMedia0 : s.media0;
       const v = media?.video, a = media?.audio;
       vp.setTitle(which === 'tx0' ? `Sent: ${media?.service?.name ?? slot?.config?.callsign ?? 'tx0'}` : `Downlink rx0${media?.service?.name ? `: ${media.service.name}` : ''}`,
-        [v ? codecName(v.codec_id) : null, st.video.width ? `${st.video.width}×${st.video.height}` : null, a ? codecName(a.codec_id) : null].filter(Boolean).join(' · '));
+        [v ? codecName(v.codec_id) : null, st.video.width ? `${st.video.width}×${st.video.height}` : null, a ? codecName(a.codec_id) : null, `${st.buffer.mode === 'auto' ? 'Auto' : 'Custom'} buffer ${st.buffer.targetMs.toFixed(0)} ms`].filter(Boolean).join(' · '));
       let msg = null, tone = '';
       if (which === 'tx0') {
         if (!slot?.available) msg = 'No transmitter';
@@ -159,7 +161,7 @@ export default {
     const offS = store.watch(['tx0', 'status0', 'rx0', 'radio'], () => update());
     const levelTimer = setInterval(() => vp.setLevel(player?.level() ?? 0), 50);
     return {
-      update(n) { o.audioTarget = n.audioTarget; vp.showStats(n.stats); player?.setAudioTarget(n.audioTarget / 1000); },
+      update(n) { o.audioTarget = n.audioTarget; o.bufferMode = n.bufferMode; vp.showStats(n.stats); player?.setBuffer(n.bufferMode, n.audioTarget / 1000); },
       resize: () => true,
       destroy() {
         clearInterval(timer); clearInterval(levelTimer); offS();

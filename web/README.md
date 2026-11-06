@@ -732,3 +732,10 @@ keep the previous state. This stabilises colours around the boundary.
 Detection and display ranges each follow the server until edited. Editing
 saves a complete local group in the browser layout; choosing Server defaults
 removes that group's overrides. No user override is sent to the daemon.
+
+Playback buffering defaults to **Automatic**, preserving the original
+jitter-adaptive audio target and video arrival clock. **Custom** uses the
+entered 40–3000 ms value as a fixed target for sound and silent video,
+without adaptive increases. Both Video and On air show the current buffer
+in milliseconds next to the codec information; the selected mode and custom
+value are saved in the browser widget settings.
