@@ -272,6 +272,12 @@ try {
     check('toolbar marks RX 0 running', await waitFor(page, () => document.querySelector('.hd-toolbar-extra button[data-value="0"]')?.classList.contains('ps-slot-running'), null, 3000));
     await page.click('.hd-toolbar-extra button[data-value="1"]');
     check('RX 1 selected', await waitFor(page, () => window.plutosat.state.slot === 1 && !!document.querySelector('.hd-card[data-type="datv-control"]'), null, 5000));
+    check('channel level follows RX 1 before lock', await waitFor(page, () => {
+      const card = document.querySelector('.hd-card[data-type="datv-channel-level"]');
+      const meter = card?.querySelector('.ham-meter');
+      return card?.querySelector('.hd-card-status')?.textContent.includes('RX 1') && meter && !meter.classList.contains('is-off')
+        && Number.isFinite(Number(meter.getAttribute('aria-valuenow')));
+    }, null, 5000));
     await page.click('.hd-card[data-type="datv-control"] button:has-text("Start")');
     check('RX 1 locks on the second signal (MODCOD auto)', await waitFor(page, () => window.plutosat.state.status1?.locked === true, null, 30000),
       await page.evaluate(() => `${window.plutosat.state.status1?.state} ${window.plutosat.state.status1?.modcod}`));

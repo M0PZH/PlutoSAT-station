@@ -704,3 +704,14 @@ keep the previous state. This stabilises colours around the boundary.
 Detection and display ranges each follow the server until edited. Editing
 saves a complete local group in the browser layout; choosing Server defaults
 removes that group's overrides. No user override is sent to the daemon.
+
+The DATV RX **Channel level** widget shows the selected slot's channel peak
+in **dBFS peak/bin**, independently of DVB-S2 lock. Its bandwidth follows
+symbol rate and roll-off. It smooths power over 350 ms by default (editable),
+shows a resettable Best reading, and clears stale readings after 2 seconds.
+This is a calibrated FFT-bin peak, not integrated channel power: reduced
+spectrum messages use max-pooling. Partial out-of-span channels and channels
+narrower than the available resolution show a reason instead of a number.
+For dish alignment, use manual RX gain: AGC can hide changes in input power.
+The widget never changes radio settings. Existing saved DATV layouts gain
+this card once; removing it afterwards keeps it removed.

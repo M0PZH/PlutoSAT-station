@@ -14,6 +14,8 @@ import { withDisplayDefaults } from './scope.js';
 import { el, showError } from './util.js';
 import { unavailableReason } from '../freq.js';
 import spectrum from './widgets/spectrum.js';
+import channelLevel from './widgets/channel-level.js';
+import { addWidgetOnce } from './layout-upgrade.js';
 import video from './widgets/video.js';
 import status from './widgets/status.js';
 import constellation from './widgets/constellation.js';
@@ -33,7 +35,7 @@ import txPlan from './widgets/tx-plan.js';
 import txPreview from './widgets/tx-preview.js';
 import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
-const widgetDefinitions = [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes,
+const widgetDefinitions = [spectrum, channelLevel, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes,
   txControl, txSettings, txSource, txStatus, txPlan, txPreview];
 
 // Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first;
@@ -41,10 +43,10 @@ const widgetDefinitions = [spectrum, video, status, constellation, control, radi
 const VIEWS = {
   datv: {
     label: 'DATV RX', subtitle: 'QO-100 DATV receive', storage: 'plutosat-layout',
-    widgets: ['datv-spectrum', 'datv-video', 'datv-status', 'datv-constellation', 'datv-control', 'events'],
-    wide: [['datv-spectrum', 'XL'], ['datv-video', 'L'], ['datv-status', 'L'],
+    widgets: ['datv-spectrum', 'datv-channel-level', 'datv-video', 'datv-status', 'datv-constellation', 'datv-control', 'events'],
+    wide: [['datv-spectrum', 'XL'], ['datv-channel-level', 'M'], ['datv-video', 'L'], ['datv-status', 'L'],
       ['datv-control', 'L'], ['datv-constellation', 'S'], ['events', 'S'], ['radio', 'M']],
-    narrow: [['datv-video', 'L'], ['datv-status', 'L'], ['datv-spectrum', 'XL'], ['datv-constellation', 'L'],
+    narrow: [['datv-video', 'L'], ['datv-channel-level', 'M'], ['datv-status', 'L'], ['datv-spectrum', 'XL'], ['datv-constellation', 'L'],
       ['datv-control', 'L'], ['events', 'M'], ['radio', 'M']],
   },
   nb: {
@@ -171,12 +173,14 @@ export async function startApp(root, session) {
     const admin = store.state.role === 'admin';
     const view = effectiveView(store.state.view, admin);
     const v = VIEWS[view];
+    const storageKey = `${v.storage}-${narrow ? 'narrow' : 'wide'}`;
+    if (view === 'datv') addWidgetOnce(storageKey, 'datv-channel-level', { after: narrow ? 'datv-video' : 'datv-spectrum', size: 'M' });
     dash = new Dashboard(dashEl, {
       store,
       title: 'PlutoSAT',
       subtitle: v.subtitle,
       defaultLayout: (narrow ? v.narrow : v.wide).filter(([t]) => admin || t !== 'radio'),
-      storage: `${v.storage}-${narrow ? 'narrow' : 'wide'}`,
+      storage: storageKey,
       widgets: admin ? [...v.widgets, 'radio'] : v.widgets,
     });
     dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry, onAir, onAirOff);
@@ -209,7 +213,9 @@ export async function startApp(root, session) {
     if (!sup.secure) notes.push('This page is not a secure context (plain HTTP to a LAN address), so the browser disables WebCodecs and AudioWorklet: no video or audio. Open the station over HTTPS, or through an SSH tunnel at http://localhost:8080.');
     else {
       if (!sup.videoDecoder) notes.push('This browser has no WebCodecs video decoder: no video (use a current Chrome, Edge or Safari).');
-      if (!sup.audioDecoder) notes.push('This browser has no WebCodecs audio decoder (Safari before 26?): video only, no sound.');
+      if (!sup.audioDecoder) notes.push(sup.worklet && sup.audio?.MP2
+        ? 'This browser has no WebCodecs audio decoder. MPEG Layer II audio uses the software decoder; other audio codecs may be unavailable.'
+        : 'This browser cannot play audio: WebCodecs audio and the MP2 software playback path are unavailable.');
     }
     if (notes.length) { banner.hidden = false; banner.replaceChildren(...notes.map((t) => el('p', { text: t }))); }
   });
@@ -230,7 +236,7 @@ function openSettings(station) {
   const yes = (b) => (b ? 'yes' : 'no');
   const supRows = sup ? [
     ['Secure context', yes(sup.secure)], ['WebCodecs video / audio', `${yes(sup.videoDecoder)} / ${yes(sup.audioDecoder)}`], ['AudioWorklet', yes(sup.worklet)],
-    ...Object.entries(sup.video).map(([k, v]) => [`Video ${k}`, yes(v)]), ...Object.entries(sup.audio).map(([k, v]) => [`Audio ${k}`, yes(v)]),
+    ...Object.entries(sup.video).map(([k, v]) => [`Video ${k}`, yes(v)]), ...Object.entries(sup.audio).map(([k, v]) => [`Audio ${k}`, `${yes(v)}${sup.audioBackends?.[k] ? ` · ${sup.audioBackends[k]}` : ''}`]),
   ] : [];
   const s = station.socket.stats;
   const info = store.state.info || {};

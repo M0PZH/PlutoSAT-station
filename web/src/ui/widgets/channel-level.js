@@ -37,7 +37,7 @@ export default {
 
     function paint() {
       const reading = tracker.read(performance.now());
-      const live = store.state.conn?.state === 'live';
+      const live = store.state.conn?.state === 'open';
       if (!reading || !live) {
         meter.setOff(true, '—');
         best.textContent = 'Best —'; reset.disabled = true;
@@ -63,7 +63,7 @@ export default {
       const radio = state.radio;
       const key = JSON.stringify([selected, band.centreHz, band.bandwidthHz, radio?.gain_mode,
         radio?.gain_mode === 'manual' ? radio.gain_db : null, radio?.rf_bandwidth_hz]);
-      if (key !== channelKey || state.conn?.state !== 'live') {
+      if (key !== channelKey || state.conn?.state !== 'open') {
         channelKey = key; frameKey = null; tracker.reset(); lastAt = null; flags = '';
         why = band.ok ? 'Waiting for spectrum' : band.reason;
       }
