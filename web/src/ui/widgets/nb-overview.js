@@ -10,7 +10,7 @@ import { dialForClick, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { formatMHz } from '../../freq.js';
 import { el } from '../util.js';
 import { receiverMarkers } from './nb-common.js';
-import { levelControl, planWhenInSpan } from '../scope.js';
+import { levelOptions, levelSettings, reconcileLevels, levelControl, planWhenInSpan } from '../scope.js';
 
 // AMSAT-DL's narrowband plan (2020-02-14) as HamUI ships it; region and
 // fixed-channel `data.mode` is the mode a click there suggests
@@ -24,6 +24,7 @@ export default {
   size: 'XL',
   flush: true,
   options: [
+    ...levelOptions,
     { key: 'colormap', type: 'select', label: 'Waterfall colours', default: 'theme', choices: [
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
@@ -48,7 +49,7 @@ export default {
       label: 'Narrowband overview',
     });
     host.psPan = pan;      // for the e2e test (view geometry)
-    const levels = levelControl(pan, { view: 'nb-overview', defaults: { ref: -65, range: 60 } });
+    const levels = levelControl(pan, { store, options: o, onChange: s => ctx.dashboard.setOptions(ctx.id, levelSettings(s)), view: 'nb-overview', defaults: { ref: -65, range: 60 } });
     const strip = planWhenInSpan(pan, PLAN);
     strip.check(o.plan);
 
@@ -118,7 +119,9 @@ export default {
     offs.push(store.watch(['nbConfig'], () => { status(); rewant(); }));
     sync();
     return {
-      update(n) {
+      update(n, prev) {
+        if (reconcileLevels(ctx, n, prev)) return;
+        levels.configure(n);
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);
         o.plan = n.plan;

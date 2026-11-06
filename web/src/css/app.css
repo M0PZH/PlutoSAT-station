@@ -245,3 +245,11 @@ body.ps-is-on-air .ps-dash .hd-toolbar { box-shadow: inset 0 -3px 0 var(--ham-tx
   .ps-tx-prev-bar { gap: 6px; padding: 4px 6px; }
   .ps-tx-local { flex-basis: 100%; }
 }
+
+/* Live forms retain full-sized controls while their content scrolls. Status
+   updates must not move the browser's scroll anchor away from a button. */
+.ps-form, .ps-nb-rx, .ps-tx-ctl, .ps-tx-src {
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+.ps-form > *, .ps-nb-rx > *, .ps-tx-ctl > *, .ps-tx-src > * { flex-shrink: 0; }

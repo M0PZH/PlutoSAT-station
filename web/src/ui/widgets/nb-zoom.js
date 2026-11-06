@@ -9,7 +9,7 @@ import { spectrumRange } from '../../api/frames.js';
 import { dialForClick, rfPassband, fineStep, DEFAULT_SSB_PITCH } from '../../nb/tuning.js';
 import { el } from '../util.js';
 import { receiverMarkers } from './nb-common.js';
-import { levelControl } from '../scope.js';
+import { levelOptions, levelSettings, reconcileLevels, levelControl } from '../scope.js';
 
 export default {
   type: 'nb-zoom',
@@ -19,6 +19,7 @@ export default {
   size: 'L',
   flush: true,
   options: [
+    ...levelOptions,
     { key: 'colormap', type: 'select', label: 'Waterfall colours', default: 'theme', choices: [
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
@@ -45,7 +46,7 @@ export default {
       label: 'Receiver zoom',
     });
     host.psPan = pan;      // for the e2e test (view geometry)
-    const levels = levelControl(pan, { view: 'nb-zoom', defaults: { ref: -75, range: 60 }, minRange: 40 });
+    const levels = levelControl(pan, { store, options: o, onChange: s => ctx.dashboard.setOptions(ctx.id, levelSettings(s)), view: 'nb-zoom', defaults: { ref: -75, range: 60 }, minRange: 40 });
     let zoomed = false;
     const setSpan = () => {
       const span = +o.span;
@@ -107,7 +108,9 @@ export default {
     offs.push(store.on('nb.reset', () => { zoomed = false; }));
     sync();
     return {
-      update(n) {
+      update(n, prev) {
+        if (reconcileLevels(ctx, n, prev)) return;
+        levels.configure(n);
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);
         if (n.span !== o.span) { o.span = n.span; setSpan(); }

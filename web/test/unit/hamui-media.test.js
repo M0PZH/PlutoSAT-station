@@ -44,11 +44,11 @@ test('AudioStreamPlayer: arrival is noted on the encoded frame, not on the decod
   assert.equal(asp.position(), null);   // no AudioContext yet: no clock
 });
 
-test('AudioStreamPlayer: the user target is the minimum, clamped to 0.04..1 s', () => {
+test('AudioStreamPlayer: the user target is the minimum, clamped to 0.04..3 s', () => {
   const asp = new media.AudioStreamPlayer({ target: 0.5 });
   assert.equal(asp.minTarget, 0.5);
   asp.setTarget(0.01); assert.equal(asp.minTarget, 0.04);
-  asp.setTarget(3); assert.equal(asp.minTarget, 1);
+  asp.setTarget(3); assert.equal(asp.minTarget, 3);
   asp.setTarget(0.2);
   assert.equal(asp.stats().minTarget, 0.2);
   // no arrivals known yet: the effective target starts with reserve (0.25 s)

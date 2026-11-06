@@ -22,6 +22,7 @@ export default {
   size: 'L',
   flush: true,
   options: [
+    { key: 'audioTarget', type: 'number', label: 'Playback buffer', min: 40, max: 3000, step: 10, unit: 'ms', default: 120 },
     { key: 'stats', type: 'toggle', label: 'Show statistics', default: false },
   ],
   mount(ctx) {
@@ -70,7 +71,7 @@ export default {
       release?.(); offs.forEach((f) => f()); player?.destroy();
       const src = which === 'tx0' ? TX_SOURCE : 0;
       const mediaKey = which === 'tx0' ? 'txMedia0' : 'media0';
-      player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: 0.08 });
+      player = new Player(vp.canvas, { serverClock: station.serverClock, audioTarget: o.audioTarget / 1000 });
       player.setVolume(vp.volume, vp.muted);
       player.onDraw = read;
       release = station.want(which === 'tx0' ? ['tx0.video', 'tx0.audio'] : ['rx0.video', 'rx0.audio', 'rx0.status']);
@@ -158,7 +159,7 @@ export default {
     const offS = store.watch(['tx0', 'status0', 'rx0', 'radio'], () => update());
     const levelTimer = setInterval(() => vp.setLevel(player?.level() ?? 0), 50);
     return {
-      update(n) { vp.showStats(n.stats); },
+      update(n) { o.audioTarget = n.audioTarget; vp.showStats(n.stats); player?.setAudioTarget(n.audioTarget / 1000); },
       resize: () => true,
       destroy() {
         clearInterval(timer); clearInterval(levelTimer); offS();

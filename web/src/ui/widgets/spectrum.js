@@ -7,7 +7,7 @@ import { Panadapter, bandplans } from 'hamui';
 import { spectrumRange, requestBins } from '../../api/frames.js';
 import { offsetFor, downlinkOfSlot, checkSymRate, formatSymRate, formatMHz, otherSlotMarkers } from '../../freq.js';
 import { el, showError, slotKeys } from '../util.js';
-import { levelControl, planWhenInSpan } from '../scope.js';
+import { levelOptions, levelSettings, reconcileLevels, levelControl, planWhenInSpan } from '../scope.js';
 
 const PLAN = { ...bandplans.qo100Wideband, select: 'rx' };   // receive only in M3
 
@@ -19,6 +19,7 @@ export default {
   size: 'XL',
   flush: true,
   options: [
+    ...levelOptions,
     { key: 'colormap', type: 'select', label: 'Waterfall colours', default: 'theme', choices: [
       { value: 'theme', label: 'Theme' }, { value: 'viridis', label: 'Viridis' }, { value: 'inferno', label: 'Inferno' },
       { value: 'turbo', label: 'Turbo' }, { value: 'gray', label: 'Grey' }] },
@@ -45,7 +46,7 @@ export default {
     host.psPan = pan;      // for the e2e test (view geometry, bins)
     // the dB scale (Auto, or a reference level and range; this browser) and
     // the channel strip only while the plan is in the received span
-    const levels = levelControl(pan, { view: 'datv-spectrum', defaults: { ref: -40, range: 70 } });
+    const levels = levelControl(pan, { store, options: o, onChange: s => ctx.dashboard.setOptions(ctx.id, levelSettings(s)), view: 'datv-spectrum', defaults: { ref: -40, range: 70 } });
     const strip = planWhenInSpan(pan, PLAN);
     strip.check(o.channels);
 
@@ -131,7 +132,9 @@ export default {
     ];
     sync();
     return {
-      update(n) {
+      update(n, prev) {
+        if (reconcileLevels(ctx, n, prev)) return;
+        levels.configure(n);
         host.style.setProperty('--ps-split', `${n.split}%`);
         pan.waterfall.setColormap(n.colormap);
         o.channels = n.channels;

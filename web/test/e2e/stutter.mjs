@@ -11,7 +11,7 @@
 // and the encoder. The analysis lists each freeze with what happened before it.
 //
 //   node test/e2e/stutter.mjs --url http://127.0.0.1:18080 --admin try --secs 90 --out DIR [--label lb]
-//        [--audio] [--source pattern|camera] [--sym-rate 333000] [--modcod qpsk2/3]
+//        [--audio] [--buffer-ms MS] [--source pattern|camera] [--sym-rate 333000] [--modcod qpsk2/3]
 //        [--rate-scale 1] [--keyint auto|S] [--no-configure] [--tx-config '{"keyframe_frames": 12}'] [--key-factor K]
 //        [--fake-video FILE.y4m --no-overlay]   (a camera file with its own clock code: camera to screen)
 //   node test/e2e/stutter.mjs --daemon ../rust/target/release/plutosatd ...   (starts plutosatd --sim)
@@ -263,6 +263,7 @@ try {
   step(`on air: plan video ${plan?.video_bps?.toFixed(0)} bit/s of ${plan?.ts_capacity_bps?.toFixed(0)}, delay ${plan?.delay_ms} ms, keyframe ${plan?.keyframe_ms} ms`);
   await page.click('.ps-view button[data-value="datv"]');
   await waitFor(() => !!window.plutosat.players.get(0), null, 10000);
+  if (args['buffer-ms']) await page.evaluate(ms => window.plutosat.players.get(0).setAudioTarget(ms / 1000), +args['buffer-ms']);
   await page.evaluate(() => window.__stut.hookPlayer(window.plutosat.players.get(0), 'datv'));
   if (AUDIO) {
     await page.evaluate(() => window.plutosat.players.get(0).enableAudio());

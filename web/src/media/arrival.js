@@ -36,7 +36,13 @@ export const smoothArrival = (ArrivalClock) => class SmoothArrivalClock extends 
       this.pending -= step;
     }
     const before = this.delay;
+    const trims = this.stats.trims;
     const slack = super.arrive(decodeTicks, now);
+    if (before != null && this.stats.trims !== trims) {
+      // Recover excess buffering at the bounded clock rate, never skip a burst of frames.
+      this.delay = before;
+      this.adj = this.maxRatio;
+    }
     if (slack < 0 && before != null) {
       const jump = this.delay - before;
       const keep = Math.min(jump, -slack + this.immediate);

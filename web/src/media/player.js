@@ -24,8 +24,8 @@ const SmoothArrivalClock = smoothArrival(ArrivalClock);
 const now = () => performance.now() / 1000;
 // decode video this far ahead of its decode time (decoder latency + margin)
 const DECODE_LEAD = 0.25;
-// the user's audio buffer setting, seconds (the video card offers 40..500 ms)
-const clampTarget = (s) => Math.max(0.04, Math.min(0.5, +s || 0.12));
+// the user's audio buffer setting, seconds (the video card offers 40..3000 ms)
+const clampTarget = (s) => Math.max(0.04, Math.min(3, +s || 0.12));
 
 /** What this browser can do, for the support notice. */
 export async function probeSupport() {
@@ -63,7 +63,7 @@ export class Player extends EventTarget {
    * @param {HTMLCanvasElement} canvas
    * @param {object} o
    * @param {{toLocal(us:number):number|null}} [o.serverClock]  daemon CLOCK_MONOTONIC µs -> performance.now() s
-   * @param {number} [o.audioTarget]  audio buffer target, seconds (0.04..0.5)
+   * @param {number} [o.audioTarget]  audio buffer target, seconds (0.04..3)
    */
   constructor(canvas, { serverClock = null, audioTarget = 0.12 } = {}) {
     super();
@@ -78,7 +78,7 @@ export class Player extends EventTarget {
     this.asp = new AudioStreamPlayer({ target: this.audioTarget });
     this.asp.addEventListener('statechange', () => this._emit());
     // the clock without audio; a late frame does not freeze the picture (arrival.js)
-    this.arrival = new SmoothArrivalClock();
+    this.arrival = new SmoothArrivalClock({ target: this.audioTarget });
     this.vq = new VideoQueue();
     this.media = null;
     this.vdec = null; this.vcfg = null; this.vState = 'idle'; this.vMsg = '';
@@ -219,10 +219,13 @@ export class Player extends EventTarget {
 
   /** Signal level for a meter (before the volume): 0..1 on a -60..0 dBFS scale. */
   level() { return this.audioEnabled ? this.asp.level() : 0; }
-  /** The user's audio buffer target (40..500 ms): the minimum; arrival jitter can raise it. */
+  /** The user's audio buffer target (40..3000 ms): the minimum; arrival jitter can raise it. */
   setAudioTarget(sec) {
     this.audioTarget = clampTarget(sec);
     this.asp.setTarget(this.audioTarget);
+    const delta = this.audioTarget - this.arrival.target;
+    this.arrival.target = this.audioTarget;
+    if (this.arrival.delay != null) this.arrival.delay += delta;
   }
 
   /** Drop the buffered audio (and its jitter history): the next audio prefills again. */
@@ -246,7 +249,7 @@ export class Player extends EventTarget {
     if (r.resync) this.skipToKey = true;
     if (r.timeline) this._newTimeline();
     for (const h of r.release) this._decodeAudio(h.f, h.ticks);
-    if (this.asp.clock.running) this.arrival.align(this.asp.position(), t);
+    if (this.core.hasAudio && this.asp.clock.running) this.arrival.align(this.asp.position(), t);
     this.arrival.arrive(r.decodeTicks, t);
     if (f.pcr != null && f.pts != null) this._ema('pcrLead', ((f.pts - f.pcr) / PTS_HZ) * 1000);
 
@@ -265,7 +268,7 @@ export class Player extends EventTarget {
     const server = f.recvUs != null ? this.serverClock?.toLocal(f.recvUs) ?? null : null;
     this.pendingVideo.push({ f, ticks: r.ticks, decodeTicks: r.decodeTicks, at: t, server });
     const span = (r.decodeTicks - this.pendingVideo[0].decodeTicks) / PTS_HZ;
-    if (span > 4 || this.pendingVideo.length > 200) {
+    if (span > Math.max(4, this.audioTarget + 2) || this.pendingVideo.length > 600) {
       // the clock is not running (waiting for audio that never starts): start over at a key frame
       this.counters.skippedBacklog += this.pendingVideo.length;
       this.pendingVideo.length = 0;
@@ -442,9 +445,9 @@ export class Player extends EventTarget {
 
   /** The stream position to present at, or null to hold the picture. */
   position() {
-    if (this.audioEnabled && this.asp.clock.running) { this.clockSource = 'audio'; return this.asp.position(); }
+    if (this.core.hasAudio && this.audioEnabled && this.asp.clock.running) { this.clockSource = 'audio'; return this.asp.position(); }
     // audio expected for this timeline but not playing yet: start the picture with the sound
-    const waitAudio = this.audioEnabled && this.core.hasAudio && this.aState !== 'unsupported' && now() - this.timelineAt < 1.0;
+    const waitAudio = this.audioEnabled && this.core.hasAudio && this.aState !== 'unsupported' && now() - this.timelineAt < Math.max(1, this.audioTarget + 1);
     if (waitAudio) { this.clockSource = 'waiting for audio'; return null; }
     this.clockSource = 'arrival';
     return this.arrival.ticksAt(now());

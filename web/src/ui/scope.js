@@ -5,6 +5,50 @@
 import { AutoLevels, waterfallLevels, loadLevels, saveLevels, shiftRef, nextRange, snapRange, planOverlaps } from './levels.js';
 import { el } from './util.js';
 
+export const levelOptions = [
+  { key: 'levelMode', type: 'select', label: 'Display levels', default: 'server', choices: [
+    { value: 'server', label: 'Server defaults' }, { value: 'auto', label: 'Automatic' }, { value: 'manual', label: 'Manual' }] },
+  { key: 'minDb', type: 'number', label: 'Spectrum minimum', min: -200, max: 39, step: 1, unit: 'dBFS', default: -110 },
+  { key: 'maxDb', type: 'number', label: 'Spectrum maximum', min: -199, max: 40, step: 1, unit: 'dBFS', default: -40 },
+  { key: 'dynamicRange', type: 'number', label: 'Spectrum dynamic range', min: 1, max: 240, step: 1, unit: 'dB', default: 70 },
+  { key: 'wfMinDb', type: 'number', label: 'Waterfall minimum', min: -200, max: 39, step: 1, unit: 'dBFS', default: -103 },
+  { key: 'wfRange', type: 'number', label: 'Waterfall dynamic range', min: 1, max: 240, step: 1, unit: 'dB', default: 55 },
+  { key: 'wfMaxDb', type: 'number', label: 'Waterfall maximum', min: -199, max: 40, step: 1, unit: 'dBFS', default: -48 },
+];
+
+/** Persist the compact level buttons through the same widget settings. */
+export function levelSettings(s) {
+  if (s.auto) return { levelMode: 'auto' };
+  const [wfMinDb, wfMaxDb] = waterfallLevels(s.ref - s.range, s.ref);
+  return { levelMode: 'manual', minDb: s.ref - s.range, maxDb: s.ref,
+    dynamicRange: s.range, wfMinDb, wfMaxDb, wfRange: wfMaxDb - wfMinDb };
+}
+
+// Keep all three spectrum fields in agreement when a user commits a number.
+export function reconcileLevels(ctx, next, prev) {
+  if (!prev) return false;
+  let patch = {};
+  if (next.dynamicRange !== prev.dynamicRange && next.minDb === prev.minDb && next.maxDb === prev.maxDb) {
+    patch.minDb = Math.max(-200, next.maxDb - next.dynamicRange);
+    patch.dynamicRange = next.maxDb - patch.minDb;
+  } else if (next.minDb !== prev.minDb || next.maxDb !== prev.maxDb) {
+    patch.minDb = Math.min(next.minDb, next.maxDb - 1);
+    patch.dynamicRange = next.maxDb - patch.minDb;
+  }
+  if (next.wfRange !== prev.wfRange && next.wfMinDb === prev.wfMinDb && next.wfMaxDb === prev.wfMaxDb) {
+    patch.wfMinDb = Math.max(-200, next.wfMaxDb - next.wfRange);
+    patch.wfRange = next.wfMaxDb - patch.wfMinDb;
+  } else if (next.wfMinDb !== prev.wfMinDb || next.wfMaxDb !== prev.wfMaxDb) {
+    patch.wfMinDb = Math.min(next.wfMinDb, next.wfMaxDb - 1);
+    patch.wfRange = next.wfMaxDb - patch.wfMinDb;
+  }
+  if (['minDb', 'maxDb', 'dynamicRange', 'wfMinDb', 'wfMaxDb', 'wfRange'].some(k => next[k] !== prev[k])) patch.levelMode = 'manual';
+  patch = Object.fromEntries(Object.entries(patch).filter(([k,v]) => next[k] !== v));
+  if (!Object.keys(patch).length) return false;
+  ctx.dashboard.setOptions(ctx.id, patch);
+  return true;
+}
+
 /**
  * The level control at the top right of the spectrum: a small button that
  * shows the scale in use ("Auto" or the reference level) and opens the
@@ -13,10 +57,13 @@ import { el } from './util.js';
  * `defaults`: {ref, range} of the manual setting before the user picks one.
  * Returns {push(db), destroy()}; feed it every frame.
  */
-export function levelControl(pan, { view, defaults, minRange = 50 }) {
+export function levelControl(pan, { view, defaults, minRange = 50, store, options, onChange }) {
   let s = loadLevels(view, { auto: true, ...defaults });
   const auto = new AutoLevels({ minRange });
   let shown = null;
+  let wf = null;
+  let opts = options;
+  let configKey = '';
 
   const btn = (cls, text, label, onclick) => el('button', { class: `ham-btn ham-btn-ghost ham-btn-sm ${cls}`, type: 'button', text, title: label, 'aria-label': label, onclick });
   const toggle = el('button', { class: 'ham-btn ham-btn-ghost ham-btn-sm ps-lv-toggle', type: 'button', 'aria-expanded': 'false', onclick: () => open(panel.hidden) });
@@ -50,17 +97,19 @@ export function levelControl(pan, { view, defaults, minRange = 50 }) {
   }
 
   function set(next) {
+    wf = null;
     s = next;
     saveLevels(view, s);
     if (s.auto) { auto.reset(); shown = null; } else apply([s.ref - s.range, s.ref]);
     render();
+    if (onChange) onChange(s);
   }
 
   function apply(lv) {
     if (shown && lv[0] === shown[0] && lv[1] === shown[1]) return;
     shown = lv;
     pan.spectrum.setLevels(lv[0], lv[1]);
-    pan.waterfall.setLevels(...waterfallLevels(lv[0], lv[1]));
+    pan.waterfall.setLevels(...(wf ?? waterfallLevels(lv[0], lv[1])));
     render();
   }
 
@@ -76,14 +125,33 @@ export function levelControl(pan, { view, defaults, minRange = 50 }) {
     toggle.setAttribute('aria-label', `Level range: ${what}`);
   }
 
+  function configure(o) {
+    if (!o) return;
+    opts = o;
+    const d = o.levelMode === 'server' ? store?.state.spectrumCfg?.display : null;
+    const key = JSON.stringify([o.levelMode, d, o.minDb, o.maxDb, o.wfMinDb, o.wfMaxDb]);
+    if (key === configKey) return;
+    configKey = key;
+    const automatic = d ? d.auto : o.levelMode !== 'manual';
+    wf = automatic ? null : d ? [d.wf_min_db, d.wf_max_db] : [o.wfMinDb, o.wfMaxDb];
+    const bottom = d ? d.min_db : o.minDb, top = d ? d.max_db : o.maxDb;
+    shown = null;
+    s = { auto: automatic, ref: top, range: top - bottom };
+    auto.reset();
+    if (!automatic) apply([bottom, top]);
+    render();
+  }
+  const off = store?.watch(['spectrumCfg'], () => { if (opts?.levelMode === 'server') configure(opts); });
+  configure(options);
   if (!s.auto) apply([s.ref - s.range, s.ref]);
   render();
   return {
+    configure,
     push(db) {
       if (!s.auto) return;
       if (auto.push(db) || !shown) { const lv = auto.levels; if (lv) apply(lv); }
     },
-    destroy() { open(false); root.remove(); },
+    destroy() { off?.(); open(false); root.remove(); },
   };
 }
 

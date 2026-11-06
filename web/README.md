@@ -666,3 +666,30 @@ the start and then ran with every 2nd frame.
   does not fit with the other slot running (both together at most
   `sym_rate.total_max`, 2.28 MS/s); the status card shows the LLR queue
   (waiting / dropped) and the iteration cap of the shared decoder.
+
+Widget options (Edit, then the sliders button) include **Widget height** in
+half-cell rows; 0 follows the size preset. This changes height independently
+of width and is saved with the layout. Live forms keep full-sized controls
+and a stable scroll position while status updates arrive.
+
+The three spectrum widgets offer **Display levels**: Server defaults,
+Automatic, or Manual. Numeric spectrum and waterfall min/max and dynamic
+range fields are linked; editing a value selects Manual. Admins can change
+shared defaults in the toolbar Settings, under Station spectrum defaults,
+or with `PUT /api/spectrum` (`display`, API 1.7). Put them in
+`[spectrum.display]` in the daemon TOML to retain them across daemon restarts.
+The compact level buttons update the same saved widget options. Touch
+panning and tuning clear hover readouts; mouse hover keeps them.
+
+Video and On air widget options offer **Playback buffer**, 40–3000 ms,
+for both audio and silent video. Increase it for bursty arrivals or late
+frames; 1200 ms covered the large-key-frame simulator stress test. More
+buffer adds the corresponding playback delay. Audio arrival jitter can
+raise a smaller target automatically.
+
+Widget regression (after build, optionally with an AV1/Opus test TS):
+
+```sh
+node test/e2e/widgets.mjs ../rust/target/release/plutosatd /path/to/av1_opus.ts
+node test/e2e/stutter.mjs --daemon ../rust/target/release/plutosatd --audio --buffer-ms 1200 --secs 30
+```

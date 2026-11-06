@@ -1,0 +1,108 @@
+// Widget scrolling, height persistence, numeric levels, playback buffer and touch hover.
+// Build first, then: node test/e2e/widgets.mjs [daemon path] [AV1/Opus TS path]
+import { chromium } from 'playwright-core';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
+const dir = mkdtempSync(join(tmpdir(), 'plutosat-widgets-'));
+const listener = createServer();
+await new Promise(r => listener.listen(0, '127.0.0.1', r));
+const port = listener.address().port;
+await new Promise(r => listener.close(r));
+const url = `http://127.0.0.1:${port}`;
+writeFileSync(join(dir, 'sim.toml'), `[http]\nlisten = "127.0.0.1:${port}"\nweb_root = "${resolve('dist')}"\n[auth]\nuser_password = "user"\nadmin_password = "admin"\n[hardware]\nmode = "sim"\n${process.argv[3] ? `sim_ts = "${resolve(process.argv[3])}"` : ''}\n[rx0]\nauto_start = true\nsym_rate = 333333\n`);
+const daemon = spawn(resolve(process.argv[2] ?? '../rust/target/release/plutosatd'), ['-c', join(dir, 'sim.toml'), '--sim'], { stdio: 'ignore' });
+let browser;
+try {
+  for (let i = 0; i < 100; i++) {
+    try { await fetch(`${url}/api/info`); break; } catch { await new Promise(r => setTimeout(r, 100)); }
+  }
+  browser = await chromium.launch({ headless: true, args: ['--disable-gpu', '--autoplay-policy=no-user-gesture-required'] });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, hasTouch: true });
+  page.setDefaultTimeout(15000);
+  page.setDefaultNavigationTimeout(15000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(url);
+  await page.locator('.ps-login input[type=password]').fill('admin');
+  await page.locator('.ps-login button[type=submit]').click();
+  await page.waitForFunction(() => window.plutosat?.state.spectrumCfg?.display);
+  const card = type => page.locator(`.hd-card[data-type="${type}"]`);
+  const edit = page.locator('[data-act=edit]');
+  await edit.click();
+  await card('datv-control').locator('.hd-card-options').click();
+  await page.getByLabel('Widget height', { exact: true }).fill('2');
+  await page.getByLabel('Widget height', { exact: true }).press('Tab');
+  await page.locator('.hd-options [data-ham-close]').first().click();
+  await edit.click();
+  await card('datv-control').scrollIntoViewIfNeeded();
+  const scrolling = await card('datv-control').evaluate(async node => {
+    const form = node.querySelector('.ps-form');
+    const candidates = [form, node.querySelector('.hd-card-body')];
+    const scroller = candidates.find(e => e.scrollHeight > e.clientHeight + 10);
+    if (!scroller) return { error: 'form does not scroll' };
+    scroller.scrollTop = scroller.scrollHeight;
+    const samples = [];
+    for (let i = 0; i < 90; i++) {
+      await new Promise(r => setTimeout(r, 20));
+      const b = node.querySelector('.ps-form-actions').getBoundingClientRect();
+      samples.push([scroller.scrollTop, b.top, b.height]);
+    }
+    return { samples, overflow: scroller.scrollHeight - scroller.clientHeight };
+  });
+  assert.ok(!scrolling.error, scrolling.error);
+  for (let col = 0; col < 3; col++) assert.ok(Math.max(...scrolling.samples.map(s => s[col])) - Math.min(...scrolling.samples.map(s => s[col])) < 1, 'scroll/buttons stay stable under live status updates');
+  assert.ok(scrolling.samples[0][2] >= 24, 'action row retains usable button height');
+  console.log('ok scroll position and buttons stay stable');
+  await edit.click();
+  await card('datv-spectrum').locator('.hd-card-options').click();
+  await page.getByLabel('Spectrum dynamic range', { exact: true }).fill('95');
+  await page.getByLabel('Spectrum dynamic range', { exact: true }).press('Tab');
+  assert.equal(await page.getByLabel('Spectrum minimum', { exact: true }).inputValue(), '-135');
+  assert.equal(await page.getByLabel('Display levels', { exact: true }).inputValue(), 'manual');
+  await page.getByLabel('Widget height', { exact: true }).fill('7');
+  await page.getByLabel('Widget height', { exact: true }).press('Tab');
+  await page.locator('.hd-options [data-ham-close]').first().click();
+  await card('datv-video').locator('.hd-card-options').click();
+  await page.getByLabel('Playback buffer', { exact: true }).fill('2000');
+  await page.getByLabel('Playback buffer', { exact: true }).press('Tab');
+  await page.waitForFunction(() => { const p = window.plutosat.players.get(0); return p?.audioTarget === 2 && p.asp.minTarget === 2 && p.arrival.target === 2; });
+  await page.locator('.hd-options [data-ham-close]').first().click();
+  await edit.click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('plutosat-layout-wide') || '{}').items?.some(c => c.options?.audioTarget === 2000));
+  await page.reload();
+  await page.waitForFunction(() => window.plutosat?.players.get(0)?.audioTarget === 2);
+  assert.equal(await card('datv-spectrum').evaluate(n => n.style.gridRow), 'span 7');
+  console.log('ok numeric ranges, playback buffer and independent height persist');
+  // Switch back to server defaults, then change them over the admin API.
+  await edit.click();
+  await card('datv-spectrum').locator('.hd-card-options').click();
+  await page.getByLabel('Display levels', { exact: true }).selectOption('server');
+  await page.locator('.hd-options [data-ham-close]').first().click();
+  await edit.click();
+  const status = await page.evaluate(async () => (await fetch('/api/spectrum', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ display: { auto: false, min_db: -140, max_db: -20, wf_min_db: -130, wf_max_db: -35 } }) })).status);
+  assert.equal(status, 200);
+  await page.waitForFunction(() => { const p = document.querySelector('.ps-pan').psPan; return p.spectrum.options.minDb === -140 && p.waterfall.options.maxDb === -35; });
+  console.log('ok server display defaults update a live widget');
+  for (const selector of ['.ham-spectrum', '.ham-waterfall']) {
+    const scope = card('datv-spectrum').locator(selector);
+    await scope.scrollIntoViewIfNeeded();
+    const box = await scope.boundingBox();
+    await page.mouse.move(box.x + 180, box.y + 40);
+    assert.ok(await scope.evaluate(n => n.classList.contains('is-hover')));
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + 180, y: box.y + 40 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: box.x + 240, y: box.y + 60 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    assert.equal(await scope.evaluate(n => n.classList.contains('is-hover')), false);
+    assert.equal(await scope.evaluate((n, selector) => n.closest('.ps-pan').psPan[selector === '.ham-spectrum' ? 'spectrum' : 'waterfall'].hoverX, selector), -1);
+  }
+  console.log('ok touch clears hover while mouse retains its readout');
+  assert.deepEqual(errors, []);
+} finally {
+  await browser?.close();
+  daemon.kill();
+}

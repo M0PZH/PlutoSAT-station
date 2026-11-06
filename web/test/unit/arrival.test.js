@@ -59,3 +59,21 @@ test('smooth arrival clock: the margin comes back in, at most 4 % of the time', 
   c.reset();
   assert.equal(c.pending, 0);
 });
+
+test('excess buffering recovers without jumping the video clock forward', () => {
+  const c = new Smooth({ target: 0.12 });
+  c.arrive(0, 0);
+  c.delay = 0.9;
+  let trims = 0;
+  for (let k = 1; k < 400; k++) {
+    const t = k * 0.04;
+    const before = c.ticksAt(t), count = c.stats.trims;
+    c.arrive(t * PTS_HZ, t);
+    if (c.stats.trims !== count) {
+      trims++;
+      assert.ok(Math.abs(c.ticksAt(t) - before) < 1, 'trim must not skip video frames');
+    }
+  }
+  assert.ok(trims > 0);
+  assert.ok(c.delay < 0.9, 'excess delay recovers gradually');
+});

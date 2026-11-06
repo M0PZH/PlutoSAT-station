@@ -18,8 +18,8 @@ export default {
   flush: true,
   options: [
     { key: 'stats', type: 'toggle', label: 'Show statistics', default: false },
-    { key: 'audioTarget', type: 'range', label: 'Audio buffer', min: 40, max: 500, step: 10, unit: 'ms', default: 120,
-      help: 'Smaller is lower latency; larger rides out network jitter.' },
+    { key: 'audioTarget', type: 'number', label: 'Playback buffer', min: 40, max: 3000, step: 10, unit: 'ms', default: 120,
+      help: 'Minimum buffer for video and audio, including silent video. Increase this if frames arrive late; arrival jitter can raise the audio buffer further.' },
   ],
   mount(ctx) {
     const { store, options: o } = ctx;
