@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.6)
+# plutosatd API (protocol version 1.7)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -31,7 +31,7 @@ the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
 TS at the channel capacity. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 6 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 7 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -306,6 +306,7 @@ included) goes to the destination while the slot runs and is locked.
 {
   "source": "rx0",          // the wideband view: "rx0" (the AD9363 channel 0 at 12 MS/s)
   "fps": 30,                // target frames per second, 1..60
+  "display": {"auto": true, "min_db": -110, "max_db": -40, "wf_min_db": -103, "wf_max_db": -48}, // 1.7
   "fft_len": 4096,          // read-only: the transform length N in use (= bins; 1.4)
   "fft_len_config": 4096,   // the configured N (PUT fft_len): 512, 1024, 2048, 4096; a 1.0 core uses 4096 (1.4)
   "navg": 23,               // read-only: spectra averaged per frame now (fps and the FFT time-sharing decide it)
@@ -458,7 +459,7 @@ audio and meter messages to that client without subscribing.
 `hello` (first message after the upgrade):
 
 ```json
-{"type": "hello", "protocol": 1, "protocol_minor": 6, "server": "plutosatd 0.1.0", "role": "user",
+{"type": "hello", "protocol": 1, "protocol_minor": 7, "server": "plutosatd 0.1.0", "role": "user",
  "client": 7,
  "streams": ["rx0.status", "rx0.constellation", "rx0.video", "rx0.audio",
              "rx1.status", ..., "spectrum", "nb.spectrum", "nb.zoom", "radio", "events", ..., "ft8"]}
@@ -2231,3 +2232,21 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
     `qhi` / `max_it_lo`) and `counters.stale` (3.3);
   * `--sim` emulates the two-slot core with a second signal
     (`hardware.sim2_*`) or a 1.x core (`hardware.sim_rx_core = "1.4"`).
+
+
+* v1.7 (2026-11-06): spectrum display defaults. `[spectrum.display]` in the
+  daemon TOML and `display` in `GET /api/spectrum`, admin `PUT /api/spectrum`
+  and `spectrum.config` contain `auto` (default true), `min_db` (-110),
+  `max_db` (-40), `wf_min_db` (-103), `wf_max_db` (-48). Levels are dBFS;
+  each pair requires -200 <= min < max <= 40 and at least 1 dB range.
+  Partial updates merge with existing settings, e.g.
+  `{"display":{"auto":false,"min_db":-120,"max_db":-30}}`.
+  Spectrum dynamic range is `max_db - min_db`; waterfall colour range is
+  `wf_max_db - wf_min_db`. Changes broadcast to spectrum subscribers.
+  These are rendering defaults for all three web spectrum widgets; binary
+  spectrum values and quantisation remain unchanged. Each widget can use
+  Server defaults, Automatic, or local Manual levels. Runtime PUTs follow
+  the existing API persistence rules; put defaults in TOML for restarts.
+  Web playback buffer is configurable from 40 to 3000 ms and applies to
+  audio and silent video. Widget options include an independent grid-row
+  height (0 follows the size preset), stored in the browser layout.

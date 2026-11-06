@@ -372,6 +372,8 @@ pub struct SlotCfg {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SpectrumCfg {
+    /// Default display levels for every spectrum view; clients may override locally.
+    pub display: DisplayLevels,
     pub source: String,
     pub fps: f64,
     /// Transform length of the wideband view: 512, 1024, 2048 or 4096 (FFT
@@ -382,9 +384,36 @@ pub struct SpectrumCfg {
     pub dma: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DisplayLevels {
+    pub auto: bool,
+    pub min_db: f64,
+    pub max_db: f64,
+    pub wf_min_db: f64,
+    pub wf_max_db: f64,
+}
+
+impl Default for DisplayLevels {
+    fn default() -> Self {
+        Self { auto: true, min_db: -110.0, max_db: -40.0, wf_min_db: -103.0, wf_max_db: -48.0 }
+    }
+}
+
+impl DisplayLevels {
+    pub fn validate(&self) -> Result<(), String> {
+        for (lo, hi) in [(self.min_db, self.max_db), (self.wf_min_db, self.wf_max_db)] {
+            if !lo.is_finite() || !hi.is_finite() || lo < -200.0 || hi > 40.0 || hi - lo < 1.0 {
+                return Err("display levels require -200 <= min < max <= 40 dBFS and at least 1 dB range".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for SpectrumCfg {
     fn default() -> Self {
-        SpectrumCfg { source: "rx0".into(), fps: 30.0, fft_len: 4096, dma: true }
+        SpectrumCfg { display: DisplayLevels::default(), source: "rx0".into(), fps: 30.0, fft_len: 4096, dma: true }
     }
 }
 
@@ -400,6 +429,7 @@ fn check_fft_len(n: u32) -> Result<(), String> {
 
 impl SpectrumCfg {
     pub fn validate(&self) -> Result<(), String> {
+        self.display.validate()?;
         if self.source != "rx0" {
             return Err(format!("spectrum source '{}' (only rx0 for now)", self.source));
         }

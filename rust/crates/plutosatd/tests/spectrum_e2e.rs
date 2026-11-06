@@ -176,3 +176,35 @@ async fn fft_core_1_0_reports_the_length_in_use() {
     let a2 = d.app.clone();
     tokio::task::spawn_blocking(move || a2.shutdown()).await.unwrap();
 }
+
+#[tokio::test]
+async fn display_defaults_validate_merge_and_broadcast() {
+    let d = daemon(|c| {
+        c.spectrum.display.auto = false;
+        c.spectrum.display.min_db = -125.0;
+    }).await;
+    let (_, initial) = http(d.addr, "GET", "/api/spectrum", None, None).await;
+    assert_eq!(initial["display"]["min_db"], -125.0);
+    let mut w = ws(d.addr, json!({"type":"subscribe", "streams":["spectrum"]})).await;
+    let (code, _) = http(d.addr, "PUT", "/api/spectrum", Some(&d.tok), Some(json!({"display":{"max_db":-130}}))).await;
+    assert_eq!(code, 400);
+    let (code, changed) = http(d.addr, "PUT", "/api/spectrum", Some(&d.tok), Some(json!({"display":{"max_db":-25,"wf_min_db":-115}}))).await;
+    assert_eq!(code, 200);
+    assert_eq!(changed["display"]["min_db"], -125.0);
+    assert_eq!(changed["display"]["max_db"], -25.0);
+    assert_eq!(changed["display"]["auto"], false);
+    let broadcast = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(m)) = w.next().await {
+            if let WsMsg::Text(t) = m {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "spectrum.config" && v["display"]["max_db"] == -25.0 { return v; }
+            }
+        }
+        panic!("missing display broadcast");
+    }).await.unwrap();
+    assert_eq!(broadcast["display"]["wf_min_db"], -115.0);
+    let (_, current) = http(d.addr, "GET", "/api/spectrum", None, None).await;
+    assert_eq!(current["display"], changed["display"]);
+    w.close(None).await.ok();
+    d.app.shutdown();
+}

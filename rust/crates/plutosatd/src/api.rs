@@ -315,7 +315,7 @@ async fn spectrum_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body
     let cur = app.cfg.lock().unwrap().spectrum.clone();
     let mut patch = body.clone();
     if let Some(o) = patch.as_object_mut() {
-        o.retain(|k, _| k == "source" || k == "fps" || k == "fft_len");
+        o.retain(|k, _| k == "source" || k == "fps" || k == "fft_len" || k == "display");
     }
     let new: SpectrumCfg = patched(&cur, &patch).map_err(bad)?;
     new.validate().map_err(bad)?;

@@ -765,6 +765,7 @@ fn thread_cpu_ns() -> u64 {
 /// `spectrum` stream, and the time-sharing of all sources).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpectrumInfo {
+    pub display: crate::config::DisplayLevels,
     pub source: String,
     pub fps: f64,
     pub navg: u16,
@@ -822,6 +823,7 @@ impl Spectrum {
         let wide = Wide { fps: cfg.fps, n: fit_len(cfg.fft_len, src.lengths()), fs, centre_hz };
         let navg = Scheduler::navg_for(&wide.demand(), 1);
         let info = Arc::new(Mutex::new(SpectrumInfo {
+            display: cfg.display.clone(),
             source: "rx0".into(),
             fps: wide.fps,
             navg: navg as u16,
@@ -849,6 +851,7 @@ impl Spectrum {
     }
 
     pub fn configure(&self, cfg: &crate::config::SpectrumCfg, fs: f64, centre_hz: f64) {
+        self.info.lock().unwrap().display = cfg.display.clone();
         if let Some(tx) = self.tx.lock().unwrap().as_ref() {
             let _ = tx.send(SpecCmd::Setup { fps: cfg.fps, n: cfg.fft_len, fs, centre_hz });
         }
