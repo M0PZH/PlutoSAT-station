@@ -1,0 +1,8 @@
+.ps-channel-level { display: flex; flex-direction: column; justify-content: center; gap: 5px; flex: 1; min-height: 0; }
+.ps-channel-level-meter.ham-meter { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.ps-channel-level-meter .ham-meter-name { display: none; }
+.ps-channel-level-meter .ham-meter-value { grid-row: 1; text-align: left; font-size: clamp(17px, 1.7vw, 24px); }
+.ps-channel-level-meter .ham-meter-body { grid-row: 2; }
+.ps-channel-level-best { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.ps-channel-level-best .ham-btn { min-height: 24px; padding-block: 2px; }
+.ps-channel-level-band, .ps-channel-level-note { font-size: 11px; overflow-wrap: anywhere; }
