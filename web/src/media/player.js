@@ -1,4 +1,5 @@
-// DATV player for one receive slot: WebCodecs VideoDecoder and AudioDecoder,
+// DATV player for one receive slot: WebCodecs video and native audio, with
+// software MPEG Layer II when the browser has no native decoder.
 // hamui/media's AudioStreamPlayer (an AudioWorklet playout buffer) as the
 // master clock, and a canvas. The sync rules, the clocks, the audio output and
 // the PTS helpers come from hamui/media (they started here); this file is the
@@ -16,6 +17,7 @@
 // AudioStreamPlayer.noteArrival() when it comes in and pushes the decoded PCM
 // with `arrival: false`.
 import { SyncCore, ArrivalClock, VideoQueue, backlogPolicy, AudioStreamPlayer, ticksToUs, usToTicks, PTS_HZ } from 'hamui/media';
+import { AudioFrameDecoder, audioSupport } from './audio-decoder.js';
 import { smoothArrival } from './arrival.js';
 import { CODEC, codecName, videoCodecString, GENERIC_VIDEO_CODEC, isDisposable, parseAdts, adtsToAsc, parseMpegAudio, AAC_RATES } from './codecs.js';
 
@@ -34,7 +36,7 @@ export async function probeSupport() {
     videoDecoder: typeof VideoDecoder === 'function',
     audioDecoder: typeof AudioDecoder === 'function',
     worklet: typeof AudioWorkletNode === 'function',
-    video: {}, audio: {},
+    video: {}, audio: {}, audioBackends: {},
   };
   const v = { 'H.264': 'avc1.64001F', 'H.265': 'hev1.1.6.L93.B0', AV1: 'av01.0.08M.08' };
   const a = { AAC: { codec: 'mp4a.40.2' }, Opus: { codec: 'opus' }, MP2: { codec: 'mp4a.6B' } };
@@ -42,7 +44,9 @@ export async function probeSupport() {
     out.video[k] = out.videoDecoder ? await VideoDecoder.isConfigSupported({ codec, optimizeForLatency: true }).then((r) => r.supported, () => false) : false;
   }
   for (const [k, c] of Object.entries(a)) {
-    out.audio[k] = out.audioDecoder ? await AudioDecoder.isConfigSupported({ ...c, sampleRate: 48000, numberOfChannels: 2 }).then((r) => r.supported, () => false) : false;
+    const result = await audioSupport({ ...c, ...(k === 'MP2' ? { layer: 2 } : {}), sampleRate: 48000, numberOfChannels: 2 });
+    out.audio[k] = result.supported;
+    out.audioBackends[k] = result.backend;
   }
   return out;
 }
@@ -82,7 +86,7 @@ export class Player extends EventTarget {
     this.vq = new VideoQueue();
     this.media = null;
     this.vdec = null; this.vcfg = null; this.vState = 'idle'; this.vMsg = '';
-    this.adec = null; this.acfg = null; this.aState = 'off'; this.aMsg = '';
+    this.adec = null; this.acfg = null; this.audioBackend = null; this.aState = 'off'; this.aMsg = '';
     this.skipToKey = true;
     this.pendingVideo = [];            // encoded AUs waiting for their decode time
     this.feedSkipToKey = false;
@@ -118,6 +122,10 @@ export class Player extends EventTarget {
     this.media = m;
     this.mediaAt = now();
     const vid = m?.video, aud = m?.audio;
+    if (prev?.audio && (!aud || ['codec_id', 'codec_string', 'sample_rate', 'channels'].some(k => prev.audio[k] !== aud[k]))) {
+      this._flushAudio();
+      this.adec?.reset(); this.acfg = null; this.audioBackend = null;
+    }
     this.core.hasVideo = !!vid && VIDEO_CODECS.has(vid.codec_id) && this.vState !== 'unsupported';
     if (!vid) { this.vState = 'none'; this.vMsg = m ? 'No video in this service' : ''; }
     else if (!VIDEO_CODECS.has(vid.codec_id)) { this.vState = 'unsupported'; this.vMsg = `${codecName(vid.codec_id)} video cannot be decoded in the browser`; this.core.hasVideo = false; }
@@ -159,9 +167,9 @@ export class Player extends EventTarget {
       case CODEC.OPUS: return { codec: 'opus', sampleRate: 48000, numberOfChannels };
       case CODEC.MPEG_AUDIO: {
         const h = f ? parseMpegAudio(f.payload) : null;
-        const layer = h?.layer ?? 2;
+        const layer = h?.layer ?? (aud.codec_string === 'mp3' ? 3 : 2);
         const codec = layer === 3 ? 'mp3' : (h?.version ?? 1) === 1 ? 'mp4a.6B' : 'mp4a.69';
-        return { codec, sampleRate: h?.sampleRate || sampleRate, numberOfChannels: h?.channels || numberOfChannels, layer };
+        return { codec, sampleRate: h?.sampleRate || sampleRate, numberOfChannels: h?.channels || numberOfChannels, layer, mpegVersion: h?.version ?? (aud.codec_string === 'mp4a.69' ? 2 : 1) };
       }
       default: return null;
     }
@@ -169,32 +177,32 @@ export class Player extends EventTarget {
 
   async _checkAudio(aud) {
     const name = aud.codec_id === CODEC.MPEG_AUDIO ? 'MPEG audio (MP2)' : codecName(aud.codec_id);
-    if (typeof AudioDecoder !== 'function') {
-      this.aState = 'unsupported';
-      this.aMsg = (typeof isSecureContext === 'boolean' && !isSecureContext) ? 'Audio needs a secure page (HTTPS or localhost)' : 'This browser has no WebCodecs audio decoder: video only';
-      this.core.hasAudio = false;
-      return this._emit();
-    }
     const cfg = this._audioConfig(aud);
     if (!cfg) {
       this.aState = 'unsupported'; this.aMsg = `${name} audio is not supported in the browser: video only`; this.core.hasAudio = false;
       return this._emit();
     }
-    const { adts, layer, ...c } = cfg;
-    let r = await AudioDecoder.isConfigSupported(c).catch(() => ({ supported: false }));
+    const { adts, ...c } = cfg;
+    let r = await audioSupport(c);
+    if (this.destroyed || this.media?.audio !== aud) return;
     this.aacRaw = false;
     if (!r.supported && aud.codec_id === CODEC.AAC) {
       // some decoders take AAC only as raw frames with an AudioSpecificConfig (no ADTS)
       const rateIndex = Math.max(0, AAC_RATES.indexOf(c.sampleRate));
       const description = adtsToAsc({ objectType: +(c.codec.split('.')[2] || 2), rateIndex, channels: c.numberOfChannels });
-      r = await AudioDecoder.isConfigSupported({ ...c, description }).catch(() => ({ supported: false }));
+      r = await audioSupport({ ...c, description });
+      if (this.destroyed || this.media?.audio !== aud) return;
       this.aacRaw = !!r.supported;
     }
     if (!r.supported) {
       this.aState = 'unsupported';
       this.aMsg = `${name} audio is not supported by this browser: video only`;
       this.core.hasAudio = false;
-    } else if (this.aState === 'unsupported' || this.aState === 'none') this.aState = this.asp.ctx ? 'starting' : 'off';
+    } else {
+      this.audioBackend = r.backend;
+      this.core.hasAudio = true;
+      if (this.aState === 'unsupported' || this.aState === 'none') this.aState = this.asp.ctx ? 'starting' : 'off';
+    }
     this._emit();
   }
 
@@ -383,16 +391,17 @@ export class Player extends EventTarget {
   _decodeAudio(f, ticks) {
     const aud = this.media?.audio;
     if (!aud) return;
-    if (!this.adec || this.adec.state === 'closed' || !this.acfg) {
-      const cfg = this._audioConfig(aud, f);
-      if (!cfg) return;
-      const { adts, layer, ...c } = cfg;
+    const cfg = this._audioConfig(aud, f);
+    if (!cfg) return;
+    const format = c => JSON.stringify([c?.codec, c?.sampleRate, c?.numberOfChannels, c?.layer, c?.mpegVersion]);
+    if (!this.adec || this.adec.state === 'closed' || !this.acfg || format(cfg) !== format(this.acfg)) {
+      const { adts, ...c } = cfg;
       if (this.aacRaw && adts) c.description = adtsToAsc(adts);
       try {
         if (!this.adec || this.adec.state === 'closed') {
-          this.adec = new AudioDecoder({ output: (d) => this._audioOut(d), error: (e) => this._audioError(e) });
+          this.adec = new AudioFrameDecoder({ output: (d) => this._audioOut(d), error: (e) => this._audioError(e) });
         }
-        this.adec.configure(c);
+        this.adec.configure(c, this.audioBackend ?? 'webcodecs');
         this.acfg = cfg;
       } catch (err) { return this._audioError(err); }
     }
@@ -402,8 +411,14 @@ export class Player extends EventTarget {
     try {
       let data = f.payload;
       if (this.aacRaw && this.acfg?.adts) { const h = parseAdts(data); if (h) data = data.subarray(h.headerLength, h.frameLength); }
-      this.adec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ticksToUs(ticks), data }));
-    } catch (err) { this._audioError(err); }
+      this.adec.decode({ timestamp: ticksToUs(ticks), data });
+    } catch (err) {
+      if (this.adec?.backend === 'software' && this.acfg?.layer === 2) {
+        // A damaged frame is not evidence that Layer II is unsupported. Reset
+        // its synthesis state and let the normal timestamp gap fill cover it.
+        this.counters.decoderErrors++; this.adec.reset(); this.acfg = null;
+      } else this._audioError(err);
+    }
   }
 
   _audioError(err) {
@@ -502,7 +517,7 @@ export class Player extends EventTarget {
         skipped: this.counters.skippedBacklog + this.core.stats.videoSkipped, queue: this.vdec?.decodeQueueSize ?? 0,
         discontinuities: this.core.stats.videoDiscontinuities },
       audio: { state: this.aState, message: this.aMsg, codec: this.acfg?.codec ?? this.media?.audio?.codec_string ?? null,
-        bitrate: this.rates.audio.bps, enabled: this.audioEnabled,
+        bitrate: this.rates.audio.bps, enabled: this.audioEnabled, decoder: this.adec?.backend ?? this.audioBackend,
         fill: out.fill, target: out.target, minTarget: out.minTarget, jitter: out.jitter, ppm: out.ppm,
         underruns: out.underruns, drops: out.drops, gaps: this.core.stats.audioGaps, dropped: this.core.stats.audioDropped },
       sync: { clock: this.clockSource ?? '—', avOffsetMs: this.ema.avOffset, timelines: this.core.stats.timelines, jumps: this.core.stats.jumps,
@@ -519,6 +534,7 @@ export class Player extends EventTarget {
     for (const it of this.vq.clear()) it.frame.close();
     this.pendingVideo.length = 0;
     this._flushAudio();
+    this.adec?.reset(); this.acfg = null;
     this.arrival.reset();
     this.skipToKey = true;
     this.ema.avOffset = null;
