@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "hamui": "github:M0PZH/HamUI#466d118acbe45f69237bf227c66a23e787887409",
-    "hamui-dashboard": "github:M0PZH/HamUI-Dashboard#166f15a28cc4ae0c7d574bf1059149e88666cb20"
+    "hamui-dashboard": "github:M0PZH/HamUI-Dashboard#5d5709b42fde8ff7ebf3f0e06823b7b80b52e51f"
   },
   "devDependencies": {
     "playwright-core": "1.49.1",

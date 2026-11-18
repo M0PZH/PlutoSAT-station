@@ -21,6 +21,7 @@ export default {
   sizes: ['M', 'L', 'XL'],
   size: 'L',
   flush: true,
+  freeSize: true,       // any number of columns and half-cell rows (corner drag in edit mode)
   options: [
     { key: 'bufferMode', type: 'select', label: 'Buffering', default: 'auto', choices: [
       { value: 'auto', label: 'Automatic' }, { value: 'custom', label: 'Custom' }] },

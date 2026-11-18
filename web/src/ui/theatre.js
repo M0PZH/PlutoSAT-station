@@ -81,7 +81,9 @@ function dashboardOptions(type) {
   for (const key of ['plutosat-layout-wide', 'plutosat-layout-narrow']) {
     try {
       const item = JSON.parse(localStorage.getItem(key))?.items?.find((i) => i.type === type);
-      if (item?.options) return { ...item.options };
+      // `_height` was the card height before HamUI-Dashboard 5d5709b (now the
+      // layout's `h`); it is not an option of the widget
+      if (item?.options) { const { _height, ...o } = item.options; return o; }
     } catch { /* storage blocked or corrupt */ }
   }
   return {};
@@ -434,7 +436,7 @@ export class Theatre {
     this.root.dataset.tab = tab;
     const box = (cls) => el('div', { class: `ps-th-widget ${cls}` });
     const add = (type, size, b) => {
-      const saved = { ...(this.widgetPrefs[type] ?? dashboardOptions(type)) };
+      const { _height, ...saved } = this.widgetPrefs[type] ?? dashboardOptions(type);
       this.tabWidgets.push(hostWidget(type, b, this.store, { size, saved, onSaved: (s) => {
         this.widgetPrefs[type] = s;
         try { localStorage.setItem(WIDGET_PREFS_KEY, JSON.stringify(this.widgetPrefs)); } catch { /* */ }

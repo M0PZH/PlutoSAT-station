@@ -220,7 +220,7 @@ npm test             # unit tests (node:test): binary frames (NB audio / meter, 
                      # WebSocket), band and offset checks, encoder settings from the plan, codec strings,
                      # the rate control and frame thinning, the audio time stamps, the clock code, the
                      # confirmation summary, the glass-to-air estimate, rx0 settings for the own signal
-npm run make-test-ts # test-ts/{av1_opus,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
+npm run make-test-ts # test-ts/{av1_opus,av1_mp2,h264_aac,h265_mp2}.ts with ffmpeg (30 s, 640x360, 25 fps)
 npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
 npm run e2e:nb -- --daemon ../rust/target/debug/plutosatd --shots /tmp/shots
@@ -725,10 +725,16 @@ the start and then ran with every 2nd frame.
   `sym_rate.total_max`, 2.28 MS/s); the status card shows the LLR queue
   (waiting / dropped) and the iteration cap of the shared decoder.
 
-Widget options (Edit, then the sliders button) include **Widget height** in
-half-cell rows; 0 follows the size preset. This changes height independently
-of width and is saved with the layout. Live forms keep full-sized controls
-and a stable scroll position while status updates arrive.
+Card height is independent of the size preset: in edit mode drag a card's
+bottom-right corner, or focus it and press Shift + arrow keys. The height
+snaps to half cells; the width snaps to the widths of the widget's sizes,
+except for the Video and On air cards, which take any whole number of columns
+and half-cell rows. Double-click the corner (or pick a size) to go back to the
+preset. The height and width are saved with the layout (`h` and `w` of the
+item); layouts saved with the earlier "Widget height" option
+(`options._height`) are moved to `h` when they load. Live forms keep
+full-sized controls and a stable scroll position while status updates arrive,
+and the Events list stays on the rows being read while new events arrive.
 
 The three spectrum widgets offer **Display levels**: Server defaults,
 Automatic, or Manual. Numeric spectrum and waterfall min/max and dynamic

@@ -1,4 +1,4 @@
-// Widget scrolling, height persistence, numeric levels, playback buffer and touch hover.
+// Widget scrolling, card height (corner drag, Shift + arrows, the old options._height migrated), numeric levels, playback buffer and touch hover.
 // Build first, then: node test/e2e/widgets.mjs [daemon path] [AV1/Opus TS path]
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
@@ -33,10 +33,22 @@ try {
   const card = type => page.locator(`.hd-card[data-type="${type}"]`);
   const edit = page.locator('[data-act=edit]');
   await edit.click();
-  await card('datv-control').locator('.hd-card-options').click();
-  await page.getByLabel('Widget height', { exact: true }).fill('2');
-  await page.getByLabel('Widget height', { exact: true }).press('Tab');
-  await page.locator('.hd-options [data-ham-close]').first().click();
+  // drag the receiver settings card's bottom-right corner up to one cell (two rows)
+  await card('datv-control').scrollIntoViewIfNeeded();
+  const unit = await page.evaluate(() => {
+    const cs = getComputedStyle(document.querySelector('.hd-board'));
+    return parseFloat(cs.gridAutoRows) + (parseFloat(cs.rowGap) || 0);
+  });
+  const rowsOf = node => Math.round((node.getBoundingClientRect().height + parseFloat(getComputedStyle(node.parentElement).rowGap || 0))
+    / (parseFloat(getComputedStyle(node.parentElement).gridAutoRows) + parseFloat(getComputedStyle(node.parentElement).rowGap || 0)));
+  const corner = await card('datv-control').locator('.hd-resize').boundingBox();
+  const cx = corner.x + corner.width / 2, cy = corner.y + corner.height / 2;
+  const rows0 = await card('datv-control').evaluate(rowsOf);
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  for (let i = 1; i <= 8; i++) await page.mouse.move(cx, cy - (rows0 - 2) * unit * i / 8);
+  await page.mouse.up();
+  assert.equal(await card('datv-control').evaluate(rowsOf), 2, 'corner drag sets the card height');
   await edit.click();
   await card('datv-control').scrollIntoViewIfNeeded();
   const scrolling = await card('datv-control').evaluate(async node => {
@@ -71,9 +83,11 @@ try {
   await page.getByLabel('Spectrum dynamic range', { exact: true }).press('Tab');
   assert.equal(await page.getByLabel('Spectrum minimum', { exact: true }).inputValue(), '-128');
   assert.equal(await page.getByLabel('Display levels', { exact: true }).inputValue(), 'manual');
-  await page.getByLabel('Widget height', { exact: true }).fill('7');
-  await page.getByLabel('Widget height', { exact: true }).press('Tab');
   await page.locator('.hd-options [data-ham-close]').first().click();
+  // Shift + arrow keys: the spectrum card (XL, 4 rows) three half cells taller
+  await card('datv-spectrum').focus();
+  for (let i = 0; i < 3; i++) await card('datv-spectrum').press('Shift+ArrowDown');
+  assert.equal(await card('datv-spectrum').evaluate(n => n.style.gridRow), 'span 7');
   await card('datv-video').locator('.hd-card-options').click();
   assert.equal(await page.getByLabel('Buffering', { exact: true }).inputValue(), 'auto');
   await page.getByLabel('Buffering', { exact: true }).selectOption('custom');
@@ -87,6 +101,29 @@ try {
   await page.waitForFunction(() => window.plutosat?.players.get(0)?.audioTarget === 2);
   assert.equal(await card('datv-spectrum').evaluate(n => n.style.gridRow), 'span 7');
   assert.equal(await page.evaluate(() => window.plutosat.players.get(0).asp.adaptive), false);
+  // the height is the layout item's `h`; the earlier `options._height` is moved there on load
+  assert.deepEqual(await page.evaluate(() => {
+    const c = JSON.parse(localStorage.getItem('plutosat-layout-wide')).items.find(c => c.type === 'datv-spectrum');
+    return [c.h, '_height' in (c.options ?? {})];
+  }), [7, false]);
+  await page.evaluate(() => {
+    const layout = JSON.parse(localStorage.getItem('plutosat-layout-wide'));
+    const c = layout.items.find(c => c.type === 'datv-spectrum');
+    delete c.h;
+    c.options = { ...c.options, _height: 6 };
+    localStorage.setItem('plutosat-layout-wide', JSON.stringify(layout));
+  });
+  await page.reload();
+  await page.waitForFunction(() => window.plutosat?.players.get(0)?.audioTarget === 2);
+  assert.equal(await card('datv-spectrum').evaluate(n => n.style.gridRow), 'span 6', 'a saved options._height becomes the card height');
+  await edit.click();
+  await card('datv-spectrum').focus();
+  await card('datv-spectrum').press('Shift+ArrowDown');
+  await edit.click();
+  await page.waitForFunction(() => {
+    const c = JSON.parse(localStorage.getItem('plutosat-layout-wide')).items.find(c => c.type === 'datv-spectrum');
+    return c.h === 7 && !('_height' in (c.options ?? {}));
+  });
   await edit.click();
   await card('datv-video').locator('.hd-card-options').click();
   await page.getByLabel('Buffering', { exact: true }).selectOption('auto');
