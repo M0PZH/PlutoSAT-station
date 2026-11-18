@@ -273,7 +273,7 @@ pub fn response(h: &[f64], f: f64) -> f64 {
 // output on a contiguous window and drops what is no longer needed. No
 // per-sample ring bookkeeping, no bounds checks in the inner loops.
 
-type C32 = [f32; 2];
+pub(crate) type C32 = [f32; 2];
 
 /// sum_j h[j] (x[j] + y[n-1-j]) on complex samples, n = h.len() =
 /// x.len() = y.len(); four partial sums (two per rail) so the FPU
@@ -300,7 +300,7 @@ fn pair_dot(h: &[f32], x: &[C32], y: &[C32]) -> C32 {
 /// see every second input (`e`, window 2K), the centre tap (0.5) the
 /// others (`o`; the one K-1 samples back is at the centre).
 #[derive(Clone)]
-struct HbDecim {
+pub(crate) struct HbDecim {
     h: Vec<f32>,
     e: Vec<C32>,
     o: Vec<C32>,
@@ -308,7 +308,7 @@ struct HbDecim {
 }
 
 impl HbDecim {
-    fn new(h: Vec<f32>) -> HbDecim {
+    pub(crate) fn new(h: Vec<f32>) -> HbDecim {
         let k = h.len();
         HbDecim { e: vec![[0.0; 2]; 2 * k - 1], o: vec![[0.0; 2]; k - 1], h, odd: false }
     }
@@ -359,7 +359,7 @@ impl HbDecim {
         self.o.drain(..nout);
     }
 
-    fn process(&mut self, inp: &[C32], out: &mut Vec<C32>) {
+    pub(crate) fn process(&mut self, inp: &[C32], out: &mut Vec<C32>) {
         self.push_all(inp);
         self.flush(out);
     }
@@ -369,17 +369,17 @@ impl HbDecim {
 /// output phase is 2 sum_j h[j] (w[K+j] + w[K-1-j]) over the last 2K
 /// inputs, the odd one the input K-1 samples back.
 #[derive(Clone)]
-struct HbInterp {
+pub(crate) struct HbInterp {
     h: Vec<f32>,
     w: Vec<C32>,
 }
 
 impl HbInterp {
-    fn new(h: Vec<f32>) -> HbInterp {
+    pub(crate) fn new(h: Vec<f32>) -> HbInterp {
         HbInterp { w: vec![[0.0; 2]; 2 * h.len() - 1], h }
     }
 
-    fn process(&mut self, inp: &[C32], out: &mut Vec<C32>) {
+    pub(crate) fn process(&mut self, inp: &[C32], out: &mut Vec<C32>) {
         let k = self.h.len();
         self.w.extend_from_slice(inp);
         let start = out.len();
@@ -396,7 +396,7 @@ impl HbInterp {
 
 /// Symmetric real FIR (odd length) on a complex signal.
 #[derive(Clone)]
-struct SymFir {
+pub(crate) struct SymFir {
     /// First half without the centre tap, and the centre tap.
     h: Vec<f32>,
     hc: f32,
@@ -404,7 +404,7 @@ struct SymFir {
 }
 
 impl SymFir {
-    fn new(taps: &[f64]) -> SymFir {
+    pub(crate) fn new(taps: &[f64]) -> SymFir {
         let n = taps.len();
         assert!(n % 2 == 1);
         SymFir {
@@ -414,7 +414,7 @@ impl SymFir {
         }
     }
 
-    fn process(&mut self, inp: &[C32], out: &mut Vec<C32>) {
+    pub(crate) fn process(&mut self, inp: &[C32], out: &mut Vec<C32>) {
         let c = self.h.len();
         self.w.extend_from_slice(inp);
         let (h, hc) = (&self.h, self.hc);
@@ -432,7 +432,7 @@ impl SymFir {
 /// consecutive samples, each advanced by 4 steps (independent dependency
 /// chains), renormalised every 4096 samples.
 #[derive(Clone)]
-struct Nco {
+pub(crate) struct Nco {
     p: [[f64; 2]; 4],
     s4: [f64; 2],
     lane: usize,
@@ -440,7 +440,7 @@ struct Nco {
 }
 
 impl Nco {
-    fn new(freq: f64, fs: f64) -> Nco {
+    pub(crate) fn new(freq: f64, fs: f64) -> Nco {
         let w = 2.0 * PI * freq / fs;
         let p = [0, 1, 2, 3].map(|k| [(w * k as f64).cos(), (w * k as f64).sin()]);
         Nco { p, s4: [(4.0 * w).cos(), (4.0 * w).sin()], lane: 0, n: 0 }
@@ -501,7 +501,7 @@ impl Nco {
     }
 
     /// x * exp(j phase), in place.
-    fn mix(&mut self, buf: &mut [C32]) {
+    pub(crate) fn mix(&mut self, buf: &mut [C32]) {
         self.run(buf, |x, c, s| *x = [x[0] * c - x[1] * s, x[0] * s + x[1] * c]);
     }
 }

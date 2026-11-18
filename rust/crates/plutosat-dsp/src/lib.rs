@@ -15,6 +15,7 @@
 //! | [`nbiq`] | narrowband IQ channel filter design (CIC + compensating FIR) | `nbiq/model/nbiq.py` |
 //! | [`ts_prbs`] | test transport stream generator / checker | `awgn/sw/ts_prbs.c` |
 //! | [`nbdemod`] | 48 kHz IQ -> 12 kHz audio: USB / LSB / CW with AGC | (new) |
+//! | [`nbmod`] | 12 kHz audio / keying -> 48 kHz IQ: SSB (Weaver), CW keyer, tones, limiter, interpolator | (new) |
 //! | [`mpegts`] | TS packet parsing, PAT/PMT, PES / access units, a CBR muxer | (new) |
 //!
 //! `cargo test` runs the golden tests against the C tools and Python
@@ -26,6 +27,7 @@ pub mod dvbs2;
 pub mod mpegts;
 pub mod modcod;
 pub mod nbdemod;
+pub mod nbmod;
 pub mod nbiq;
 pub mod numpy;
 pub mod ts_prbs;
