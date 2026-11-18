@@ -175,6 +175,11 @@ export class Station {
         store.set({ radio: r });
         break;
       }
+      case 'beacon.status': {
+        const { type, ...b } = m;
+        store.set({ beacon: b });
+        break;
+      }
       case 'spectrum.config': {
         const { type, ...c } = m;
         store.set({ spectrumCfg: c });

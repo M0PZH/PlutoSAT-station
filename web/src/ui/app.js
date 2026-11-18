@@ -31,6 +31,7 @@ import txControl from './widgets/tx-control.js';
 import txSettings from './widgets/tx-settings.js';
 import txSource from './widgets/tx-source.js';
 import txStatus from './widgets/tx-status.js';
+import { beaconBadge } from './beacon.js';
 import txPlan from './widgets/tx-plan.js';
 import txPreview from './widgets/tx-preview.js';
 import nbtxControl from './widgets/nbtx-control.js';
@@ -128,6 +129,17 @@ export async function startApp(root, session) {
   const slotSeg = new Segmented(slotEl, { label: 'Receive slot', items: [{ value: '0', label: 'RX 0' }, { value: '1', label: 'RX 1' }], value: String(store.state.slot) });
   const conn = el('span', { class: 'ham-badge ps-conn', role: 'status' }, [el('span', { class: 'ham-dot' }), el('span', { text: 'Connecting' })]);
   const retry = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost', type: 'button', text: 'Retry', hidden: true, onclick: () => station.socket.reconnectNow() });
+  // the beacon lock (api.md 6.7): shown while it is enabled
+  const beacon = el('span', { class: 'ham-badge ps-beacon', role: 'status', hidden: true });
+  station.want(['beacon']);
+  const updateBeacon = () => {
+    const b = beaconBadge(store.state.beacon);
+    beacon.hidden = !b;
+    if (!b) return;
+    beacon.textContent = b.text;
+    beacon.title = b.title;
+    beacon.className = `ham-badge ps-beacon ham-badge-${b.tone}`;
+  };
   const roleBadge = el('span', { class: 'ham-badge' });
   const loginBtn = el('button', { class: 'ham-btn ham-btn-sm', type: 'button' });
   const settingsBtn = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost', type: 'button', text: 'Settings', onclick: () => openSettings(station) });
@@ -204,7 +216,7 @@ export async function startApp(root, session) {
       storage: storageKey,
       widgets: admin ? [...v.widgets, 'radio'] : v.widgets,
     });
-    dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry, onAir, onAirOff);
+    dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry, beacon, onAir, onAirOff);
     const right = el('div', { class: 'ps-toolbar-right' }, [roleBadge, loginBtn, settingsBtn, ...(view === 'datv' ? [theatreBtn] : []), themeBtn]);
     dash.toolbar.querySelector('[data-act=add]').before(right);
     dash.el.classList.toggle('is-narrow', narrow);
@@ -244,8 +256,9 @@ export async function startApp(root, session) {
   store.watch(['rx0', 'rx1', 'info'], updateSlots);
   store.watch(['spectrumCfg'], () => dash?.refreshOptions(['datv-spectrum', 'nb-overview', 'nb-zoom']));
   store.watch(['conn'], updateConn);
+  store.watch(['beacon'], updateBeacon);
   store.watch(['session'], updateRole);
-  updateSlots(); updateConn(); updateRole(); updateOnAir();
+  updateSlots(); updateConn(); updateRole(); updateOnAir(); updateBeacon();
 
   // ---------------------------------------------------------- browser support
   probeSupport().then((sup) => {
