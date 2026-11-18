@@ -20,14 +20,14 @@ export function el(tag, attrs = {}, children = []) {
   return e;
 }
 
-/** A key/value grid; returns {root, set(key, value, tone?)}. */
+/** A key/value grid (rows [key, label, tooltip?]); returns {root, set(key, value, tone?)}. */
 export function kvGrid(rows, cls = '') {
   const root = el('dl', { class: `ps-kv ${cls}` });
   const cells = {};
-  for (const [key, label] of rows) {
+  for (const [key, label, title] of rows) {
     const dd = el('dd', { text: '—' });
     cells[key] = dd;
-    root.append(el('dt', { text: label }), dd);
+    root.append(el('dt', { text: label, title }), dd);
   }
   return {
     root,

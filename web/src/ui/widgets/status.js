@@ -47,7 +47,8 @@ export default {
     if (size === 'L' && o.counters) {
       more = kvGrid([
         ['ldpc', 'LDPC frames / not converged'], ['bch', 'BCH corrected / failed'], ['ts_packets', 'TS packets'], ['cc', 'TS CC errors'],
-        ['fs', 'Sync found / lost'], ['acq', 'Carrier acq. / false lock'], ['pkt', 'Packets dropped'], ['agc', 'AGC gain'],
+        ['fs', 'Sync found / lost'], ['acq', 'Carrier acq. / corrections',
+          'Carrier frequency acquisitions / the carrier loop\'s steps: pilots on, 1/1476 false-lock corrections; pilots off (RX core 2.1.1 and later), the lock detector\'s frequency search steps (CARRIER_ACQ.FALSE_LOCK)'], ['pkt', 'Packets dropped'], ['agc', 'AGC gain'],
         ['llrq', 'LLR queue waiting / dropped'], ['itcap', 'Iteration cap'],
       ], 'ps-kv-2 ps-kv-small');
       root.append(more.root);
