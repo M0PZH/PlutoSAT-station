@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.14)
+# plutosatd API (protocol version 1.15)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -39,10 +39,12 @@ adds the background recorder (section 6.6): unattended recording of a
 narrowband channel (SSB, CW, RADE digital voice). Protocol 1.14 adds
 8PSK and short FECFRAMEs to DATV receive (RX core 2.1, VERSION
 0x0002_0100) and transmit (TX core 1.2, VERSION 0x0001_0002): the field
-`short` next to `modcod` and `pilots`. Clients must ignore unknown JSON fields,
+`short` next to `modcod` and `pilots`. Protocol 1.15 follows the nbiq
+2.1 core (eight channels, VERSION 0x0002_0100): seven narrowband user
+channels instead of four. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 14 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 15 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -210,6 +212,14 @@ the TX1 attenuation (arming, on air, idle): at the driver's default
 (10 dB) its LO-related spurs raised the noise rx1 sees by about 10 dB even
 with TX1 idle at 89.75 dB. `null` when it cannot be read (1R1T mode);
 `--sim` reports 89.75 when managed.
+
+TX1 at start (1.15): with `radio.manage = true` the daemon also sets the
+TX1 attenuation (`out_voltage0_hardwaregain`) to the idle value (the
+larger of `tx.idle_atten_db` and `nbtx.idle_atten_db`, 89.75 dB) when it
+finds it lower: after a reboot the driver leaves it at 10 dB, and the TX
+LO leaked out until the first transmission set it. It leaves it alone
+while a PL transmitter (the DVB-S2 TX or the IQ TX core) is enabled by
+another process.
 
 `PUT` takes any subset of the writable fields and returns the new state.
 Changes are applied immediately and broadcast as a `radio` message.
@@ -580,9 +590,12 @@ request's type) and `id` (the request's `id`, null without one).
 
 `counters`: `frames` .. `overflows` are the RX core's own counters, summed
 over the core restarts of the run (each restart clears them in the core);
-`ldpc_failed` counts frames whose LDPC decoding did not converge within the iteration limit — no loss by itself, BCH decides (`bch_failed`; e.g. a parity bit hit by an interference burst at high SNR before RX core 1.4.2); `carrier_acq` its carrier frequency acquisitions, `false_lock` the carrier
-loop's 1/1476 false-lock corrections (pilots on; the core's
-`CARRIER_ACQ[31:16]`), `retype` the frame types changed by its coherent
+`ldpc_failed` counts frames whose LDPC decoding did not converge within the iteration limit — no loss by itself, BCH decides (`bch_failed`; e.g. a parity bit hit by an interference burst at high SNR before RX core 1.4.2); `carrier_acq` its carrier frequency acquisitions, `false_lock` the core's
+`CARRIER_ACQ[31:16]`: with pilots the carrier loop's 1/1476 false-lock
+corrections; without pilots (RX core 2.1.1 and later, QPSK) the steps of
+the lock detector's frequency search after the acquisition, so it counts
+up on a normal pilots-off lock and is no sign of a false lock there (the
+web UI shows it as "corrections"), `retype` the frame types changed by its coherent
 decision. `watchdog` (1.5) counts the daemon's restarts of the core on a
 suspected false lock of the frame sync (frame sync locked, frames failing,
 no PLS header decoded): the fixed-MODCOD watchdog's and the scan's
@@ -674,7 +687,7 @@ Every binary message starts with this header (little-endian):
 |---|---|---|
 | 0 | u8 | version = 1 |
 | 1 | u8 | kind: 1 video AU, 2 audio frame, 3 constellation, 4 spectrum, 5 NB audio, 6 NB meter |
-| 2 | u8 | source: RX slot (kinds 1-3), 128 + TX slot for the TX preview (kinds 1, 2; 1.2), spectrum source id (kind 4: 0 = rx0, 1 = rx1, 16 + c = nbiq channel c: 16..19 a user's zoom, 20 the NB overview), nbiq channel 0..3 (kinds 5, 6) |
+| 2 | u8 | source: RX slot (kinds 1-3), 128 + TX slot for the TX preview (kinds 1, 2; 1.2), spectrum source id (kind 4: 0 = rx0, 1 = rx1, 16 + c = nbiq channel c: 16..19 and 21..23 (1.15) a user's zoom, 20 the NB overview), nbiq channel 0..3, 5..7 (kinds 5, 6; 5..7: 1.15) |
 | 3 | u8 | flags (below) |
 | 4 | u16 | header length H; the payload starts at byte H (read it, do not assume the sizes below: later versions may append fields) |
 | 6 | u16 | codec id (kinds 1, 2) or sample format (kinds 3, 4, 5) |
@@ -1242,7 +1255,7 @@ centre_hz = 739750000         # overview centre (IF; admin: PUT /api/nb)
 fps = 30                      # overview waterfall
 fft_len = 4096                # overview transform length: 512, 1024, 2048, 4096 (FFT core >= 1.1)
 zoom_fps = 11.7               # a user's zoom (4096 points of 48 kHz; above 11.7 the frames overlap)
-user_channels = 4             # 1..4 (the rest is left for background decoders)
+user_channels = 7             # 1..7 (1.15; was 1..4): nbiq channels for users and background tasks (an nbiq 2.0 core: at most 4)
 audio_block_ms = 30
 audio_max_ms = 200            # per-client real-time audio queue
 meter_hz = 10
@@ -1349,6 +1362,7 @@ mode = "board"                # "board" or "sim" (simulated cores, for front-end
 # sim_fft = "1.1"             # sim: the FFT core: "1.1" (512..4096 points) or "1.0" (4096 only)
 # sim_rx_core = "2.1"         # sim: the RX core: "2.1" (two slots, 8PSK, short frames; 1.14), "2.0" (two slots) or "1.4" (rx0 only)
 # sim_tx_core = "1.2"         # sim: the TX core: "1.2" (8PSK, short frames; 1.14) or "1.1"
+# sim_nbiq_core = "2.1"       # sim: the nbiq core: "2.1" (eight channels; 1.15) or "2.0" (five channels)
 # sim_modcod = "qpsk2/3"      # sim: the simulated signal (sim_pilots, sim_sym_rate, sim_offset_hz, sim_esn0_db;
 #                             #   " short" after the MODCOD for short frames, e.g. "8psk2/3 short")
 # sim2_enabled = true         # sim: a second signal on the air, e.g. for rx1:
@@ -1402,13 +1416,24 @@ else); `404` without TLS.
 ## 6. Narrowband receive
 
 The narrowband polarisation (AD9363 `rx1` by default, `nb.source`) feeds
-the PL narrowband core (nbiq): five channels, each with its own NCO and
-filters, written to rings in DDR. The daemon uses them like this:
+the PL narrowband core (nbiq 2.1): eight channels, each with its own NCO
+and filters, written to rings in DDR. The daemon uses them like this:
 
 | nbiq channel | rate | use |
 |---|---|---|
-| 0..3 | 48 kS/s | the users' receivers: one channel per session, at most 4 at once; background owners (the FT8 decoder, 6.5; recorder channels, 6.6; the beacon lock, 6.7) take one each |
+| 0..3, 5..7 | 48 kS/s | the users' receivers: one channel per session, at most 7 at once (`nb.user_channels`); background owners (the FT8 decoder, 6.5; recorder channels, 6.6; the beacon lock, 6.7) take one each |
 | 4 | 600 kS/s | the overview of the transponder: the PL FFT's `nb.spectrum` (146.5 Hz bins, 600 kHz span) |
+
+All eight channels get the same FIR length, the longest the core's FIR
+engine takes for the whole plan (nbiq `allocate()`: 190 taps at 12 MS/s,
+the engine 90 % loaded; alias rejection 60 dB over 80 % of the band).
+Channels are given out lowest first, skipping 4.
+
+An nbiq 2.0 core (VERSION 0x0002_0000, five channels; bitstreams before
+nbiq 2.1) still works: user channels 0..3 only (at most 4 sessions), 224
+taps, the rings aligned for its address rule (the overview's ring 1 MB).
+The daemon learns the core's version when it first opens it, so `channels`
+in `GET /api/nb` says 7 until then.
 
 A session demodulates on the ARM (USB, LSB, CW; AGC) and sends 12 kHz
 mono int16 audio to its client (192 kbit/s; no codec). The browser plays
@@ -1424,7 +1449,8 @@ and meter go there, and the session ends when the connection closes. Any
 logged-in user may open one for their own connection (WebSocket
 `nb.open`, or REST with the `client` id: the request must carry the same
 login token as the connection, or come from an admin). One session per
-connection; a fifth one while four are open gets
+connection; an eighth one while seven are open (a fifth while four are
+open on a 2.0 core) gets
 `{"code": "no_free_channel"}` (WebSocket `error`, REST `409`). The core
 is owned by the daemon while a session exists or someone watches the
 overview, and released 3 s (`nb.linger_s`) after that (so `plutosat nbiq`
@@ -1475,7 +1501,8 @@ clicks or gaps). When the passband centre gets more than `recentre_hz`
 (12 kHz) from the channel centre, the channel's NCO is moved to it (one
 register write, phase-continuous in the core, applied in the audio at the
 sample where it takes effect); the other channels are never touched (the
-filters of all five channels are designed once, for all of them in use).
+filters of all the core's channels are designed once, for all of them in
+use).
 Mode / filter changes keep the audio running (the channel filter restarts:
 a few ms); an AGC change restarts the demodulator.
 
@@ -1492,7 +1519,7 @@ sessions and statistics:
   "rate_hz": 600000, "span_hz": 600000, "bins": 4096, "bin_hz": 146.484375, "fps": 30,
   "fft_len": 4096, "fft_len_config": 4096,   // 1.4: the overview's N in use, the configured one
   "vfo_min_hz": 739450000, "vfo_max_hz": 740050000,
-  "channels": 4, "channels_free": 2, "channel_rate_hz": 48000,
+  "channels": 7, "channels_free": 5, "channel_rate_hz": 48000,   // channels: the user channels (1.15: 7; a 2.0 core: 4)
   "zoom": {"rate_hz": 48000, "bins": 4096, "bin_hz": 11.71875, "fps": 11.7, "computed": "arm"},
   "audio": {"rate": 12000, "format": "s16le", "channels": 1, "block_samples": 360, "max_queue_ms": 200},
   "meter_hz": 10, "recentre_hz": 12000,
@@ -1507,10 +1534,14 @@ sessions and statistics:
     {"channel": 1, "state": "free", "owner": null},
     {"channel": 2, "state": "reserved", "owner": {"kind": "background", "name": "ft8"}},
     {"channel": 3, "state": "free", "owner": null},
-    {"channel": 4, "state": "overview"}
+    {"channel": 4, "state": "overview"},
+    {"channel": 5, "state": "free", "owner": null},       // 1.15: channels 5..7 (nbiq 2.1)
+    {"channel": 6, "state": "free", "owner": null},
+    {"channel": 7, "state": "free", "owner": null}
   ],
   "sessions": [ ... session objects ... ],
-  "stats": {"cpu_pct": 15.2, "periods_per_s": 100, "fir_load": 0.798, "core_drops": [0, 0, 0, 0, 0],
+  "stats": {"cpu_pct": 15.2, "periods_per_s": 100, "fir_load": 0.899, "fir_taps": 190,   // 1.15: fir_taps
+            "core_drops": [0, 0, 0, 0, 0, 0, 0, 0],                                         // per nbiq channel (a 2.0 core: 5)
             "sessions": [{"id": 3, "channel": 0, "cpu_pct": 3.4, "lost_samples": 0, "audio_blocks": 1137, "recentres": 0}]}
 }
 ```
@@ -1599,13 +1630,13 @@ decoder is off.
 
 **Audio source** (`ft8.source`):
 
-* `"channel"` (default): a narrowband channel of its own, one of the four
-  user channels (channel table: `"reserved"`, owner
-  `{"kind": "background", "name": "ft8"}`; then three users fit, and
+* `"channel"` (default): a narrowband channel of its own, one of the seven
+  user channels (four on an nbiq 2.0 core; channel table: `"reserved"`, owner
+  `{"kind": "background", "name": "ft8"}`; then six users fit, and
   `nb.user_channels` can keep channels out of the users' reach). USB at
   `freq_hz` with `filter_hz` (3000) and `agc` (`"slow"`). It is not a
   session (not in `nb.sessions`, no client) and keeps the core open while
-  enabled. With all four channels taken it waits (`state: "error"`, the
+  enabled. With all user channels taken it waits (`state: "error"`, the
   allocator's message) and takes the next one that becomes free (retried
   every 3 s).
 * `"session"`: no channel of its own; the audio of a user's USB session
@@ -1699,7 +1730,7 @@ Recorder channels record a narrowband channel unattended, only while there
 is a signal, independent of any browser (off by default: `[recorder]`,
 section 5, or `PUT /api/recorder` as admin). Each enabled channel takes a
 narrowband channel of its own, like the FT8 decoder's (`"channel"`
-source): one of the four user channels, channel table owner
+source): one of the seven user channels (four on an nbiq 2.0 core), channel table owner
 `{"kind": "background", "name": "rec:<id>"}`, not a session, retried
 every 3 s while all are taken. Several recorder channels can be
 configured (at most 8; each enabled one needs a free channel). Like
@@ -1853,9 +1884,9 @@ the nominal frequency has not been checked on the air**: if it is the
 other one, every correction is 400 Hz off (set `fsk_shift_hz = 400`). The
 centre beacon has no such ambiguity, hence the default.
 
-**Channel.** One of the four user channels (channel table: `"reserved"`,
-owner `{"kind": "background", "name": "beacon"}`; with the FT8 decoder's
-channel too, two users fit), on the input of `nb.source`, kept open while
+**Channel.** One of the seven user channels (four on an nbiq 2.0 core;
+channel table: `"reserved"`, owner `{"kind": "background", "name":
+"beacon"}`; with the FT8 decoder's channel too, five users fit), on the input of `nb.source`, kept open while
 the lock is enabled (the core stays open). It is centred on the nominal
 frequency; when the estimate gets more than 8 kHz from the channel centre
 the channel moves (to the nominal + the estimate rounded to 1 kHz; the
@@ -3336,3 +3367,33 @@ from start to start).
   * `--sim`: `hardware.sim_rx_core = "2.1"` (new default) and
     `hardware.sim_tx_core` (`"1.2"`, `"1.1"`); `sim_modcod` takes
     `" short"` after the MODCOD.
+
+* v1.15 (2026-11-18): nbiq 2.1 (VERSION 0x0002_0100, INFO.CHANNELS 8).
+  * Narrowband receive has seven user channels, nbiq 0..3 and 5..7 (the
+    overview stays on 4): `GET /api/nb` `channels` 7, `channel_table` lists
+    channels 0..7, `nb.session` / `nb.sessions` `channel` and the binary
+    kinds 5 / 6 `source` may be 5..7, a user's zoom (kind 4) has spectrum
+    source id 21..23 for them. Sessions and background owners (FT8
+    decoder, recorder channels, beacon lock) share the seven; the eighth
+    gets `no_free_channel`.
+  * `nb.user_channels` takes 1..7 (default 7; was 1..4, default 4). A
+    config file that sets 4 keeps four.
+  * Every channel gets the same FIR length, the core's `allocate()` over the
+    whole plan (12 MS/s: 190 taps, load 0.899; before: 254 taps for the
+    users, 182 for the overview at a load of 0.80); `stats.fir_taps`;
+    `stats.core_drops` has one entry per core channel.
+  * An nbiq 2.0 core (five channels) keeps working with four user channels
+    (`channels` 4 once the core is opened; 224 taps); its overview ring is
+    now 1 MB at 0x3ED00000, aligned for the 2.0 address rule (the 2 MB
+    ring there was not, so its upper half overwrote the lower one; the
+    overview's ring is not read by the daemon, its spectrum comes from the
+    FFT tap). An older plutosatd does not open an nbiq 2.1 core
+    (`nb.open` fails with code `busy`, `GET /api/nb` `error`: "nbiq:
+    version 2.x with 8 channels ..."): update plutosatd with the
+    bitstream.
+  * `--sim`: `hardware.sim_nbiq_core` (`"2.1"` default, `"2.0"`).
+  * Not a protocol change: the DATV status card's counter
+    `false_lock` is labelled "corrections" (with RX core 2.1.1 and later
+    and pilots off it counts the lock detector's search steps), and
+    plutosatd sets the AD9363 TX1 attenuation to the idle value at start
+    (section 2, `GET /api/radio`).

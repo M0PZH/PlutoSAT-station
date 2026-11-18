@@ -13,8 +13,9 @@ pub const VERSION: u8 = 1;
 /// `scan.last_decode`, `scan.sweep_after`); 11 = narrowband transmit
 /// (`/ws/nbtx`, `/api/nbtx`, binary kind 18); 12 = the beacon lock
 /// (`/api/beacon`, stream `beacon`); 13 = the background recorder
-/// (`/api/recorder`, stream `recorder`).
-pub const PROTOCOL_MINOR: u32 = 14;
+/// (`/api/recorder`, stream `recorder`); 14 = 8PSK and short FECFRAMEs;
+/// 15 = nbiq 2.1: seven narrowband user channels (0..3, 5..7).
+pub const PROTOCOL_MINOR: u32 = 15;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

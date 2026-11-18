@@ -4,8 +4,9 @@
 //! daemon's receive stamp against this process's monotonic clock), the
 //! spectrum frame rates, and the daemon's CPU use per thread, in phases:
 //!
-//!   1. one user                       2. four users
-//!   3. four users + NB overview + DATV wideband spectrum
+//!   1. one user                       2. all users (GET /api/nb `channels`:
+//!                                        7 on nbiq 2.1, 4 on 2.0)
+//!   3. all users + NB overview + DATV wideband spectrum
 //!   4. as 3 + a zoom on user 0
 //!
 //!   nbclient HOST:PORT CARRIER_HZ [PHASE_SECONDS] [DAEMON_PID]
@@ -207,13 +208,15 @@ async fn main() {
         println!("{}", report("overview + wideband", &us, dt, &cpu, &[]));
         return;
     }
+    // as many users as the daemon has channels for (one more connection: the wideband view)
+    let n = http(&addr, "GET", "/api/nb", None).await["channels"].as_u64().unwrap_or(4).clamp(1, 7) as usize;
     let mut ws: Vec<Ws> = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..=n {
         let (w, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.expect("connect");
         ws.push(w);
     }
-    // the tone at 1000, 1200, 1400, 1600 Hz in the four sessions (USB)
-    let offs: Vec<f64> = (0..4).map(|i| 1000.0 + 200.0 * i as f64).collect();
+    // the tone at 1000, 1200, 1400, ... Hz in the sessions (USB)
+    let offs: Vec<f64> = (0..n).map(|i| 1000.0 + 200.0 * i as f64).collect();
     let open = |i: usize| json!({"type": "nb.open", "freq_hz": carrier - offs[i], "mode": "usb", "filter_hz": 2700});
     // user 0 opens 30 kHz away, then tunes to the carrier: the nbiq channel is re-centred
     let mut far = open(0);
@@ -225,18 +228,18 @@ async fn main() {
     let (us, dt, cpu) = phase(&mut ws, secs, pid).await;
     println!("{}", report("1 user", &us, dt, &cpu, &offs));
     println!("{}", json!({"nb_stats": http(&addr, "GET", "/api/nb", None).await["stats"]}));
-    for (i, w) in ws.iter_mut().enumerate().take(4).skip(1) {
+    for (i, w) in ws.iter_mut().enumerate().take(n).skip(1) {
         w.send(Message::Text(open(i).to_string().into())).await.unwrap();
     }
     let _ = phase(&mut ws, 1.0, None).await; // settle (and keep reading)
     let (us, dt, cpu) = phase(&mut ws, secs, pid).await;
-    println!("{}", report("4 users", &us, dt, &cpu, &offs));
+    println!("{}", report(&format!("{n} users"), &us, dt, &cpu, &offs));
     println!("{}", json!({"nb_stats": http(&addr, "GET", "/api/nb", None).await["stats"]}));
     ws[0].send(Message::Text(json!({"type": "subscribe", "streams": ["nb.spectrum"]}).to_string().into())).await.unwrap();
-    ws[4].send(Message::Text(json!({"type": "subscribe", "streams": ["spectrum"]}).to_string().into())).await.unwrap();
+    ws[n].send(Message::Text(json!({"type": "subscribe", "streams": ["spectrum"]}).to_string().into())).await.unwrap();
     let _ = phase(&mut ws, 1.0, None).await; // settle (and keep reading)
     let (us, dt, cpu) = phase(&mut ws, secs, pid).await;
-    println!("{}", report("4 users + NB overview + DATV wideband", &us, dt, &cpu, &offs));
+    println!("{}", report(&format!("{n} users + NB overview + DATV wideband"), &us, dt, &cpu, &offs));
     println!("{}", json!({"spectrum": http(&addr, "GET", "/api/spectrum", None).await}));
     ws[0].send(Message::Text(json!({"type": "subscribe", "streams": ["nb.zoom"]}).to_string().into())).await.unwrap();
     let _ = phase(&mut ws, 1.0, None).await; // settle (and keep reading)
@@ -244,7 +247,7 @@ async fn main() {
     println!("{}", report("as before + zoom on user 0", &us, dt, &cpu, &offs));
     println!("{}", json!({"nb_stats": http(&addr, "GET", "/api/nb", None).await["stats"]}));
     // spectra only
-    for w in ws.iter_mut().take(4) {
+    for w in ws.iter_mut().take(n) {
         w.send(Message::Text(json!({"type": "nb.close"}).to_string().into())).await.unwrap();
     }
     ws[0].send(Message::Text(json!({"type": "subscribe", "streams": ["nb.spectrum"]}).to_string().into())).await.unwrap();

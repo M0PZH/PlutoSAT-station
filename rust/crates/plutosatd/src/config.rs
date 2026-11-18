@@ -611,8 +611,8 @@ pub struct Ft8Cfg {
     pub enabled: bool,
     /// "FT8" or "FT4".
     pub mode: String,
-    /// "channel": a narrowband channel of its own (one of the four user
-    /// channels); "session": the audio of a user's session tuned to
+    /// "channel": a narrowband channel of its own (one of the user
+    /// channels, `nb.user_channels`); "session": the audio of a user's session tuned to
     /// `freq_hz` in USB (no channel taken; idle while there is none).
     pub source: String,
     /// USB dial frequency, IF Hz (downlink = + radio.lnb_lo_hz).
