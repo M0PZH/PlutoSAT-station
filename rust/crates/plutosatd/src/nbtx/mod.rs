@@ -122,7 +122,9 @@ impl Default for NbTxConfig {
             mode: NbTxMode::Usb,
             offset_hz: -1_000_000.0,
             atten_db: 40.0,
-            level_db: -1.0,
+            // -6 dBFS peak: the AD9363's TX gives two-tone IMD3 -66 dBc here,
+            // -50 dBc at -1 dBFS (measured on pluto2, api.md 8.7)
+            level_db: -6.0,
             mic_gain_db: 0.0,
             compress_db: 0.0,
             ssb_low_hz: 300.0,

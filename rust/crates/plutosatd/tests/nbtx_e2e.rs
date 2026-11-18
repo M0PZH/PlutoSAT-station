@@ -252,7 +252,7 @@ async fn tones_ssb_cw_come_back_and_dac_is_exclusive() {
     let st = up.until(2.0, |v| v["type"] == "nbtx.status" && v["state"] == "on_air").await.unwrap();
     assert_eq!(st["pa"], "on");
     assert_eq!(st["atten_db"], 20.0);
-    assert!((st["levels"]["out_peak_db"].as_f64().unwrap() - -1.0).abs() < 0.3, "{st}");
+    assert!((st["levels"]["out_peak_db"].as_f64().unwrap() - -6.0).abs() < 0.3, "{st}"); // the default level_db
     assert!(st["core"]["read"].as_u64().unwrap() > 48000, "{st}");
     // the mode cannot change on air
     let (c, _) = http(addr, "PUT", "/api/nbtx/config", Some(tok), Some(json!({"mode": "usb"}))).await;

@@ -1256,7 +1256,7 @@ freq_hz = 2400250000          # dial (uplink RF)
 mode = "usb"                  # usb | lsb | cw | ft8 | ft4 | tone | two_tone
 offset_hz = -1000000          # TX LO = freq_hz - offset_hz at arming (|offset| 10 kHz .. 4 MHz)
 atten_db = 40                 # on air
-level_db = -1                 # peak IQ level, dBFS
+level_db = -6                 # peak IQ level, dBFS (-6: AD9363 IMD3 about -66 dBc; -1: about -50 dBc)
 band_min_hz = 2400000000      # the signal must lie in this band (file only)
 band_max_hz = 2400500000
 idle_atten_db = 89.75         # armed / off / PA-gated pauses (file only)
@@ -2773,7 +2773,7 @@ has the same keys):
   "mode": "usb",            // usb | lsb | cw | ft8 | ft4 | tone | two_tone
   "offset_hz": -1000000,    // TX LO = freq_hz - offset_hz when armed; |offset| 10 kHz .. 4 MHz
   "atten_db": 40,           // AD9363 TX attenuation on air, 0 .. 89.75
-  "level_db": -1,           // peak IQ level, dBFS, -40 .. 0
+  "level_db": -6,           // peak IQ level, dBFS, -40 .. 0 (default -6, 1.13: was -1; 8.7)
   "mic_gain_db": 0,         // SSB: -30 .. 40
   "compress_db": 0,         // SSB: speech compression, 0 (off) .. 24
   "ssb_low_hz": 300, "ssb_high_hz": 2700,   // SSB audio band (low 100 .. 1000, high <= 3000, >= 500 Hz wide)
@@ -2868,9 +2868,9 @@ Server -> client: `nbtx.status` (5 Hz, latest only), `nbtx.state`,
   "type": "nbtx.status", "time": 1793785800.2, "available": true, "state": "on_air", "controller": 9, "reason": "on air: usb",
   "mode": "usb", "freq_hz": 2400250000, "rf_range_hz": [2400250300, 2400252700], "downlink_hz": 10489750000,
   "tx_lo_hz": 2401250000, "nco_hz": -1000000,
-  "atten_db": 40, "pa": "on", "level_db": -1,
+  "atten_db": 40, "pa": "on", "level_db": -6,
   "levels": {"mic_peak_db": -12.3,          // microphone x gain, dBFS (above 0: clipped; mic_clipping)
-             "out_peak_db": -1.0,           // IQ output peak
+             "out_peak_db": -6.0,           // IQ output peak
              "limiter_db": 0.0, "compressor_db": 6.2, "mic_clipping": false},
   "on_air_s": 12.4, "timeout_left_s": 587.6, "arm_expires_in_s": null, "heartbeat_age_s": 0.4,
   "core": {"rate": 48000, "queued_ms": 60.1, "written": 595200, "read": 592320, "underruns": 0, "short_writes": 0, "version": 65536},
@@ -3200,3 +3200,6 @@ from start to start).
   `owner`); `GET /api/stats` narrowband sessions gained `owner` (the
   background owner's name, null for a user's session) next to
   `background`.
+  Narrowband transmit's default `level_db` is now -6 dBFS (was -1): the
+  AD9363's TX two-tone IMD3 is about -66 dBc there against -50 dBc at
+  -1 dBFS (8.7). A config or a saved web setting with its own value keeps it.
