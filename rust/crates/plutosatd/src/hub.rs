@@ -48,6 +48,8 @@ pub enum Stream {
     Ft8,
     /// The beacon lock's status (`beacon.status`, once a second).
     Beacon,
+    /// The background recorder: its status and overs.
+    Recorder,
 }
 
 impl Stream {
@@ -67,6 +69,7 @@ impl Stream {
             Stream::TxAudio(n) => format!("tx{n}.audio"),
             Stream::Ft8 => "ft8".into(),
             Stream::Beacon => "beacon".into(),
+            Stream::Recorder => "recorder".into(),
         }
     }
 
@@ -88,6 +91,7 @@ impl Stream {
             "events" => return Some(Stream::Events),
             "ft8" => return Some(Stream::Ft8),
             "beacon" => return Some(Stream::Beacon),
+            "recorder" => return Some(Stream::Recorder),
             _ => {}
         }
         if let Some(rest) = s.strip_prefix("tx") {
@@ -413,7 +417,7 @@ mod tests {
 
     #[test]
     fn names() {
-        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::NbSpectrum, Stream::NbZoom, Stream::Radio, Stream::Events, Stream::TxStatus(0), Stream::TxVideo(0), Stream::TxAudio(0), Stream::Ft8] {
+        for s in [Stream::Status(1), Stream::Constellation(0), Stream::Video(0), Stream::Audio(1), Stream::Spectrum, Stream::NbSpectrum, Stream::NbZoom, Stream::Radio, Stream::Events, Stream::TxStatus(0), Stream::TxVideo(0), Stream::TxAudio(0), Stream::Ft8, Stream::Recorder] {
             assert_eq!(Stream::parse(&s.name()), Some(s));
         }
         assert_eq!(Stream::parse("rx2.video"), None);

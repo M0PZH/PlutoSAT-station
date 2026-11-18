@@ -314,6 +314,8 @@ pub struct App {
     pub nb: Nb,
     /// The background FT8 / FT4 decoder.
     pub ft8: crate::ft8d::Ft8d,
+    /// The background narrowband recorder.
+    pub recorder: crate::recorder::Recorder,
     /// The DATV transmit slot(s) (one).
     pub tx: Vec<TxSlot>,
     pub fake_tx: Option<FakeTxDevice>,
@@ -348,6 +350,7 @@ impl App {
         }
         let nb = Nb::with_beacon(cfg.nb.clone(), cfg.radio.clone(), hub.clone(), hw.nbiq, beacon);
         let ft8 = crate::ft8d::Ft8d::new(cfg.ft8.clone(), hub.clone(), nb.shared.clone());
+        let recorder = crate::recorder::Recorder::new(cfg.recorder.clone(), hub.clone(), nb.shared.clone());
         let dac = crate::dac::DacOwner::new();
         let txf = hw.tx.map(|f| crate::dac::guard_tx_factory(f, dac.clone()));
         let tx = vec![TxSlot::new(0, cfg.tx.clone(), cfg.radio.adc_rate_hz, hub.clone(), hw.radio.clone(), txf)];
@@ -374,6 +377,7 @@ impl App {
             sim_lnb: hw.sim_lnb,
             nb,
             ft8,
+            recorder,
             tx,
             fake_tx: hw.fake_tx,
             nbtx,
@@ -431,6 +435,7 @@ impl App {
             s.shutdown();
         }
         self.ft8.shutdown();
+        self.recorder.shutdown();
         self.nb.shutdown();
         self.spectrum.shutdown();
     }

@@ -20,6 +20,7 @@
 //! | [`dac`] | which transmit path holds the DAC (DATV or narrowband) |
 //! | [`ft8d`] | the background FT8 / FT4 decoder |
 //! | [`beacon`] | QO-100 beacon lock: the LNB's drift taken out of every receiver |
+//! | [`recorder`] | the background narrowband recorder (SSB, CW, RADE) |
 //! | [`radio`] | AD9363 settings |
 //! | [`api`], [`ws`] | HTTP routes and the `/ws` protocol |
 //! | [`tls`] | HTTPS (rustls): configured or self-signed certificate, HTTP redirect |
@@ -32,6 +33,7 @@ pub mod config;
 pub mod dac;
 pub mod fftsched;
 pub mod ft8d;
+pub mod recorder;
 pub mod hub;
 pub mod media;
 pub mod nb;

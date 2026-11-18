@@ -33,7 +33,7 @@ fn all_streams() -> Vec<String> {
             v.push(s.name());
         }
     }
-    v.extend(["spectrum", "nb.spectrum", "nb.zoom", "radio", "events", "ft8", "beacon"].map(String::from));
+    v.extend(["spectrum", "nb.spectrum", "nb.zoom", "radio", "events", "ft8", "beacon", "recorder"].map(String::from));
     for n in 0..crate::hub::TX_SLOTS {
         for s in [Stream::TxStatus(n), Stream::TxVideo(n), Stream::TxAudio(n)] {
             v.push(s.name());
@@ -256,6 +256,11 @@ fn initial(app: &App, c: &Client, s: Stream) {
             let mut v = app.nb.shared.beacon.status_now();
             v["type"] = "beacon.status".into();
             c.send_latest(s, text(v));
+        }
+        Stream::Recorder => {
+            let mut v = app.recorder.status_json();
+            v["type"] = "recorder.status".into();
+            c.send_control(text(v));
         }
         Stream::Radio => {
             let mut v = app.radio.state(&app.radio_cfg());

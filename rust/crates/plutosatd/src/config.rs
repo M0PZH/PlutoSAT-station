@@ -19,6 +19,7 @@ pub struct Config {
     pub spectrum: SpectrumCfg,
     pub nb: NbCfg,
     pub ft8: Ft8Cfg,
+    pub recorder: RecorderCfg,
     pub tx: TxCfg,
     pub nbtx: crate::nbtx::NbTxCfg,
     pub beacon: crate::beacon::BeaconCfg,
@@ -48,6 +49,8 @@ impl Config {
         c.spectrum.validate()?;
         c.nb.validate().map_err(|e| format!("nb: {e}"))?;
         c.ft8.validate().map_err(|e| format!("ft8: {e}"))?;
+        c.recorder = c.recorder.normalised();
+        c.recorder.validate().map_err(|e| format!("recorder: {e}"))?;
         c.tx.validate(c.radio.adc_rate_hz).map_err(|e| format!("tx: {e}"))?;
         c.nbtx.validate().map_err(|e| format!("nbtx: {e}"))?;
         c.beacon.validate().map_err(|e| format!("beacon: {e}"))?;
@@ -663,6 +666,211 @@ impl Ft8Cfg {
         } else {
             plutosat_ft8::Mode::Ft8
         }
+    }
+}
+
+/// The background narrowband recorder (`[recorder]`, `PUT /api/recorder`;
+/// api.md 6.6): the store and its channels.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RecorderCfg {
+    /// Directory of the recordings (one directory per over).
+    pub dir: String,
+    /// Storage limit, MB (10^6 bytes): the oldest overs are deleted first.
+    pub max_mb: f64,
+    /// Overs older than this are deleted, days (0 = no age limit).
+    pub retention_days: f64,
+    /// Nice value of the post-processing thread (RADE decoding; 0..19).
+    pub nice: i32,
+    /// Post-process (decode) new overs automatically.
+    pub decode: bool,
+    /// The recorder channels: each takes a narrowband channel of its own
+    /// while enabled.
+    pub channels: Vec<RecChannelCfg>,
+}
+
+impl Default for RecorderCfg {
+    fn default() -> Self {
+        RecorderCfg {
+            dir: "/var/lib/plutosat/recordings".into(),
+            max_mb: 2000.0,
+            retention_days: 30.0,
+            nice: 19,
+            decode: true,
+            channels: vec![RecChannelCfg::default()],
+        }
+    }
+}
+
+/// Recorder modes.
+pub const REC_MODES: [&str; 4] = ["rade", "usb", "lsb", "cw"];
+
+/// One recorder channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RecChannelCfg {
+    /// Name: 1..16 of a-z 0-9 - _ (unique).
+    pub id: String,
+    pub enabled: bool,
+    /// "rade" (FreeDV RADE V1 in USB: recorded while in sync), "usb",
+    /// "lsb", "cw" (recorded while the signal is above the noise floor).
+    pub mode: String,
+    /// Dial frequency (USB / LSB carrier, CW: the carrier heard at the
+    /// pitch), IF Hz (downlink = + radio.lnb_lo_hz).
+    pub freq_hz: f64,
+    /// Receive filter: SSB 2400 | 2700 | 3000, CW 200 | 500; 0 = the
+    /// mode's default (RADE 3000, SSB 2700, CW 500).
+    pub filter_hz: f64,
+    /// AGC preset of the channel ("fast", "medium", "slow", "off").
+    pub agc: String,
+    pub cw_pitch_hz: f64,
+    /// Audio kept from before the start of a signal, s (0 .. 3).
+    pub pre_roll_s: f64,
+    /// Audio kept after its end, s (0 .. 10).
+    pub post_roll_s: f64,
+    /// Power gate (SSB, CW): the signal must be this far above the noise
+    /// floor to open the gate, dB ...
+    pub open_db: f64,
+    /// ... and counts as present while this far above it.
+    pub close_db: f64,
+    /// ... and the gate closes after this long without it, s (CW: the
+    /// gaps between words).
+    pub hang_s: f64,
+    /// Overs with less signal than this are not kept, s.
+    pub min_s: f64,
+    /// Longer overs are split, s.
+    pub max_s: f64,
+}
+
+impl Default for RecChannelCfg {
+    fn default() -> Self {
+        RecChannelCfg {
+            id: "rade".into(),
+            enabled: false,
+            mode: "rade".into(),
+            freq_hz: 739.640e6,
+            filter_hz: 0.0,
+            agc: "slow".into(),
+            cw_pitch_hz: 700.0,
+            pre_roll_s: 2.0,
+            post_roll_s: 1.5,
+            open_db: 8.0,
+            close_db: 4.0,
+            hang_s: 0.0,
+            min_s: 1.0,
+            max_s: 600.0,
+        }
+    }
+}
+
+impl RecChannelCfg {
+    /// The filter in use (0: the mode's default).
+    pub fn filter(&self) -> f64 {
+        match (self.filter_hz, self.mode.as_str()) {
+            (f, _) if f > 0.0 => f,
+            (_, "rade") => 3000.0,
+            (_, m) => crate::nb::session::SessionCfg::default_filter(m),
+        }
+    }
+
+    /// The power gate's hang time in use (0: the mode's default, SSB 3 s, CW 5 s).
+    pub fn hang(&self) -> f64 {
+        match (self.hang_s, self.mode.as_str()) {
+            (h, _) if h > 0.0 => h,
+            (_, "cw") => 5.0,
+            _ => 3.0,
+        }
+    }
+
+    /// The demodulator settings of its channel.
+    pub fn session(&self) -> crate::nb::session::SessionCfg {
+        crate::nb::session::SessionCfg {
+            freq_hz: self.freq_hz,
+            mode: if self.mode == "rade" { "usb".into() } else { self.mode.clone() },
+            filter_hz: self.filter(),
+            agc: self.agc.clone(),
+            cw_pitch_hz: self.cw_pitch_hz,
+            name: format!("rec {}", self.id).chars().take(16).collect(),
+            ..Default::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let id_ok = (1..=16).contains(&self.id.len()) && self.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+        if !id_ok {
+            return Err(format!("id '{}' (1..16 of a-z 0-9 - _)", self.id));
+        }
+        if !REC_MODES.contains(&self.mode.as_str()) {
+            return Err(format!("{}: mode '{}' ({REC_MODES:?})", self.id, self.mode));
+        }
+        if !(1e6..=6e9).contains(&self.freq_hz) {
+            return Err(format!("{}: freq_hz {} outside 1 MHz .. 6 GHz", self.id, self.freq_hz));
+        }
+        let sm = if self.mode == "rade" { "usb" } else { self.mode.as_str() };
+        if self.filter_hz != 0.0 && !crate::nb::session::SessionCfg::filters(sm).contains(&self.filter_hz) {
+            return Err(format!("{}: filter_hz {} ({:?} or 0)", self.id, self.filter_hz, crate::nb::session::SessionCfg::filters(sm)));
+        }
+        if self.mode == "rade" && self.filter_hz != 0.0 && self.filter_hz < 2700.0 {
+            return Err(format!("{}: RADE needs filter_hz 2700 or 3000 (it occupies 750 .. 2250 Hz)", self.id));
+        }
+        if !crate::nb::session::AGC_PRESETS.contains(&self.agc.as_str()) {
+            return Err(format!("{}: agc '{}' (fast, medium, slow, off)", self.id, self.agc));
+        }
+        if !(300.0..=1200.0).contains(&self.cw_pitch_hz) {
+            return Err(format!("{}: cw_pitch_hz {} outside 300 .. 1200", self.id, self.cw_pitch_hz));
+        }
+        if !(0.0..=3.0).contains(&self.pre_roll_s) || !(0.0..=10.0).contains(&self.post_roll_s) {
+            return Err(format!("{}: pre_roll_s / post_roll_s {} / {} (0 .. 3 / 0 .. 10)", self.id, self.pre_roll_s, self.post_roll_s));
+        }
+        if !(1.0..=40.0).contains(&self.open_db) || !(0.0..=self.open_db).contains(&self.close_db) {
+            return Err(format!("{}: open_db / close_db {} / {} (1 .. 40, 0 .. open_db)", self.id, self.open_db, self.close_db));
+        }
+        if !(0.0..=60.0).contains(&self.hang_s) {
+            return Err(format!("{}: hang_s {} outside 0 .. 60", self.id, self.hang_s));
+        }
+        if !(0.0..=60.0).contains(&self.min_s) || !(10.0..=3600.0).contains(&self.max_s) {
+            return Err(format!("{}: min_s / max_s {} / {} (0 .. 60 / 10 .. 3600)", self.id, self.min_s, self.max_s));
+        }
+        Ok(())
+    }
+}
+
+impl RecorderCfg {
+    /// The same with mode / AGC names in lower case.
+    pub fn normalised(mut self) -> RecorderCfg {
+        for c in self.channels.iter_mut() {
+            c.mode = c.mode.to_ascii_lowercase();
+            c.agc = c.agc.to_ascii_lowercase();
+        }
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.dir.trim().is_empty() {
+            return Err("dir is empty".into());
+        }
+        if !(1.0..=1e7).contains(&self.max_mb) {
+            return Err(format!("max_mb {} outside 1 .. 10^7", self.max_mb));
+        }
+        if !(0.0..=36500.0).contains(&self.retention_days) {
+            return Err(format!("retention_days {} outside 0 .. 36500", self.retention_days));
+        }
+        if !(0..=19).contains(&self.nice) {
+            return Err(format!("nice {} outside 0..19", self.nice));
+        }
+        if self.channels.len() > 8 {
+            return Err(format!("{} channels (at most 8)", self.channels.len()));
+        }
+        for (i, c) in self.channels.iter().enumerate() {
+            c.validate()?;
+            if self.channels[..i].iter().any(|o| o.id == c.id) {
+                return Err(format!("channel id '{}' twice", c.id));
+            }
+            if c.mode == "rade" && !cfg!(feature = "rade") {
+                return Err(format!("{}: this plutosatd is built without RADE", c.id));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -725,6 +725,7 @@ dependencies = [
  "plutosat-dsp",
  "plutosat-ft8",
  "plutosat-hw",
+ "plutosat-rade",
  "plutosat-regs",
  "rcgen",
  "rustls",

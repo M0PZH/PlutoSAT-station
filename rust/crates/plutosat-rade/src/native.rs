@@ -464,4 +464,63 @@ mod tests {
         let (loss, _) = feature_loss(&sent, &feats);
         assert!(loss < 0.15, "loss {loss}");
     }
+
+    /// The EOO frame's soft bits, clean channel.
+    #[test]
+    fn eoo_bits_arrive() {
+        let s = speech();
+        let bits: Vec<f32> = (0..NEOO).map(|k| if (k * 7) % 5 < 2 { 1.0 } else { -1.0 }).collect();
+        let (iq, _) = encode_iq(&s[..16000 * 3], Some(&bits));
+        let mut audio: Vec<f32> = vec![0.0; 8000];
+        audio.extend(iq.iter().map(|v| v[0] * 0.5));
+        audio.extend(vec![0.0; 8000]);
+        let mut fe = FrontEnd::new();
+        let mut steps = Vec::new();
+        fe.push_real(&audio, &mut steps);
+        let eoo = steps.iter().filter_map(|s| s.frame.as_ref()).find_map(|f| f.eoo.clone()).expect("no EOO");
+        let ok = eoo.iter().zip(&bits).filter(|(a, b)| (**a > 0.0) == (**b > 0.0)).count();
+        assert_eq!(ok, NEOO, "{eoo:?}");
+    }
+}
+#[cfg(test)]
+mod backfill_tests {
+    use super::*;
+
+    /// The frames that went by while the receiver acquired are
+    /// re-demodulated back to the first one, whatever the lead-in (lead 2 s:
+    /// the receiver slips its timing at the first frame), and no further.
+    #[test]
+    fn backfill_reaches_the_start_of_the_over() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/rade_c/wav/brian_g8sez.wav");
+        let b = std::fs::read(p).unwrap();
+        let s: Vec<f32> = b[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        let (iq, _) = encode_iq(&s[..16000 * 3], None);
+        for lead in [0.5f64, 1.0, 2.0, 4.0] {
+            let start = (lead * 8000.0) as i64;
+            let mut audio: Vec<f32> = vec![0.0; start as usize];
+            let mut seed = 1u32;
+            for v in audio.iter_mut() {
+                seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                *v = ((seed >> 8) as f32 / 16777216.0 - 0.5) * 0.05;
+            }
+            audio.extend(iq.iter().map(|v| v[0] * 0.5));
+            let mut fe = FrontEnd::new();
+            let (mut first, mut done) = (false, false);
+            for c in audio.chunks(960) {
+                let mut steps = Vec::new();
+                fe.push_real(c, &mut steps);
+                for st in steps {
+                    first |= st.synced;
+                    if let (Some(f), true, false) = (st.frame, first, done) {
+                        let bf = fe.backfill(f.pos, 0, 24);
+                        let p0 = bf.first().map_or(f.pos, |b| b.pos);
+                        assert!((0..200).contains(&(p0 - start)), "lead {lead}: first frame at {p0}, over at {start}");
+                        assert!(bf.len() >= 3, "lead {lead}: {} frames re-demodulated", bf.len());
+                        done = true;
+                    }
+                }
+            }
+            assert!(done, "lead {lead}: no sync");
+        }
+    }
 }

@@ -13,6 +13,12 @@ path = "src/main.rs"
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["rade"]
+# The RADE mode of the recorder: needs the C sources
+# (crates/plutosat-rade/fetch-sources.sh) and clang.
+rade = ["plutosat-rade/native"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -20,6 +26,7 @@ libc = "0.2"
 plutosat-dsp = { path = "../plutosat-dsp" }
 plutosat-ft8 = { path = "../plutosat-ft8" }
 plutosat-hw = { path = "../plutosat-hw" }
+plutosat-rade = { path = "../plutosat-rade" }
 plutosat-regs = { path = "../plutosat-regs" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

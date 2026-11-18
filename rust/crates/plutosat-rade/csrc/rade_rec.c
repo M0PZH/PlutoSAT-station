@@ -292,23 +292,40 @@ int raderec_fe_backfill(raderec_fe *f, long long first_pos, long long floor_pos,
     uint32_t rand_state = rx->acq.rand_state;
     float dthresh = rx->acq.Dthresh;
     int n = 0;
+    /* The frame before the first one is Nmf earlier, or Nmf +- M when the
+       receiver slipped its timing by a symbol at that frame (rade_c moves
+       tmax by M and the input by Nmf +- M): the first step tries the three. */
+    static const int offs[3] = {0, RADE_M, -RADE_M};
+    long long base = first_pos;
+    float snr_max = -100.0f;
     for (int k = 1; k <= max; k++) {
-        long long a = first_pos - (long long)k * RADE_NMF;
-        long long b0 = a - tmax;                   /* buf[0] */
-        if (a - RADE_NCP < floor_pos || b0 < 0 || b0 < f->total - HIST || b0 + buf_size > f->total) break;
-        int h = (int)(b0 % HIST);
-        for (int i = 0; i < buf_size; i++) { buf[i] = f->hist[h]; if (++h == HIST) h = 0; }
-        int valid = 0, eoo = 0;
-        rade_acq_check_pilots(&rx->acq, buf, tmax, rx->fmax, &valid, &eoo);
-        if (!valid || eoo) break;
-        RADE_COMP rc[RADE_NMF + RADE_M + RADE_NCP];
-        RADE_COMP phase = rade_cone();
-        freq_correct(buf, tmax, rx->fmax, &phase, rc);
-        float s = 0.0f;
-        rade_ofdm_demod_frame(&rx->ofdm, &zz[n * RADEREC_NZ], rc, rx->time_offset, 0, rx->coarse_mag, &s);
-        pp[n] = a;
-        ss[n] = s;
-        n++;
+        int found = 0;
+        for (int o = 0; o < (k == 1 ? 3 : 1) && !found; o++) {
+            long long a = base + offs[o] - (long long)k * RADE_NMF;
+            long long b0 = a - tmax;                   /* buf[0] */
+            if (a - RADE_NCP < floor_pos || b0 < 0 || b0 < f->total - HIST || b0 + buf_size > f->total) continue;
+            int h = (int)(b0 % HIST);
+            for (int i = 0; i < buf_size; i++) { buf[i] = f->hist[h]; if (++h == HIST) h = 0; }
+            int valid = 0, eoo = 0;
+            rade_acq_check_pilots(&rx->acq, buf, tmax, rx->fmax, &valid, &eoo);
+            if (!valid || eoo) continue;
+            found = 1;
+            base += offs[o];
+            RADE_COMP rc[RADE_NMF + RADE_M + RADE_NCP];
+            RADE_COMP phase = rade_cone();
+            freq_correct(buf, tmax, rx->fmax, &phase, rc);
+            float s = 0.0f;
+            rade_ofdm_demod_frame(&rx->ofdm, &zz[n * RADEREC_NZ], rc, rx->time_offset, 0, rx->coarse_mag, &s);
+            /* the pilot check passes on the frame before the signal's first
+               too (its second pilot is the signal's first): stop at a frame
+               10 dB below the best one so far */
+            if (n > 0 && s < snr_max - 10.0f) { found = 0; break; }
+            if (s > snr_max) snr_max = s;
+            pp[n] = a;
+            ss[n] = s;
+            n++;
+        }
+        if (!found) break;
     }
     rx->acq.rand_state = rand_state;
     rx->acq.Dthresh = dthresh;
