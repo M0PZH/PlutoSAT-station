@@ -27,8 +27,8 @@ impl Rng {
     }
 }
 
-/// A synthetic H.265 + Opus encoder: `fps` at `video_bps` (key frames 5 x
-/// a P frame, every 2 s; the P frames' sizes vary, so that the stuffing of
+/// A synthetic H.265 + Opus encoder: `fps` at `video_bps` (key frames
+/// `key` x a P frame (5 by default), every 2 s; the P frames' sizes vary, so that the stuffing of
 /// the PES's last packets averages out as with a real encoder, but as a
 /// CBR encoder keeps its buffer: P frame k is (1 + u_k - u_k-1) x the
 /// nominal size, u uniform in +-0.5, so the sum over any run of frames is
@@ -41,6 +41,7 @@ struct Enc {
     video_bps: f64,
     opus_bps: f64,
     opus_ms: i64,
+    key: f64,
     frame: u64,
     aframe: u64,
     seq: (u32, u32),
@@ -50,7 +51,7 @@ impl Enc {
     /// Units captured up to `t_us` (capture clock = t, any client clock).
     fn due(&mut self, t_us: i64, out: &mut Vec<(i64, Vec<u8>)>) {
         let gop = (2.0 * self.fps) as u64;
-        let p = self.video_bps / 8.0 / self.fps * gop as f64 / (gop as f64 + 4.0);
+        let p = self.video_bps / 8.0 / self.fps * gop as f64 / (gop as f64 + self.key - 1.0);
         loop {
             let tv = (self.frame as f64 * 1e6 / self.fps) as i64;
             let ta = self.aframe as i64 * self.opus_ms * 1000;
@@ -61,7 +62,7 @@ impl Enc {
                 let key = self.frame.is_multiple_of(gop);
                 let u = (self.rng.next() % 1000) as f64 / 1000.0 - 0.5;
                 let jitter = 1.0 + u - std::mem::replace(&mut self.u, u);
-                let n = (if key { 5.0 * p } else { p * jitter }) as usize;
+                let n = (if key { self.key * p } else { p * jitter }) as usize;
                 let mut au = vec![0, 0, 0, 1, if key { 0x26 } else { 0x02 }, 0x01];
                 au.extend((0..n).map(|i| (i as u8) | 1));
                 out.push((tv, up_msg(KIND_UP_VIDEO, 2, self.seq.0, key, tv, (1e6 / self.fps) as u32, &au)));
@@ -90,6 +91,7 @@ struct Run {
     up: plutosatd::tx::uplink::UpStats,
     max_queue_ms: f64,
     delay_ms: f64,
+    plan: plutosatd::tx::plan::Plan,
 }
 
 /// `secs` of air time at `sym_rate`; the encoder at `overshoot` x the
@@ -103,14 +105,27 @@ fn cfg() -> TxConfig {
 }
 
 fn run_cfg(cfg: TxConfig, secs: f64, overshoot: f64, stall_ms: i64, check: impl FnOnce(&FakeTxDevice, &Run)) {
+    let up = uplink();
+    let (fake, r) = transmission(&cfg, secs, overshoot, stall_ms, 5.0, &up);
+    check(&fake, &r);
+}
+
+fn uplink() -> Mutex<Uplink> {
+    let up = Mutex::new(Uplink::new());
+    up.lock().unwrap().declare(StreamDecl { video: Some((Codec::H265, None)), audio: Some((Codec::Opus, 48000, 2, None)) });
+    up
+}
+
+/// One transmission (a new pipeline, as on going on air) over `up`, which
+/// keeps its key-frame measurement from earlier ones; the encoder's key
+/// frames are `key` P frames.
+fn transmission(cfg: &TxConfig, secs: f64, overshoot: f64, stall_ms: i64, key: f64, up: &Mutex<Uplink>) -> (FakeTxDevice, Run) {
     let t = Arc::new(AtomicI64::new(1_000_000));
     let fake = FakeTxDevice::with_clock(12e6, None, Clock::Virtual(t.clone()));
     fake.keep_frames(true);
     let mut hw = fake.open().unwrap();
-    let up = Mutex::new(Uplink::new());
-    up.lock().unwrap().declare(StreamDecl { video: Some((Codec::H265, None)), audio: Some((Codec::Opus, 48000, 2, None)) });
     let now = || t.load(Ordering::SeqCst);
-    let mut p = Pipeline::new(&cfg, 12e6, &up.lock().unwrap(), now(), Default::default()).unwrap();
+    let mut p = Pipeline::new(cfg, 12e6, &up.lock().unwrap(), now(), Default::default()).unwrap();
     hw.start(&p.setup, 12e6, false).unwrap();
     {
         let mut u = up.lock().unwrap();
@@ -118,7 +133,7 @@ fn run_cfg(cfg: TxConfig, secs: f64, overshoot: f64, stall_ms: i64, check: impl 
         u.audio_pes_us = (p.plan.audio_pes_ms * 1e3) as i64;
         u.set_timeline(Some(p.timeline()));
     }
-    let mut enc = Enc { rng: Rng(1234), u: 0.0, fps: p.plan.row.fps, video_bps: p.plan.video_bps * overshoot, opus_bps: p.plan.audio_bps, opus_ms: p.plan.opus_frame_ms as i64, frame: 0, aframe: 0, seq: (0, 0) };
+    let mut enc = Enc { rng: Rng(1234), u: 0.0, fps: p.plan.row.fps, video_bps: p.plan.video_bps * overshoot, opus_bps: p.plan.audio_bps, opus_ms: p.plan.opus_frame_ms as i64, key, frame: 0, aframe: 0, seq: (0, 0) };
     let mut rng = Rng(77);
     let t_end = now() + (secs * 1e6) as i64;
     let mut pend: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -137,7 +152,7 @@ fn run_cfg(cfg: TxConfig, secs: f64, overshoot: f64, stall_ms: i64, check: impl 
         for (_, m) in pend.drain(..) {
             up.lock().unwrap().push(&parse_up(&m).unwrap(), now());
         }
-        p.step(&mut hw, &up, now(), None).unwrap();
+        p.step(&mut hw, up, now(), None).unwrap();
         let q = up.lock().unwrap().backlog() as f64 * 8.0 / p.plan.capacity_bps * 1e3;
         max_q = max_q.max(q);
     }
@@ -152,8 +167,9 @@ fn run_cfg(cfg: TxConfig, secs: f64, overshoot: f64, stall_ms: i64, check: impl 
         up: up.lock().unwrap().stats,
         max_queue_ms: max_q,
         delay_ms: p.plan.delay_ms,
+        plan: p.plan.clone(),
     };
-    check(&fake, &r);
+    (fake, r)
 }
 
 #[test]
@@ -280,8 +296,80 @@ fn no_late_access_units_in_steady_state() {
             assert_eq!(r.up.video_dropped, 0, "{sr}");
         });
     }
-    run_cfg(TxConfig { sym_rate: 1e6, keyframe_frames: 0.0, ..cfg() }, 20.0, 1.0, 0, |_, r| {
+    run_cfg(TxConfig { sym_rate: 1e6, keyframe_mode: "manual".into(), keyframe_ms: 0.0, ..cfg() }, 20.0, 1.0, 0, |_, r| {
         eprintln!("1 MS/s without the key frame term: delay {:.0} ms, late {} ({} video)", r.delay_ms, r.stats.late_aus, r.stats.late_video);
         assert!(r.stats.late_video > 0, "{:?}", r.stats);
     });
+}
+
+/// Auto key-frame budget: an encoder whose key frames are 14 x and 4 x its
+/// other frames. The first transmission starts with a budget that does
+/// not fit (5 frames for the 14 x encoder: key frames late; 14 for the 4 x
+/// one: delay to spare); the uplink measures the encoder, and the next
+/// transmission (a new TS: the delay is fixed within one) uses the
+/// measurement: about ratio x 1.2 frames, and no late access units.
+#[test]
+fn auto_key_budget_follows_the_encoder() {
+    for (key, start) in [(14.0, 5.0), (4.0, 14.0)] {
+        let c = TxConfig { sym_rate: 1e6, keyframe_frames: start, ..cfg() };
+        let up = uplink();
+        let (_, r1) = transmission(&c, 20.0, 1.0, 0, key, &up);
+        let m = up.lock().unwrap().keys.measure().expect("a measurement");
+        let (_, r2) = transmission(&c, 20.0, 1.0, 0, key, &up);
+        eprintln!(
+            "encoder key frames {key} x: first {:?} {:.1} frames, delay {:.0} ms, late {} ({} video); measured ratio {:.2} at {:.1} fps ({} GOPs); \
+             next {:?} {:.1} frames, delay {:.0} ms, queue bound {:.0} ms, late {}, dropped {}",
+            r1.plan.key_budget.source(),
+            r1.plan.keyframe_frames,
+            r1.delay_ms,
+            r1.stats.late_aus,
+            r1.stats.late_video,
+            m.ratio,
+            m.fps,
+            m.samples,
+            r2.plan.key_budget.source(),
+            r2.plan.keyframe_frames,
+            r2.delay_ms,
+            r2.plan.queue_max_ms,
+            r2.stats.late_aus,
+            r2.up.video_dropped,
+        );
+        assert_eq!(r1.plan.key_budget.source(), "default");
+        assert_eq!(r1.plan.keyframe_frames, start);
+        if key > start {
+            assert!(r1.stats.late_video > 0, "the start budget is too small: {:?}", r1.stats);
+        }
+        assert!((m.ratio / key - 1.0).abs() < 0.15, "ratio {} for {key}", m.ratio);
+        assert!((m.fps - 25.0).abs() < 0.5, "{}", m.fps);
+        assert_eq!(r2.plan.key_budget.source(), "measured");
+        assert!((r2.plan.keyframe_frames / (key * 1.2) - 1.0).abs() < 0.15, "{}", r2.plan.keyframe_frames);
+        assert_eq!(r2.stats.late_aus, 0, "converged: no late access units");
+        assert_eq!(r2.up.video_dropped, 0);
+        if key < start {
+            assert!(r2.delay_ms < r1.delay_ms - 200.0, "smaller key frames, less delay: {} -> {}", r1.delay_ms, r2.delay_ms);
+        }
+    }
+}
+
+/// Manual key-frame budget: the delay holds exactly the configured air
+/// time (on top of the pipeline's own share), the plan reports it, and an
+/// encoder whose key frames fit it is never late.
+#[test]
+fn manual_key_budget_honours_the_ms_value() {
+    let man = |ms: f64| TxConfig { sym_rate: 1e6, keyframe_mode: "manual".into(), keyframe_ms: ms, ..cfg() };
+    let up = uplink();
+    let (_, a) = transmission(&man(300.0), 20.0, 1.0, 0, 5.0, &up);
+    let (_, b) = transmission(&man(900.0), 5.0, 1.0, 0, 5.0, &up);
+    eprintln!(
+        "manual 300 ms: {:.2} frames, delay {:.0} ms, late {}; 900 ms: delay {:.0} ms, queue bound {:.0} ms",
+        a.plan.keyframe_frames, a.delay_ms, a.stats.late_aus, b.delay_ms, b.plan.queue_max_ms
+    );
+    assert_eq!(a.plan.key_budget.source(), "manual");
+    assert_eq!(a.plan.keyframe_ms, 300.0);
+    assert!((b.delay_ms - a.delay_ms - 600.0).abs() < 1e-6, "{} {}", a.delay_ms, b.delay_ms);
+    // the measurement does not matter in manual mode
+    assert!(up.lock().unwrap().keys.measure().is_some());
+    assert_eq!(a.stats.late_aus, 0);
+    // the queue holds a key frame and the frames behind it
+    assert!(b.plan.queue_max_ms >= 1.25 * 900.0);
 }

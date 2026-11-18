@@ -6,7 +6,7 @@
 //! paced so that only a few frames wait for air.
 
 use super::driver::{TxHw, TxRegs};
-use super::plan::Plan;
+use super::plan::{KeyBudget, Plan};
 use super::uplink::{Timeline, Uplink};
 use crate::config::{TxCfg, TxConfig, TX_ATTEN_MAX};
 use crate::hub::{Hub, Stream, TX_STATUS_KEY};
@@ -107,6 +107,18 @@ impl TxShared {
         self.cfg.lock().unwrap().tx.clone()
     }
 
+    /// The key-frame budget the next transmission would start with (the
+    /// configuration and the uplink's measurement).
+    pub fn next_budget(&self, c: &TxConfig) -> KeyBudget {
+        let u = self.uplink.lock().unwrap();
+        KeyBudget::for_config(c, u.decl.video.as_ref().map(|v| v.0).or(u.keys.codec()), u.keys.measure())
+    }
+
+    /// The plan the next transmission would use.
+    pub fn next_plan(&self, c: &TxConfig) -> Result<Plan, String> {
+        Plan::build(c, self.fs, self.next_budget(c))
+    }
+
     /// The slot object of the API.
     pub fn json(&self) -> Value {
         let c = self.ctrl.lock().unwrap().clone();
@@ -117,6 +129,7 @@ impl TxShared {
             "limits": {"band_min_hz": self.cfg.lock().unwrap().band_min_hz, "band_max_hz": self.cfg.lock().unwrap().band_max_hz,
                        "atten_max_db": TX_ATTEN_MAX, "sym_rates": crate::config::TX_SYM_RATES},
             "plan": self.plan.lock().unwrap().clone(),
+            "power": super::power::power_json(&self.config(), self.fs, self.config().atten_db, self.config().carrier_only),
             "status": self.status.lock().unwrap().clone(),
         })
     }
@@ -235,7 +248,8 @@ impl TxSlot {
     /// to an armed / on-air slot (frequency, offset, attenuation live; the
     /// rest restarts the core and the muxer, staying on air).
     pub async fn configure(&self, cfg: TxConfig) -> Result<(), TxError> {
-        let plan = Plan::new(&cfg, self.shared.fs).map_err(|e| TxError::new(400, "invalid", e))?;
+        Plan::new(&cfg, self.shared.fs).map_err(|e| TxError::new(400, "invalid", e))?;
+        let plan = self.shared.next_plan(&cfg).map_err(|e| TxError::new(400, "invalid", e))?;
         self.shared.cfg.lock().unwrap().tx = cfg;
         *self.shared.plan.lock().unwrap() = plan.json();
         if !self.shared.available {
@@ -266,7 +280,31 @@ fn off_status(sh: &TxShared) -> Value {
     let c = sh.ctrl.lock().unwrap().clone();
     json!({"type": "tx.status", "slot": sh.slot, "time": round(unix_time(), 3), "available": sh.available,
            "state": sh.state().as_str(), "controller": c.controller, "reason": c.reason, "arm_expires_in_s": null,
-           "error": sh.error.lock().unwrap().clone()})
+           "error": sh.error.lock().unwrap().clone(), "keyframe": keyframe_status(sh, None), "power": null})
+}
+
+/// `tx.status.keyframe`: the budget in force (`in_force`: the running
+/// pipeline's plan; else the next transmission's), the one the next
+/// transmission would start with, and the uplink's measurement.
+fn keyframe_status(sh: &TxShared, in_force: Option<&Plan>) -> Value {
+    let c = sh.config();
+    let next = sh.next_plan(&c).ok();
+    let cur = in_force.or(next.as_ref());
+    let measured = sh.uplink.lock().unwrap().keys.json();
+    let f = |p: Option<&Plan>, k: &str| match p {
+        Some(p) if k == "frames" => json!(round(p.keyframe_frames, 2)),
+        Some(p) if k == "ms" => json!(round(p.keyframe_ms, 1)),
+        Some(p) => json!(p.key_budget.source()),
+        None => Value::Null,
+    };
+    json!({
+        "mode": c.keyframe_mode,
+        "source": f(cur, "source"), "frames": f(cur, "frames"), "ms": f(cur, "ms"),
+        "delay_ms": cur.map(|p| round(p.delay_ms, 1)), "queue_max_ms": cur.map(|p| round(p.queue_max_ms, 1)),
+        "next": {"source": f(next.as_ref(), "source"), "frames": f(next.as_ref(), "frames"), "ms": f(next.as_ref(), "ms"),
+                 "delay_ms": next.as_ref().map(|p| round(p.delay_ms, 1))},
+        "measured": measured,
+    })
 }
 
 fn thread_cpu_ns() -> u64 {
@@ -334,8 +372,12 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// A new transmission (a new TS): the key-frame budget is fixed here,
+    /// from the configuration and the uplink's measurement so far (it
+    /// sets the delay, DTS - capture, which must not change within a TS).
     pub fn new(cfg: &TxConfig, fs: f64, uplink: &Uplink, t0_us: i64, base: TxRegs) -> Result<Pipeline, String> {
-        let plan = Plan::new(cfg, fs)?;
+        let video = uplink.decl.video.as_ref().map(|v| v.0).or(uplink.keys.codec());
+        let plan = Plan::build(cfg, fs, KeyBudget::for_config(cfg, video, uplink.keys.measure()))?;
         let (params, setup) = tx_params(cfg, fs)?;
         let (vc, ac, ch) = uplink.codecs(codec(&cfg.video_codec), codec(&cfg.audio_codec));
         let cs = cfg.callsign.trim().to_string();
@@ -687,6 +729,7 @@ impl Thread {
                 "occupied_hz": crate::config::occupied_bw(plan.sym_rate, c.rolloff),
                 "band_min_hz": cfgall.band_min_hz, "band_max_hz": cfgall.band_max_hz,
                 "arm_timeout_s": cfgall.arm_timeout_s,
+                "power": super::power::power_json(&c, self.sh.fs, c.atten_db, c.carrier_only),
             },
         }))
     }
@@ -718,6 +761,7 @@ impl Thread {
             u.limit_bytes = (p.plan.capacity_bytes() * p.plan.queue_max_ms / 1e3).max(4096.0) as usize;
             u.audio_pes_us = (p.plan.audio_pes_ms * 1e3) as i64;
             u.set_timeline(Some(p.timeline()));
+            *self.sh.plan.lock().unwrap() = p.plan.json();
             r.pipe = Some(p);
             if r.preview.is_none() {
                 r.preview = Some(TsPath::new(self.sh.slot, self.hub.clone(), None, self.sh.media.clone()).with_epoch(self.sh.epoch.clone()).for_tx());
@@ -811,7 +855,7 @@ impl Thread {
                         && params.pilots == old.pilots
                         && params.rolloff == old.rolloff
                         && params.gold == old.gold
-                        && Plan::new(&c, self.sh.fs).is_ok_and(|n| n == p.plan)
+                        && Plan::build(&c, self.sh.fs, KeyBudget::for_config(&c, Some(p.codecs.0), p.plan.key_budget.measurement())).is_ok_and(|n| n == p.plan)
                         && c.callsign == self.cfg_callsign(p)
                 }) && self.run.as_ref().is_some_and(|r| r.carrier_only == c.carrier_only);
                 let rf = self.rf(&c, c.atten_db);
@@ -943,6 +987,14 @@ impl Thread {
             self.update_rates(regs.data_frames);
             self.on_air_status(st, &regs, pipe_stats)
         };
+        // the slot's plan: the running pipeline's, else the next
+        // transmission's (it follows the uplink's key-frame measurement)
+        if self.run.as_ref().and_then(|r| r.pipe.as_ref()).is_none() {
+            let c = self.sh.config();
+            if let Ok(p) = self.sh.next_plan(&c) {
+                *self.sh.plan.lock().unwrap() = p.json();
+            }
+        }
         let s = v.to_string();
         *self.sh.status.lock().unwrap() = v;
         let m = Message::Text(s.into());
@@ -955,9 +1007,10 @@ impl Thread {
     fn on_air_status(&self, st: TxState, regs: &TxRegs, ps: Option<PipeStats>) -> Value {
         let c = self.sh.config();
         let ctl = self.sh.ctrl.lock().unwrap().clone();
-        let plan = Plan::new(&c, self.sh.fs).ok();
         let r = self.run.as_ref();
         let p = r.and_then(|r| r.pipe.as_ref());
+        // the plan in force (on air), else the next transmission's
+        let plan = p.map(|p| p.plan.clone()).or_else(|| self.sh.next_plan(&c).ok());
         let in_flight = p.map(|p| p.in_flight(regs)).unwrap_or(0);
         let u = self.sh.uplink.lock().unwrap();
         let us = u.stats;
@@ -981,6 +1034,8 @@ impl Thread {
             _ => None,
         };
         let radio = self.radio.tx_state();
+        let atten = if st == TxState::OnAir { c.atten_db } else { self.idle_atten() };
+        let carrier = r.is_some_and(|r| r.carrier_only) && st == TxState::OnAir;
         json!({
             "type": "tx.status", "slot": self.sh.slot, "time": round(unix_time(), 3), "available": true,
             "state": st.as_str(), "controller": ctl.controller, "reason": ctl.reason,
@@ -989,7 +1044,8 @@ impl Thread {
             "sym_rate": plan.as_ref().map(|p| round(p.sym_rate, 3)), "sym_rate_config": c.sym_rate,
             "sps": {"total": sps, "rrc": rrc, "cic": cic, "text": format!("{rrc} x {cic}")},
             "modcod": c.modcod().name(), "pilots": c.pilots, "rolloff": c.rolloff, "gold": c.gold,
-            "atten_db": if st == TxState::OnAir { c.atten_db } else { self.idle_atten() },
+            "atten_db": atten,
+            "power": super::power::power_json(&c, self.sh.fs, atten, carrier),
             "loopback": radio.get("loopback").cloned().unwrap_or(Value::Null),
             "radio": radio,
             "on_air_s": on_air_s.map(|s| round(s, 1)),
@@ -1020,6 +1076,7 @@ impl Thread {
                 "video_aus": ps.video_aus, "audio_pes": ps.audio_pes, "late_aus": ps.late_aus, "late_video": ps.late_video,
                 "codecs": p.map(|p| json!({"video": crate::media::codec_name(p.codecs.0), "audio": crate::media::codec_name(p.codecs.1)})),
             },
+            "keyframe": keyframe_status(&self.sh, p.map(|p| &p.plan)),
             "uplink": us,
             "latency": {
                 "queue_wait_ms": mean(ps.queue_wait_us_sum, ps.queue_waits),

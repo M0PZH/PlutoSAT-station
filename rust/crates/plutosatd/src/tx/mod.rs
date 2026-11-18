@@ -6,5 +6,6 @@
 pub mod driver;
 pub mod fake;
 pub mod plan;
+pub mod power;
 pub mod slot;
 pub mod uplink;

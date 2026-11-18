@@ -6,7 +6,7 @@
 use crate::config::{tx_sym_rate, TxConfig};
 use crate::util::round;
 use plutosat_dsp::modcod::{plframe_symbols, ts_bitrate, Modcod, DUMMY_PLFRAME_SYMBOLS};
-use plutosat_dsp::mpegts::psi_period;
+use plutosat_dsp::mpegts::{psi_period, Codec};
 use plutosat_dsp::TS_LEN;
 use serde_json::{json, Value};
 
@@ -20,13 +20,26 @@ const PSI_SHARE: f64 = 0.05;
 /// interval (3.2: 2 s), seconds.
 const PAT_PMT_MAX_S: f64 = 0.5;
 const SDT_MAX_S: f64 = 2.0;
-/// The default of `keyframe_frames`: the key frame, in average frames at
-/// the target rate, that the delay covers. Browsers' hardware realtime
-/// H.264 / H.265 encoders make key frames of about 8-20 average frames
-/// (software AV1 and the test encoder 3.5-4.6); with fewer, every frame for
-/// a few hundred ms after a key frame leaves the muxer late (standard
-/// receivers stutter) and the mux queue runs near its bound.
+/// The key-frame budget before a measurement (auto mode), H.264 / H.265:
+/// the key frame, in average frames at the target rate, that the delay
+/// covers. Browsers' hardware realtime H.264 / H.265 encoders make key
+/// frames of about 8-20 average frames (software AV1 and the test encoder
+/// 3.5-4.6); with fewer, every frame for a few hundred ms after a key frame
+/// leaves the muxer late (standard receivers stutter) and the mux queue
+/// runs near its bound.
 pub const KEYFRAME_FRAMES: f64 = 14.0;
+/// The same for AV1 (software encoders: 3.5-4.6 average frames).
+pub const KEYFRAME_FRAMES_AV1: f64 = 5.0;
+/// The default of `keyframe_ms` (manual mode).
+pub const KEYFRAME_MS: f64 = 500.0;
+/// Auto mode: the measured key / other frame ratio times this margin ...
+pub const KEY_MARGIN: f64 = 1.2;
+/// ... within these bounds (average frames at the target rate).
+pub const KEY_FRAMES_MIN: f64 = 3.0;
+pub const KEY_FRAMES_MAX: f64 = 40.0;
+/// The mux queue bound is at least this many key-frame budgets (a key
+/// frame and the frames behind it fit).
+pub const QUEUE_KEY_FACTOR: f64 = 1.25;
 /// The default of `queue_max_ms` (the mux queue bound, channel time).
 pub const QUEUE_MAX_MS: f64 = 800.0;
 /// PES header with a PTS (bytes) and the average stuffing of the last TS
@@ -105,6 +118,70 @@ pub fn opus_frame_ms(capacity_bps: f64) -> f64 {
     }
 }
 
+/// A measurement of the uplink's key frames (auto mode): the largest
+/// recent key frame / mean other frame ratio, and the frame rate the
+/// encoder ran at then.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyMeasure {
+    pub ratio: f64,
+    pub fps: f64,
+    /// Key frames (GOPs) in the window.
+    pub samples: u32,
+}
+
+/// The key-frame budget a plan is made with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeyBudget {
+    /// auto, before a measurement: average frames at the target rate.
+    Default(f64),
+    /// auto: from the measurement.
+    Measured(KeyMeasure),
+    /// manual: ms of air time.
+    Manual(f64),
+}
+
+impl KeyBudget {
+    /// The budget of a configuration: manual, or auto with the measurement
+    /// if there is one (`video`: the codec actually declared).
+    pub fn for_config(c: &TxConfig, video: Option<Codec>, m: Option<KeyMeasure>) -> KeyBudget {
+        if c.keyframe_mode == "manual" {
+            return KeyBudget::Manual(c.keyframe_ms);
+        }
+        if let Some(m) = m.filter(|m| m.ratio > 0.0 && m.fps > 0.0) {
+            return KeyBudget::Measured(m);
+        }
+        if c.keyframe_frames > 0.0 {
+            return KeyBudget::Default(c.keyframe_frames);
+        }
+        let av1 = match video {
+            Some(v) => v == Codec::Av1,
+            None => c.video_codec == "av1",
+        };
+        KeyBudget::Default(if av1 { KEYFRAME_FRAMES_AV1 } else { KEYFRAME_FRAMES })
+    }
+
+    pub fn source(&self) -> &'static str {
+        match self {
+            KeyBudget::Default(_) => "default",
+            KeyBudget::Measured(_) => "measured",
+            KeyBudget::Manual(_) => "manual",
+        }
+    }
+
+    pub fn measurement(&self) -> Option<KeyMeasure> {
+        match self {
+            KeyBudget::Measured(m) => Some(*m),
+            _ => None,
+        }
+    }
+
+    /// Average frames at the target rate (`fps`) for a measurement.
+    pub fn measured_frames(m: &KeyMeasure, fps: f64) -> f64 {
+        let f = m.fps.clamp(fps / 8.0, fps * 4.0);
+        (m.ratio * KEY_MARGIN * fps / f).clamp(KEY_FRAMES_MIN, KEY_FRAMES_MAX)
+    }
+}
+
 /// Everything derived from a configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -125,12 +202,16 @@ pub struct Plan {
     pub max_queued: u32,
     /// Audio frames are gathered into PES of about this duration.
     pub audio_pes_ms: f64,
-    /// The air time of a key frame of `keyframe_frames` average frames
-    /// at the video encoder's target, in the channel left for video.
+    /// The key-frame budget: the air time of a key frame of
+    /// `keyframe_frames` average frames at the video encoder's target, in
+    /// the channel left for video.
     pub keyframe_ms: f64,
+    pub keyframe_frames: f64,
+    pub key_budget: KeyBudget,
     /// The decoder delay in force (DTS = capture + delay).
     pub delay_ms: f64,
-    /// The mux queue bound in force: `queue_max_ms` + 2 frames.
+    /// The mux queue bound in force: the larger of `queue_max_ms` and 1.25
+    /// key-frame budgets, + 2 frames.
     pub queue_max_ms: f64,
     pub audio_bps: f64,
     pub audio_codec: String,
@@ -146,7 +227,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The plan with the configuration's budget before a measurement.
     pub fn new(c: &TxConfig, fs: f64) -> Result<Plan, String> {
+        Plan::build(c, fs, KeyBudget::for_config(c, None, None))
+    }
+
+    pub fn build(c: &TxConfig, fs: f64, kb: KeyBudget) -> Result<Plan, String> {
         let (sps, sr) = tx_sym_rate(c.sym_rate, fs)?;
         let m = c.modcod();
         let cap = capacity(m, c.pilots, sr);
@@ -203,7 +289,16 @@ impl Plan {
         let ahead_ms = ((max_queued as f64 + 1.0) * frame_s + frame_s * cap / media_ch) * 1e3 + 50.0;
         let pes_bits = audio_ts_bps * pes_s;
         let audio_ms = audio_pes_ms + pes_bits / media_ch * 1e3;
-        let keyframe_ms = c.keyframe_frames * video_bps / row.fps / video_ch * 1e3;
+        // one average frame at the target, in the video share
+        let avg_frame_ms = video_bps / row.fps / video_ch * 1e3;
+        let (keyframe_frames, keyframe_ms) = match kb {
+            KeyBudget::Default(f) => (f, f * avg_frame_ms),
+            KeyBudget::Measured(m) => {
+                let f = KeyBudget::measured_frames(&m, row.fps);
+                (f, f * avg_frame_ms)
+            }
+            KeyBudget::Manual(ms) => (if avg_frame_ms > 0.0 { ms / avg_frame_ms } else { 0.0 }, ms),
+        };
         let delay_ms = c.mux_delay_ms.max(ahead_ms + audio_ms.max(keyframe_ms));
         Ok(Plan {
             sym_rate: sr,
@@ -220,10 +315,12 @@ impl Plan {
             max_queued,
             audio_pes_ms,
             keyframe_ms,
+            keyframe_frames,
+            key_budget: kb,
             delay_ms,
             // the muxer takes data a frame at a time: the queue swings by a
             // frame and the muxer holds one; the bound is on top of that
-            queue_max_ms: c.queue_max_ms + 2.0 * frame_s * 1e3,
+            queue_max_ms: c.queue_max_ms.max(QUEUE_KEY_FACTOR * keyframe_ms) + 2.0 * frame_s * 1e3,
             audio_bps,
             audio_codec: c.audio_codec.clone(),
             psi_bps,
@@ -234,6 +331,17 @@ impl Plan {
             video_bps,
             row,
             opus_frame_ms: opus_ms,
+        })
+    }
+
+    /// The key-frame budget (`mux.keyframe`, 7.4).
+    pub fn keyframe_json(&self) -> Value {
+        let m = self.key_budget.measurement();
+        json!({
+            "mode": if matches!(self.key_budget, KeyBudget::Manual(_)) { "manual" } else { "auto" },
+            "source": self.key_budget.source(),
+            "frames": round(self.keyframe_frames, 2), "ms": round(self.keyframe_ms, 1),
+            "ratio": m.map(|m| round(m.ratio, 2)), "fps": m.map(|m| round(m.fps, 2)), "samples": m.map(|m| m.samples),
         })
     }
 
@@ -263,7 +371,8 @@ impl Plan {
                 "psi_interval_ms": round(self.psi_interval_ms, 1), "sdt_interval_ms": round(self.sdt_interval_ms, 1),
                 "pcr_interval_ms": round(self.pcr_interval_ms, 1),
                 "audio_pes_ms": round(self.audio_pes_ms, 1), "keyframe_ms": round(self.keyframe_ms, 1), "delay_ms": round(self.delay_ms, 1),
-                "queue_max_ms": self.queue_max_ms, "max_queued_frames": self.max_queued,
+                "queue_max_ms": round(self.queue_max_ms, 1), "max_queued_frames": self.max_queued,
+                "keyframe": self.keyframe_json(),
             },
             "recommended": {
                 "width": self.row.width, "height": self.row.height, "fps": self.row.fps,
@@ -333,7 +442,7 @@ mod tests {
         // 4 frames ahead + the wait (16.2 ms each) + a frame of PES + 50 ms + the key frame
         assert!((p.delay_ms - 663.8).abs() < 0.5, "{}", p.delay_ms);
         // without the key frame term: the audio PES (~190 ms), under mux_delay_ms
-        let p0 = Plan::new(&TxConfig { keyframe_frames: 0.0, ..c.clone() }, fs).unwrap();
+        let p0 = Plan::new(&TxConfig { keyframe_mode: "manual".into(), keyframe_ms: 0.0, ..c.clone() }, fs).unwrap();
         assert_eq!(p0.delay_ms, 200.0, "the configured floor");
         c.sym_rate = 33000.0;
         let p = Plan::new(&c, fs).unwrap();
@@ -355,5 +464,38 @@ mod tests {
             assert!(p.video_bps + p.audio_bps < p.capacity_bps);
         }
         assert_eq!(table_json(&TxConfig::default(), fs).as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn key_budget() {
+        let fs = 12e6;
+        let c = TxConfig { sym_rate: 1e6, ..Default::default() };
+        // auto before a measurement: by codec, or keyframe_frames
+        assert_eq!(KeyBudget::for_config(&c, None, None), KeyBudget::Default(14.0));
+        assert_eq!(KeyBudget::for_config(&c, Some(Codec::Av1), None), KeyBudget::Default(5.0));
+        assert_eq!(KeyBudget::for_config(&TxConfig { video_codec: "av1".into(), ..c.clone() }, None, None), KeyBudget::Default(5.0));
+        assert_eq!(KeyBudget::for_config(&TxConfig { keyframe_frames: 9.0, ..c.clone() }, Some(Codec::Av1), None), KeyBudget::Default(9.0));
+        // measured: ratio x 1.2, scaled to the plan's frame rate, within 3 .. 40
+        let m = KeyMeasure { ratio: 10.0, fps: 25.0, samples: 4 };
+        let p = Plan::build(&c, fs, KeyBudget::for_config(&c, None, Some(m))).unwrap();
+        assert_eq!(p.key_budget.source(), "measured");
+        assert!((p.keyframe_frames - 12.0).abs() < 1e-9);
+        let d = Plan::build(&c, fs, KeyBudget::Default(12.0)).unwrap();
+        assert!((p.keyframe_ms - d.keyframe_ms).abs() < 1e-9 && p.delay_ms == d.delay_ms);
+        // an encoder at half the frame rate: twice the frames' worth
+        let half = KeyMeasure { fps: 12.5, ..m };
+        assert!((KeyBudget::measured_frames(&half, 25.0) - 24.0).abs() < 1e-9);
+        assert_eq!(KeyBudget::measured_frames(&KeyMeasure { ratio: 1.0, ..m }, 25.0), KEY_FRAMES_MIN);
+        assert_eq!(KeyBudget::measured_frames(&KeyMeasure { ratio: 100.0, ..m }, 25.0), KEY_FRAMES_MAX);
+        // manual: the ms as given; a measurement does not matter
+        let man = TxConfig { keyframe_mode: "manual".into(), keyframe_ms: 750.0, ..c.clone() };
+        let p = Plan::build(&man, fs, KeyBudget::for_config(&man, None, Some(m))).unwrap();
+        assert_eq!(p.keyframe_ms, 750.0);
+        assert_eq!(p.key_budget, KeyBudget::Manual(750.0));
+        // the queue bound holds 1.25 budgets (+ 2 frames)
+        assert!((p.queue_max_ms - (937.5 + 2.0 * p.frame_s * 1e3)).abs() < 1e-9, "{}", p.queue_max_ms);
+        let v = p.json();
+        assert_eq!(v["mux"]["keyframe"]["mode"], "manual");
+        assert_eq!(v["mux"]["keyframe"]["ms"], 750.0);
     }
 }

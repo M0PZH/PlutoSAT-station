@@ -718,9 +718,16 @@ pub struct TxConfig {
     /// Decoder delay: DTS = capture time + delay (raised to what the frame
     /// duration needs at low rates).
     pub mux_delay_ms: f64,
-    /// The key frame the delay covers, in average frames at the target
-    /// video rate (its air time is added to the delay; 0: not covered).
+    /// How the key-frame budget (the air time of the largest access unit
+    /// the delay covers) is chosen: "auto" (measured from the uplink's key
+    /// and other frames, applied when a transmission starts) or "manual"
+    /// (`keyframe_ms`). api.md 7.4.
+    pub keyframe_mode: String,
+    /// auto: the budget before the first measurement, in average frames at
+    /// the target video rate (0: by codec, 14 for H.264 / H.265, 5 for AV1).
     pub keyframe_frames: f64,
+    /// manual: the key-frame budget, ms of air time (0: not covered).
+    pub keyframe_ms: f64,
     /// Bound of the mux queue (in channel time) beyond which video is
     /// dropped up to the next key frame.
     pub queue_max_ms: f64,
@@ -732,6 +739,66 @@ pub struct TxConfig {
     pub timeout_s: f64,
     /// TX stops when the controlling client sent no heartbeat for this long.
     pub heartbeat_s: f64,
+    /// Output power calibration (none: the status shows the level relative
+    /// to full scale only, no dBm). api.md 7.8.
+    pub power_cal: Option<PowerCal>,
+}
+
+/// The TX output power calibration: the output (dBm, at the point where it
+/// was measured) of a 0 dBFS signal at 0 dB attenuation. The estimate is
+/// that + the core's digital level (dBFS) - the attenuation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct PowerCal {
+    /// One value for every frequency.
+    pub dbm_0dbfs: Option<f64>,
+    /// Or per frequency: [[freq_hz, dbm_0dbfs], ...], ascending, linear
+    /// interpolation, the end values beyond (takes precedence).
+    pub points: Vec<[f64; 2]>,
+    /// Where and how it was measured (shown with the estimate).
+    pub note: String,
+}
+
+impl PowerCal {
+    /// dBm of a 0 dBFS signal at 0 dB attenuation at `freq_hz`.
+    pub fn dbm_0dbfs_at(&self, freq_hz: f64) -> Option<f64> {
+        let p = &self.points;
+        if p.is_empty() {
+            return self.dbm_0dbfs;
+        }
+        if freq_hz <= p[0][0] {
+            return Some(p[0][1]);
+        }
+        for w in p.windows(2) {
+            if freq_hz <= w[1][0] {
+                let t = (freq_hz - w[0][0]) / (w[1][0] - w[0][0]);
+                return Some(w[0][1] + t * (w[1][1] - w[0][1]));
+            }
+        }
+        Some(p[p.len() - 1][1])
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = |v: f64| v.is_finite() && (-60.0..=70.0).contains(&v);
+        if self.dbm_0dbfs.is_none() && self.points.is_empty() {
+            return Err("power_cal: dbm_0dbfs or points".into());
+        }
+        if self.dbm_0dbfs.is_some_and(|v| !ok(v)) {
+            return Err(format!("power_cal.dbm_0dbfs {} outside -60 .. 70", self.dbm_0dbfs.unwrap()));
+        }
+        for (i, q) in self.points.iter().enumerate() {
+            if !(q[0].is_finite() && (70e6..=6e9).contains(&q[0]) && ok(q[1])) {
+                return Err(format!("power_cal.points[{i}] {q:?}: [70e6 .. 6e9 Hz, -60 .. 70 dBm]"));
+            }
+            if i > 0 && q[0] <= self.points[i - 1][0] {
+                return Err("power_cal.points: frequencies must ascend".into());
+            }
+        }
+        if self.note.len() > 200 {
+            return Err("power_cal.note: at most 200 characters".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for TxConfig {
@@ -751,12 +818,15 @@ impl Default for TxConfig {
             audio_codec: "opus".into(),
             audio_bps: 0.0,
             mux_delay_ms: 200.0,
-            keyframe_frames: crate::tx::plan::KEYFRAME_FRAMES,
+            keyframe_mode: "auto".into(),
+            keyframe_frames: 0.0,
+            keyframe_ms: crate::tx::plan::KEYFRAME_MS,
             queue_max_ms: crate::tx::plan::QUEUE_MAX_MS,
             inflight_ms: 50.0,
             rate_margin: 0.05,
             timeout_s: 900.0,
             heartbeat_s: 3.0,
+            power_cal: None,
         }
     }
 }
@@ -827,6 +897,7 @@ impl TxConfig {
         for (name, v, lo, hi) in [
             ("mux_delay_ms", self.mux_delay_ms, 50.0, 10000.0),
             ("keyframe_frames", self.keyframe_frames, 0.0, 30.0),
+            ("keyframe_ms", self.keyframe_ms, 0.0, 5000.0),
             ("queue_max_ms", self.queue_max_ms, 50.0, 5000.0),
             ("inflight_ms", self.inflight_ms, 10.0, 1000.0),
             ("rate_margin", self.rate_margin, 0.0, 0.5),
@@ -836,6 +907,12 @@ impl TxConfig {
             if !(lo..=hi).contains(&v) {
                 return Err(format!("{name} {v} outside {lo} .. {hi}"));
             }
+        }
+        if !["auto", "manual"].contains(&self.keyframe_mode.as_str()) {
+            return Err(format!("keyframe_mode '{}' (auto, manual)", self.keyframe_mode));
+        }
+        if let Some(p) = &self.power_cal {
+            p.validate()?;
         }
         Ok(())
     }
@@ -1042,6 +1119,10 @@ mod tests {
         assert!(sym_rate_min(12e6) < 33333.0);
     }
 
+    fn t_with_cal() -> TxConfig {
+        TxConfig { power_cal: Some(PowerCal { dbm_0dbfs: Some(5.0), ..Default::default() }), ..Default::default() }
+    }
+
     #[test]
     fn tx_rates_and_validation() {
         for (sr, sps) in [(33000.0, 364), (66000.0, 182), (125e3, 96), (250e3, 48), (333000.0, 36), (500e3, 24), (1e6, 12), (1.5e6, 8), (2e6, 6)] {
@@ -1069,6 +1150,17 @@ mod tests {
         assert!(t.validate(12e6, c.band()).is_err());
         assert!(Config::parse("[tx]\nsym_rate = 66000\ncallsign = \"M0XYZ\"\n").is_ok());
         assert!(Config::parse("[tx]\natten_db = 100\n").is_err());
+        // key-frame budget modes, the power calibration (a sub-table of [tx])
+        let c = Config::parse("[tx]\nkeyframe_mode = \"manual\"\nkeyframe_ms = 400\n[tx.power_cal]\npoints = [[2400e6, 7.5], [2410e6, 7.0]]\nnote = \"SMA\"\n").unwrap();
+        assert_eq!((c.tx.tx.keyframe_mode.as_str(), c.tx.tx.keyframe_ms), ("manual", 400.0));
+        assert_eq!(c.tx.tx.power_cal.as_ref().unwrap().dbm_0dbfs_at(2405e6), Some(7.25));
+        assert!(Config::parse("[tx]\nkeyframe_mode = \"fixed\"\n").is_err());
+        assert!(Config::parse("[tx.power_cal]\nnote = \"x\"\n").is_err(), "a calibration needs a value");
+        assert!(Config::parse("[tx]\n").unwrap().tx.tx.power_cal.is_none());
+        let t = patched(&TxConfig::default(), &serde_json::json!({"power_cal": {"dbm_0dbfs": 6.0}})).unwrap();
+        assert_eq!(t.power_cal.unwrap().dbm_0dbfs, Some(6.0));
+        let t = patched(&t_with_cal(), &serde_json::json!({"power_cal": null})).unwrap();
+        assert!(t.power_cal.is_none(), "null removes the calibration");
     }
 
     #[test]

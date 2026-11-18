@@ -9,7 +9,7 @@ pub const VERSION: u8 = 1;
 /// TS PSI limits, effective FFT length in `nb.config`; 5 = RX false-lock
 /// watchdog; 6 = two DATV receive slots (RX core 2.0), `rx_core`,
 /// `rx.status` `llrq`.
-pub const PROTOCOL_MINOR: u32 = 8;
+pub const PROTOCOL_MINOR: u32 = 9;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

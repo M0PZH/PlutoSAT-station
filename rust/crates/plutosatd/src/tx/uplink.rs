@@ -376,6 +376,87 @@ pub struct UpStats {
     pub seq_gaps: u64,
 }
 
+/// Key frames (GOPs) the auto key-frame budget looks back over.
+pub const KEY_WINDOW: usize = 4;
+/// A GOP counts with at least this many other frames (a key frame forced
+/// right after another one says little about the ratio).
+const KEY_MIN_DELTAS: u32 = 5;
+
+/// The sizes of the uplink's key frames against the frames between them
+/// (api.md 7.4, the auto key-frame budget). Counted for every video access
+/// unit from the controller, also while armed and when the queue drops it:
+/// it measures the encoder, not the channel.
+#[derive(Debug, Clone, Default)]
+pub struct KeyStats {
+    codec: Option<Codec>,
+    /// The last key frame: capture time (client clock), bytes.
+    last_key: Option<(i64, usize)>,
+    deltas: u32,
+    delta_bytes: u64,
+    /// (ratio, fps) of the last [`KEY_WINDOW`] GOPs.
+    samples: VecDeque<(f64, f64)>,
+    pub key_frames: u64,
+    pub last_key_bytes: usize,
+    /// Mean size of the other frames of the last GOP (running while none
+    /// is complete).
+    pub delta_mean_bytes: f64,
+}
+
+impl KeyStats {
+    /// One video access unit as the encoder made it.
+    pub fn note(&mut self, codec: Option<Codec>, key: bool, bytes: usize, capture_us: i64) {
+        if codec != self.codec {
+            *self = KeyStats { codec, ..Default::default() };
+        }
+        if !key {
+            self.deltas += 1;
+            self.delta_bytes += bytes as u64;
+            if self.samples.is_empty() {
+                self.delta_mean_bytes = self.delta_bytes as f64 / self.deltas as f64;
+            }
+            return;
+        }
+        self.key_frames += 1;
+        self.last_key_bytes = bytes;
+        if let Some((t0, _)) = self.last_key {
+            let dt = (capture_us - t0) as f64 / 1e6;
+            if self.deltas >= KEY_MIN_DELTAS && dt > 0.0 && dt < 60.0 && self.delta_bytes > 0 {
+                let mean = self.delta_bytes as f64 / self.deltas as f64;
+                self.delta_mean_bytes = mean;
+                // this key frame against the frames before it (the
+                // encoder's steady state)
+                self.samples.push_back((bytes as f64 / mean, (self.deltas + 1) as f64 / dt));
+                while self.samples.len() > KEY_WINDOW {
+                    self.samples.pop_front();
+                }
+            }
+        }
+        self.last_key = Some((capture_us, bytes));
+        self.deltas = 0;
+        self.delta_bytes = 0;
+    }
+
+    /// The window's measurement: the GOP with the largest key frame in
+    /// time (ratio / fps); None before a complete GOP.
+    pub fn measure(&self) -> Option<super::plan::KeyMeasure> {
+        let best = self.samples.iter().copied().max_by(|a, b| (a.0 / a.1).total_cmp(&(b.0 / b.1)))?;
+        Some(super::plan::KeyMeasure { ratio: best.0, fps: best.1, samples: self.samples.len() as u32 })
+    }
+
+    pub fn codec(&self) -> Option<Codec> {
+        self.codec
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        let m = self.measure();
+        serde_json::json!({
+            "ratio": m.map(|m| crate::util::round(m.ratio, 2)), "fps": m.map(|m| crate::util::round(m.fps, 2)),
+            "samples": self.samples.len(), "key_frames": self.key_frames,
+            "key_bytes": self.last_key_bytes, "delta_bytes": self.delta_mean_bytes.round(),
+        })
+    }
+}
+
 /// The mux clock: µs of daemon monotonic time -> 90 kHz.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timeline {
@@ -414,6 +495,9 @@ pub struct Uplink {
     key_request: bool,
     last_key_request_us: i64,
     pub stats: UpStats,
+    /// The encoder's key frames (auto key-frame budget); kept across
+    /// transmissions.
+    pub keys: KeyStats,
 }
 
 impl Default for Uplink {
@@ -453,6 +537,7 @@ impl Uplink {
             key_request: false,
             last_key_request_us: i64::MIN / 2,
             stats: UpStats::default(),
+            keys: KeyStats::default(),
         }
     }
 
@@ -550,6 +635,8 @@ impl Uplink {
         self.stats.bytes_in += m.payload.len() as u64;
         if m.kind == KIND_UP_VIDEO {
             self.stats.video_in += 1;
+            let codec = codec_of_id(m.codec).or(self.decl.video.as_ref().map(|v| v.0));
+            self.keys.note(codec, m.key(), m.payload.len(), m.capture_us);
         } else {
             self.stats.audio_in += 1;
         }
@@ -834,6 +921,37 @@ mod tests {
         u.push(&parse_up(&v(21, true, t + 40_000, 30_000)).unwrap(), now(t + 40_000));
         u.push(&parse_up(&v(22, false, t + 80_000, 1000)).unwrap(), now(t + 80_000));
         assert_eq!(u.stats.video_accepted, 7);
+    }
+
+    #[test]
+    fn key_stats_measure_the_encoder() {
+        let mut k = KeyStats::default();
+        let h = Some(Codec::H265);
+        // GOPs of 1 key (10 kB) + 24 P frames (1 kB) at 25 fps
+        let mut t = 0i64;
+        for g in 0..3 {
+            k.note(h, true, 10_000 + g * 2000, t);
+            t += 40_000;
+            for _ in 0..24 {
+                k.note(h, false, 1000, t);
+                t += 40_000;
+            }
+        }
+        assert!(k.measure().is_some());
+        k.note(h, true, 30_000, t);
+        let m = k.measure().unwrap();
+        // the largest of the window: 30 kB against 1 kB
+        assert_eq!((m.samples, m.ratio, m.fps), (3, 30.0, 25.0));
+        // a key frame forced right after another one is no sample
+        t += 40_000;
+        k.note(h, false, 1000, t);
+        k.note(h, true, 90_000, t + 40_000);
+        assert_eq!(k.measure().unwrap().ratio, 30.0);
+        assert_eq!(k.last_key_bytes, 90_000);
+        // another codec: another encoder, start over
+        k.note(Some(Codec::Av1), true, 5000, t);
+        assert!(k.measure().is_none());
+        assert_eq!(k.key_frames, 1);
     }
 
     #[test]
