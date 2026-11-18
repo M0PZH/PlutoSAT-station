@@ -19,7 +19,7 @@ Station specifics:
 - **Web `web/`:**
   - built on HamUI (`github:M0PZH/HamUI#<commit>`): fix HamUI bugs upstream and repin; don't patch around them;
   - `npm ci && npm test && npm run build`;
-  - the e2e drivers in `web/test/e2e/` run against `plutosatd --sim`, which emulates RX core 2.0 or 1.4 (`sim_rx_core`) with two signals.
+  - the e2e drivers in `web/test/e2e/` run against `plutosatd --sim`, which emulates RX core 2.1 (8PSK, short frames), 2.0 or 1.4 (`sim_rx_core`) with two signals, and TX core 1.2 or 1.1 (`sim_tx_core`).
 - **iOS:** `ios/` is a native iOS client (Xcode project, TestFlight export) added by another contributor; it talks to the same API.
 - **The API (`docs/api.md`) is the contract.** Bump the protocol minor version and add a changelog entry for every wire or config change. Keep its measured tables marked with the core version they were taken on.
 - **Deployment to the fishball board:** `boards/fishball/debian/deploy.sh --station` in the superproject (systemd service `plutosatd`, `/etc/plutosat/plutosatd.toml`).

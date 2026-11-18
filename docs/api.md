@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.13)
+# plutosatd API (protocol version 1.14)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -36,10 +36,13 @@ transmitter, exclusive with DATV transmit. Protocol 1.12 adds the
 QO-100 beacon lock (section 6.7): a narrowband channel parked on a beacon
 measures the LNB's drift, and every receiver takes it out. Protocol 1.13
 adds the background recorder (section 6.6): unattended recording of a
-narrowband channel (SSB, CW, RADE digital voice). Clients must ignore unknown JSON fields,
+narrowband channel (SSB, CW, RADE digital voice). Protocol 1.14 adds
+8PSK and short FECFRAMEs to DATV receive (RX core 2.1, VERSION
+0x0002_0100) and transmit (TX core 1.2, VERSION 0x0001_0002): the field
+`short` next to `modcod` and `pilots`. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 13 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 14 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -112,13 +115,17 @@ busy), `503` hardware not available.
   "rx_slots": [ {"slot": 0, "available": true}, {"slot": 1, "available": true} ],   // rx1: RX core 2.0
   "rx_core": {"version": "2.0.0", "version_reg": "0x00020000", "slots": 2},       // 1.6; null: not read
   "modcods": ["qpsk1/4", "qpsk1/3", "qpsk2/5", "qpsk1/2", "qpsk3/5", "qpsk2/3",
-              "qpsk3/4", "qpsk4/5", "qpsk5/6", "qpsk8/9", "qpsk9/10"],
+              "qpsk3/4", "qpsk4/5", "qpsk5/6", "qpsk8/9", "qpsk9/10",
+              "8psk3/5", "8psk2/3", "8psk3/4", "8psk5/6", "8psk8/9", "8psk9/10"],   // what the RX core decodes (1.14: 8PSK from 2.1)
+  "short_frames": true,                // 1.14: the RX core decodes short FECFRAMEs (2.1)
   "rolloffs": [0.35, 0.25, 0.20],
   "sym_rate": {"min": 5859.375, "max": 2400000,
                "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports",
                "total_max": 2280000},          // 1.6: both receive slots together
   "spectrum": {"source": "pl", "bins": 4096, "fps_max": 60},
   "tx_slots": [ {"slot": 0, "available": true} ],     // 1.2: false without a dvbs2-tx core
+  "tx_core": {"version": "1.0.2", "version_reg": "0x00010002",   // 1.14; null: not read
+              "modcods": ["qpsk1/4", ..., "qpsk9/10", "8psk3/5", ..., "8psk9/10"], "short_frames": true},
   "tx_sym_rates": [33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000, 2000000],
   "clock": {"mono_us": 5123456789, "wall_us": 1730730000123456}
 }
@@ -131,6 +138,15 @@ spectrum, when the bitstream has no FFT core).
 starts (`null` without a `dvbs2-rx` device): `slots` is 2 from 2.0 (then
 `rx_slots[1].available`), 1 before. `sym_rate.total_max`: what both
 receive slots may run at together (below).
+
+`modcods` / `short_frames` (1.14: `modcods` lists what the receiver core
+decodes; before, always the 11 QPSK MODCODs): the QPSK MODCODs and normal
+frames on every core, 8PSK (MODCOD 12..17: 3/5, 2/3, 3/4, 5/6, 8/9, 9/10)
+and short FECFRAMEs (16200 bits; every code rate but 9/10) from RX core
+2.1 (VERSION 0x0002_0100). `tx_core` (1.14) is the same for the
+transmitter (8PSK and short frames from TX core 1.2, VERSION
+0x0001_0002; `null` without a `dvbs2-tx` device). 16APSK and 32APSK are
+not implemented.
 
 `clock`: the daemon's monotonic clock (CLOCK_MONOTONIC, µs) and its wall
 clock (µs since the epoch), read together: `wall_us - mono_us` converts
@@ -256,8 +272,9 @@ Slot configuration (`config`), all fields optional on `PUT`:
 {
   "offset_hz": 1250000,      // signal centre relative to the RX LO, |offset| < adc_rate / 2
   "sym_rate": 333000,        // S/s, see /api/info (runs at the exact rate of the decimation)
-  "modcod": "auto",          // "qpsk1/4" .. "qpsk9/10" or "auto"
+  "modcod": "auto",          // "qpsk1/4" .. "qpsk9/10", "8psk3/5" .. "8psk9/10" (RX core 2.1) or "auto"
   "pilots": false,           // ignored when modcod is "auto" (the search tries both)
+  "short": false,            // 1.14: short FECFRAMEs (RX core 2.1; no 9/10); ignored when modcod is "auto"
   "rolloff": 0.35,           // 0.35 | 0.25 | 0.20
   "gold": 0,                 // PL scrambling Gold code 0..262142
   "iterations": 30,          // LDPC iterations 1..63
@@ -269,7 +286,7 @@ Slot configuration (`config`), all fields optional on `PUT`:
     "fail_frames": 4,
     "relock_s": 5.0,
     "order": ["qpsk2/3", "qpsk3/4", "qpsk1/2", "qpsk4/5", "qpsk5/6", "qpsk3/5",
-              "qpsk8/9", "qpsk9/10", "qpsk2/5", "qpsk1/3", "qpsk1/4"],
+              "qpsk8/9", "qpsk9/10", "qpsk2/5", "qpsk1/3", "qpsk1/4"],   // 1.14: also "8psk2/3", "qpsk1/2 short", ... (section 4)
     "pls": true,             // take hints from the RX core's PLS decoder (core >= 1.2), section 4
     "pls_count": 3,          // PLS decodes that count as a detection (dvbs2-rx --detect-count), 1..100
     "sweep_after": 3         // 1.10: header search passes without a usable PLS header before one
@@ -288,7 +305,11 @@ Slot configuration (`config`), all fields optional on `PUT`:
   the config file is not rewritten); if the slot is running it is
   restarted with the new configuration (~10 ms of register writes, then a
   new acquisition). Returns the slot object. `400` on an invalid value
-  with the reason.
+  with the reason; also (1.14) for a fixed 8PSK MODCOD or `short` on a
+  receiver core before 2.1 (`"8psk2/3: 8PSK and short FECFRAMEs need RX
+  core 2.1 (VERSION >= 0x00020100; this one 0x00020000)"`) and for short
+  9/10 (`"modcod qpsk9/10: no short FECFRAME ..."`). `modcod` names the
+  MODCOD only: `"8psk2/3 short"` is refused, the frame size is `short`.
 * `POST /api/rx/{n}/start`, `POST /api/rx/{n}/stop` (user): returns the
   slot object. Start on an unavailable slot: `409`; when the RX core is
   locked by another process (e.g. the `plutosat rx` CLI): `409`
@@ -512,10 +533,11 @@ request's type) and `id` (the request's `id`, null without one).
   "locked": true,                  // frame sync locked and frames decode (BCH ok)
   "modcod": "qpsk2/3",             // what the core is set to now (fixed, the scan hypothesis, or the found one)
   "pilots": false,
+  "short": false,                  // 1.14: short FECFRAMEs (with modcod and pilots: the code loaded)
   "modcod_auto": true,
   "scan": null,                    // or, while searching (section 4):
                                    //   {"mode": "headers", "index": 1, "count": 2, "pass": 1,
-                                   //    "modcod": "qpsk2/3", "pilots": true, "dwell_s": 0.36, "elapsed_s": 0.2,
+                                   //    "modcod": "qpsk2/3", "pilots": true, "short": false, "dwell_s": 0.36, "elapsed_s": 0.2,
                                    //    "pls": true, "detected": false, "unsupported": null,
                                    //    "quiet_passes": 0, "sweep_after": 3,
                                    //    "last_decode": {"modcod": "qpsk3/4", "pilots": true, "short": false,
@@ -581,7 +603,7 @@ since the last core restart (a configuration change or a scan step):
   "data": {                        // the last confident decode of a data header (null: none yet)
     "modcod": "qpsk3/4",           // "dummy", "qpsk1/4" .. "qpsk9/10", "8psk3/5" .. "32apsk9/10", "reserved29".."31"
     "pilots": true, "short": false,
-    "supported": true,             // QPSK and normal frames: this receiver decodes it
+    "supported": true,             // this receiver decodes it: QPSK normal frames; RX core 2.1 (1.14): QPSK and 8PSK, normal and short
     "matches": true,               // equals the configured MODCOD / pilots (dvbs2-rx: no "!")
     "confident": true,
     "carrier": true,               // decided at the carrier loop's frequency (else the grid's)
@@ -594,7 +616,8 @@ since the last core restart (a configuration change or a scan step):
   "best": 1460, "second": 210,     // metrics of the last decode (noise alone <= ~220)
   "diff_modcod": 0, "diff_pilots": 0,  // confident data decodes unlike the configuration (wrap)
   "skipped": 0,                    // headers the decoder skipped (busy; wrap)
-  "seen": ["dummy", "qpsk3/4"]     // MODCODs of confident normal-frame decodes since the restart
+  "seen": ["dummy", "qpsk3/4"],    // MODCODs of confident normal-frame decodes since the restart (the core's PLS_SEEN)
+  "seen_short": ["8psk2/3"]        // 1.14: MODCODs of confident short-frame data decodes the daemon read since the restart
 }
 ```
 
@@ -876,17 +899,21 @@ audio and video cannot drift apart in the server.
 
 ## 4. MODCOD "auto"
 
-The PL receiver must be told the MODCOD and pilot setting (its frame sync
-correlates the expected PLHEADER). With `modcod: "auto"` the daemon
-searches. Without the PLS decoder (RX core < 1.2, or `scan.pls: false`) it
+The PL receiver must be told the MODCOD, frame size and pilot setting
+(its frame sync correlates the expected PLHEADER and predicts the next one
+a frame length later). With `modcod: "auto"` the daemon searches. Without the PLS decoder (RX core < 1.2, or `scan.pls: false`) it
 sweeps all hypotheses (`scan.mode: "sweep"`):
 
 * While not locked it cycles through the hypotheses: the 11 QPSK MODCODs
   in `scan.order`, each with pilots off and on (22 hypotheses, pilots-off
-  first for each MODCOD), then starts over (`pass` + 1).
+  first for each MODCOD), then starts over (`pass` + 1). (1.14: 8PSK and
+  short codes only when `scan.order` lists them and the core is 2.1,
+  below.)
 * Each hypothesis gets `dwell = clamp(dwell_frames x T_frame, min_dwell_s,
-  max_dwell_s)`, with `T_frame = plframe_symbols(pilots) / sym_rate`
-  (32490 or 33282 symbols: 97.6 ms at 333 kS/s, 32.5 ms at 1 MS/s). If
+  max_dwell_s)`, with `T_frame = plframe_symbols / sym_rate` of the
+  hypothesis (QPSK 32490 or 33282 symbols: 97.6 ms at 333 kS/s, 32.5 ms
+  at 1 MS/s; 8PSK 21690 / 22194, QPSK short 8190 / 8370, 8PSK short
+  5490 / 5598). If
   frame sync locks but `fail_frames` frames in a row fail to decode, it moves
   on early. (On the board the PL frame sync locks on every hypothesis of the
   right symbol rate and Gold code, whatever MODCOD and pilots it was told,
@@ -913,7 +940,8 @@ by the rule of `dvbs2-rx --detect` (`plutosat rx --detect`):
   probes, the found MODCOD (else the first of `scan.order`) with its pilots
   and with the other ones, and waits for the decoder to name the code
   (the MODCOD itself comes from the header; the frame sync finds the
-  headers of any QPSK code rate with the right pilots). Each probe gets the
+  headers of any QPSK code rate with the right pilots, and in its search
+  those of 8PSK and short frames too). Each probe gets the
   dwell above lengthened by `pls_count` frames, with the early move after
   `fail_frames + pls_count` failed frames, so the decoder is heard first.
 * A pass of the two probes without a usable header decode (no hint tried,
@@ -930,8 +958,9 @@ by the rule of `dvbs2-rx --detect` (`plutosat rx --detect`):
   searching (any code, any pilots, also from a probe with the wrong
   pilots): `modcod`, `pilots`, `short`, `supported` (this receiver decodes
   it), `confident`, `run` (equal decodes in a row) and `age_s`.
-* A confident decode of a QPSK normal-frame code other than the loaded one
-  (the first since the core was loaded, or the same one twice in a row
+* A confident decode of a code the core receives (QPSK normal frames; RX
+  core 2.1: QPSK and 8PSK, normal and short frames) other than the loaded
+  one (the first since the core was loaded, or the same one twice in a row
   after a decode of the loaded one) is a hint: that code is tried at once
   (event `PLS hint: trying qpsk3/4 pilots`, `scan.detected: true`), in any
   state, also when the transmitter changes its MODCOD while the slot is
@@ -955,10 +984,34 @@ by the rule of `dvbs2-rx --detect` (`plutosat rx --detect`):
   0.5 s) without a decode of the loaded code (the transmitter switched its
   pilots: the frame sync needs the new ones to find its headers). Event
   `locked again: qpsk3/4 pilots (0.6 s after the loss)`.
-* A code this receiver cannot decode (8PSK, 16APSK, 32APSK, short frames)
-  is not tried: after `2 x pls_count` equal decodes in a row
-  `scan.unsupported` names it (e.g. `"8psk2/3"`) and a `warn` event says
-  so once.
+* A code this receiver cannot decode (16APSK, 32APSK; 8PSK and short
+  frames on a core before 2.1) is not tried: after `2 x pls_count` equal
+  decodes in a row `scan.unsupported` names it (e.g. `"8psk2/3"`,
+  `"qpsk1/2 short"`) and a `warn` event says so once.
+
+**8PSK and short FECFRAMEs** (1.14, RX core 2.1) are found by hints, not
+by probes of their own: the header search keeps its two QPSK
+normal-frame probes, so QPSK takes the same steps and time as before
+(`rx/scan.rs` `psk8_and_short_by_hints`: every QPSK hypothesis identical
+on a 2.0 and a 2.1 core). With the right pilots the frame sync's search
+finds the headers of any code (its differential correlation keeps the
+SOF and the pilot-bit differentials; a short frame's header differs from
+the normal one in a single differential) and has each decoded, although
+it cannot track a frame length other than the loaded one; the decode is a
+hint, and loaded with its own code the core locks. 8PSK needs Es/N0 >=
+about 5.5 dB (3/5), far above the PLS decoder's limit (no errors from
+0 dB, 2e-4 at -2 dB on the grid), so an 8PSK signal the receiver can
+decode always names itself; a short QPSK frame's header is as robust as a
+normal one's. The sweep tries the codes of `scan.order` only: by default
+the 11 QPSK normal-frame ones (unchanged; a sweep with every 8PSK and short
+hypothesis would be 64 instead of 22 dwells, about 13 s more per pass at
+1 MS/s, all of it before a missed QPSK signal is tried again). Codes listed
+in `scan.order` (`"8psk2/3"`, `"qpsk1/2 short"`, `"8psk3/4 short"`) are
+swept on a 2.1 core (8PSK with pilots on first; ignored on older cores):
+with `scan.pls: false` the sweep is the only way to them. Simulated
+(`plutosatd --sim`, `tests/e2e.rs`): 8PSK and short-frame signals were
+found from the QPSK probes by a hint each. Not yet measured on the
+board.
 
 Measured on pluto2 (2026-11-04, RX core 0x0001_0300, AD9363 digital
 loopback, 1 MS/s; `examples/scanclient.rs`: rx0 stopped and started 3-4
@@ -1131,7 +1184,7 @@ lnb_lo_hz = 9750000000        # display only: downlink = IF + lnb_lo_hz
 [rx0]                         # same keys as the slot config of section 2
 sym_rate = 333000
 offset_hz = 0
-modcod = "auto"
+modcod = "auto"               # or e.g. "8psk2/3" with pilots = true, short = true (RX core 2.1)
 auto_start = false
 [rx0.udp]
 enabled = false
@@ -1237,7 +1290,7 @@ enabled = true                # false: no DATV transmit at all (file only; the D
 freq_hz = 2405500000          # carrier (uplink) centre
 offset_hz = 1000000           # NCO offset; TX LO = freq_hz - offset_hz
 sym_rate = 333000
-modcod = "qpsk2/3"
+modcod = "qpsk2/3"            # 8psk3/5 .. 8psk9/10 and short = true need TX core 1.2
 atten_db = 30
 callsign = "N0CALL"           # SDT service name and provider
 band_min_hz = 2401500000      # the signal must lie in this band (file only)
@@ -1275,8 +1328,10 @@ stall_s = 30
 mode = "board"                # "board" or "sim" (simulated cores, for front-end development on a PC)
 # sim_ts = "/path/to/file.ts" # sim: TS played through the simulated receiver
 # sim_fft = "1.1"             # sim: the FFT core: "1.1" (512..4096 points) or "1.0" (4096 only)
-# sim_rx_core = "2.0"         # sim: the RX core: "2.0" (two receive slots) or "1.4" (rx0 only)
-# sim_modcod = "qpsk2/3"      # sim: the simulated signal (sim_pilots, sim_sym_rate, sim_offset_hz, sim_esn0_db)
+# sim_rx_core = "2.1"         # sim: the RX core: "2.1" (two slots, 8PSK, short frames; 1.14), "2.0" (two slots) or "1.4" (rx0 only)
+# sim_tx_core = "1.2"         # sim: the TX core: "1.2" (8PSK, short frames; 1.14) or "1.1"
+# sim_modcod = "qpsk2/3"      # sim: the simulated signal (sim_pilots, sim_sym_rate, sim_offset_hz, sim_esn0_db;
+#                             #   " short" after the MODCOD for short frames, e.g. "8psk2/3 short")
 # sim2_enabled = true         # sim: a second signal on the air, e.g. for rx1:
 # sim2_modcod = "qpsk3/4"     #   sim2_pilots = true, sim2_sym_rate = 333000,
 # sim2_offset_hz = 1250000    #   sim2_esn0_db = 7
@@ -2078,8 +2133,9 @@ file's `[tx]` section has the same keys):
   "offset_hz": 1000000,      // NCO offset: the TX LO is freq_hz - offset_hz (keeps the LO leakage off the signal);
                              //   |offset| + half the signal within 0.45 x 12 MS/s; the status reports tx_lo_hz
   "sym_rate": 333000,        // one of tx_sym_rates (others work if they snap, below)
-  "modcod": "qpsk2/3",       // qpsk1/4 .. qpsk9/10 (no "auto")
-  "pilots": false,
+  "modcod": "qpsk2/3",       // qpsk1/4 .. qpsk9/10, 8psk3/5 .. 8psk9/10 (TX core 1.2) (no "auto")
+  "pilots": false,           //   (use pilots with 8PSK: the receiver's 8PSK phase tracking without them needs a clean LO)
+  "short": false,            // 1.14: short FECFRAMEs (TX core 1.2; no 9/10): 4 x the frames, a quarter of the frame time
   "rolloff": 0.35,           // 0.35 | 0.25 | 0.20
   "gold": 0,                 // PL scrambling Gold code 0..262142
   "atten_db": 30,            // AD9363 TX attenuation on air, 0 .. 89.75 dB (output power = the board's maximum - atten)
@@ -2142,7 +2198,7 @@ rate (e.g. 33000) runs at the same exact rate (decimation 182 = sps / 2).
 
 `GET /api/tx/plan` (user): the plan (7.4) of the current configuration,
 or of the query's `sym_rate`, `modcod`, `pilots`, `rolloff`, `audio_bps`,
-`audio_codec` (e.g. `/api/tx/plan?sym_rate=125000&modcod=qpsk1/2`).
+`audio_codec`, `short` (1.14) (e.g. `/api/tx/plan?sym_rate=125000&modcod=qpsk1/2`).
 `GET /api/tx/plan/table` (same query): the plan for every standard rate,
 fastest first (the front end's table).
 
@@ -2180,7 +2236,7 @@ The `tx.armed` reply (`expires_in` = `arm_timeout_s`; the countdown is
 ```json
 {"type": "tx.armed", "request": "tx.arm", "request_id": 2, "slot": 0, "nonce": "3f9a1c0e5b7d2a64", "expires_in": 120.0,
  "summary": {"freq_hz": 2405500000, "tx_lo_hz": 2404250000, "offset_hz": 1250000, "sym_rate": 333333.333, "modcod": "qpsk2/3",
-             "pilots": false, "rolloff": 0.35, "atten_db": 30, "carrier_only": false, "callsign": "M0XYZ",
+             "pilots": false, "short": false, "rolloff": 0.35, "atten_db": 30, "carrier_only": false, "callsign": "M0XYZ",
              "timeout_s": 900, "heartbeat_s": 3, "occupied_hz": 450000,
              "band_min_hz": 2401500000, "band_max_hz": 2409500000,   // the allowed band (1.4; GET /api/tx/0 limits)
              "arm_timeout_s": 120,                                    // 1.4
@@ -2266,7 +2322,8 @@ core sends dummy PLFRAMEs.
 ```json
 {
   "sym_rate": 1000000.0, "sym_rate_config": 1000000, "sps": 12, "modcod": "qpsk2/3", "pilots": false,
-  "frame_ms": 32.49,
+  "short": false,                    // 1.14
+  "frame_ms": 32.49,                 // the code's PLFRAME (8PSK 21.69, QPSK short 8.19, 8PSK short 5.49 at 1 MS/s)
   "ts_capacity_bps": 1322253,        // the TS rate the channel carries (the muxer runs at exactly this)
   "table_capacity_bps": 1324715,     // Kbch x Rs / PLFRAME symbols (the table's figure)
   "video_bps": 1111663,              // target of the video encoder (elementary stream)
@@ -2466,7 +2523,7 @@ controller:
   "state": "on_air", "controller": 9, "reason": "on air", "carrier_only": false, "error": null,
   "freq_hz": 2405500000, "tx_lo_hz": 2404250000, "offset_hz": 1250000,
   "sym_rate": 1000000.0, "sym_rate_config": 1000000, "sps": {"total": 12, "rrc": 12, "cic": 1, "text": "12 x 1"},
-  "modcod": "qpsk2/3", "pilots": false, "rolloff": 0.35, "gold": 0, "atten_db": 30,
+  "modcod": "qpsk2/3", "pilots": false, "short": false, "rolloff": 0.35, "gold": 0, "atten_db": 30,
   "power": {"atten_db": 30, "level_dbfs": -2.99, "carrier_only": false, "rel_db": -32.99, "calibrated": false,
             "cal_dbm_0dbfs": null, "dbm": null, "note": null},                     // 7.8 (1.9)
   "loopback": "off",                                                        // the AD9363 loopback (section 2, /api/radio)
@@ -3235,3 +3292,27 @@ from start to start).
   disables transmit (`[tx] enabled = false`, `[nbtx] enabled = false`,
   sections 7 and 8.1) or the bitstream lacks the core; the Debian package
   `plutosatd` installs its config with both disabled.
+
+* v1.14 (2026-11-18): 8PSK and short FECFRAMEs (RX core 2.1, VERSION
+  0x0002_0100; TX core 1.2, VERSION 0x0001_0002). Additions only:
+  * MODCODs `8psk3/5`, `8psk2/3`, `8psk3/4`, `8psk5/6`, `8psk8/9`,
+    `8psk9/10`; `short` (bool, default false; no 9/10) next to `modcod` in
+    the slot configuration (`PUT /api/rx/{n}/config`, `[rxN]`), the TX
+    configuration (`PUT /api/tx/0/config`, `[tx]`), the plan (`short`, the
+    query of `/api/tx/plan`), `rx.status` (`short`, `scan.short`),
+    `tx.status`, `tx.armed` `summary`. On an older core a fixed 8PSK /
+    short code is refused (`400`; a config-file one fails the start).
+  * `/api/info`: `modcods` is what the receiver core decodes (17 MODCODs on
+    2.1, the 11 QPSK ones before), `short_frames`, `tx_core` (`version`,
+    `version_reg`, `modcods`, `short_frames`).
+  * MODCOD auto: hints may be 8PSK and short codes on a 2.1 core (no
+    longer `unsupported`); `scan.order` may list them (swept on 2.1 only;
+    the default order and the QPSK search are unchanged, section 4).
+    `pls.*.supported` follows the core; `pls.seen_short` (the short-frame
+    MODCODs decoded since the restart; `seen` stays the core's
+    normal-frame mask).
+  * The transmit plan, frame time, mux queue and capacity follow the code
+    (8PSK: 1.5 x the bits per symbol; short frames: Kbch of Table 5b).
+  * `--sim`: `hardware.sim_rx_core = "2.1"` (new default) and
+    `hardware.sim_tx_core` (`"1.2"`, `"1.1"`); `sim_modcod` takes
+    `" short"` after the MODCOD.
