@@ -2,15 +2,23 @@
 name = "plutosat-rade"
 version = "0.1.0"
 edition = "2021"
-description = "PlutoSAT RADE V1 (FreeDV radio autoencoder) for the browser: rade_c + opus FARGAN compiled to wasm32"
+description = "PlutoSAT RADE V1 (FreeDV radio autoencoder): rade_c + opus FARGAN for the browser (wasm32) and plutosatd's recorder (native)"
 license = "BSD-2-Clause"
 publish = false
 build = "build.rs"
 
-# Only the wasm32 build carries code: build.rs compiles the C sources
-# (fetch-sources.sh) with clang for wasm32-unknown-unknown; on other targets
-# the crate is empty, so `cargo test --workspace` needs no C sources.
+# build.rs compiles the C sources (fetch-sources.sh) with clang for
+# wasm32-unknown-unknown, and with the `native` feature for the host or the
+# board (plutosatd's RADE recorder, src/native.rs); otherwise the crate is
+# empty and needs no C sources.
 [lib]
 crate-type = ["rlib"]
 
+[features]
+native = []
+
 [dependencies]
+
+[[example]]
+name = "rade_bench"
+required-features = ["native"]

@@ -2,14 +2,19 @@
 //!
 //! RADE V1 (the FreeDV 2.0 radio autoencoder, `freedv/rade_c`) and opus's
 //! FARGAN vocoder / LPCNet feature extractor, compiled to WebAssembly for
-//! the station web UI. The C code (`csrc/rade_wasm.c` and the sources
+//! the station web UI, and (feature `native`) for plutosatd's recorder:
+//! [`native`]. The C code (`csrc/rade_wasm.c` and the sources
 //! `fetch-sources.sh` downloads) is built by `build.rs` with clang for
 //! `wasm32-unknown-unknown`; this crate adds what the C code needs from a
 //! libc and has no wasi-libc / emscripten for: `malloc` & co. (Rust's
 //! allocator). The maths functions come from Rust's compiler-builtins.
 //!
 //! The JavaScript side is `js/rade.js` (the module wrapper) and
-//! `js/rade-worker.js`. On other targets this crate is empty.
+//! `js/rade-worker.js`. On other targets without `native` this crate is
+//! empty.
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub mod native;
 
 #[cfg(target_arch = "wasm32")]
 mod libc_alloc {

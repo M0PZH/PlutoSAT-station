@@ -1,7 +1,13 @@
 //! Compiles the RADE C sources (csrc/sources.txt, from fetch-sources.sh)
-//! for wasm32 with clang and links them whole into the crate; the wrapper's
-//! functions (csrc/rade_wasm.h) are exported from the cdylib. Nothing to do
-//! on other targets.
+//! with clang:
+//!
+//! - wasm32: links them whole into the crate; the wrapper's functions
+//!   (csrc/rade_wasm.h) are exported from the cdylib;
+//! - other targets with the `native` feature (plutosatd's recorder): the
+//!   same sources plus csrc/rade_rec.c, for the host or cross-compiled for
+//!   the board (armv7, NEON), against the crate's own libc headers and the
+//!   target's real libc;
+//! - otherwise nothing.
 //!
 //! Environment: RADE_CC (default clang-18, then clang), RADE_AR (default
 //! llvm-ar-18, then llvm-ar).
@@ -28,14 +34,16 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc");
     println!("cargo:rerun-if-changed=third_party/.complete");
     println!("cargo:rerun-if-env-changed=RADE_CC");
-    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+    let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
+    let native = std::env::var_os("CARGO_FEATURE_NATIVE").is_some();
+    if !wasm && !native {
         return;
     }
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let tp = here.join("third_party");
     if !tp.join(".complete").exists() {
         panic!(
-            "RADE sources missing: run {}",
+            "RADE sources missing: run {} (or build plutosatd without its `rade` feature)",
             here.join("fetch-sources.sh").display()
         );
     }
@@ -48,7 +56,8 @@ fn main() {
         .iter()
         .map(|d| opus.join(d))
         .collect();
-    let common = [
+    let target = std::env::var("TARGET").unwrap();
+    let wasm_flags = [
         "--target=wasm32-unknown-unknown",
         "-O3",
         "-msimd128",
@@ -62,6 +71,42 @@ fn main() {
         "-nostdlibinc",
         "-w",
     ];
+    let mut common: Vec<String> = if wasm {
+        wasm_flags.iter().map(|s| s.to_string()).collect()
+    } else {
+        // the target's libc provides malloc, string and maths functions;
+        // the headers are the crate's own (no target sysroot needed)
+        let mut v: Vec<String> = [
+            "-O3",
+            "-ffp-contract=off",
+            "-fPIC",
+            "-std=gnu11",
+            "-DHAVE_CONFIG_H",
+            "-DPLUTOSAT_RADE_NATIVE",
+            "-ffreestanding",
+            "-fbuiltin",
+            "-nostdlibinc",
+            "-w",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if target.starts_with("armv7") {
+            // the board's Cortex-A9: opus's NEON kernels (dnn/vec_neon.h)
+            v.extend(["--target=armv7-unknown-linux-musleabihf", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard"].map(String::from));
+        } else {
+            v.push(format!("--target={target}"));
+            if target.starts_with("x86_64") {
+                // generic C as the wasm build (no SSE/AVX dnn paths)
+                v.extend(["-U__SSE2__", "-U__AVX__", "-U__SSE__"].map(String::from));
+            }
+        }
+        v
+    };
+    if let Ok(extra) = std::env::var("RADE_CFLAGS") {
+        common.extend(extra.split_whitespace().map(String::from));
+    }
+    println!("cargo:rerun-if-env-changed=RADE_CFLAGS");
 
     let list = std::fs::read_to_string(csrc.join("sources.txt")).unwrap();
     let mut srcs: Vec<(PathBuf, bool)> = list
@@ -69,8 +114,13 @@ fn main() {
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .map(|l| (tp.join(l.trim()), l.starts_with("opus/")))
         .collect();
-    for f in ["rade_wasm.c", "rade_v2_stub.c", "libc_shim.c"] {
+    let own: &[&str] = if wasm { &["rade_wasm.c", "rade_v2_stub.c", "libc_shim.c"] } else { &["rade_wasm.c", "rade_v2_stub.c", "rade_rec.c"] };
+    for f in own {
         srcs.push((csrc.join(f), false));
+    }
+    if !wasm {
+        // rade_rec.c's fast correlation
+        srcs.push((tp.join("rade_c/src/kiss_fft.c"), false));
     }
 
     // compile in parallel (the weight tables are large)
@@ -82,7 +132,7 @@ fn main() {
             src.file_stem().unwrap().to_string_lossy()
         ));
         let mut c = Command::new(&cc);
-        c.args(common)
+        c.args(&common)
             .arg("-isystem")
             .arg(csrc.join("libc"))
             .arg("-I")
@@ -114,6 +164,13 @@ fn main() {
         .expect("llvm-ar");
     assert!(st.success());
     println!("cargo:rustc-link-search=native={}", out.display());
+    if !wasm {
+        println!("cargo:rustc-link-lib=static=rade");
+        if target.contains("-gnu") {
+            println!("cargo:rustc-link-lib=m");
+        }
+        return;
+    }
     println!("cargo:rustc-link-lib=static:+whole-archive=rade");
 
     // export the wrapper's API (every function declared in rade_wasm.h)
