@@ -2,7 +2,7 @@
 // encoder settings from the daemon's plan, codec strings, the rate control
 // loop, the audio capture time stamps, the arm summary. Pure: no DOM, node
 // tests.
-import { formatMHz, formatOffset, formatSymRate, modcodLabel, formatBitrate } from '../freq.js';
+import { formatMHz, formatOffset, formatSymRate, codeLabel, formatBitrate } from '../freq.js';
 
 /** QO-100 wideband: downlink = uplink + 8089.5 MHz (the transponder's conversion). */
 export const QO100_CONVERSION_HZ = 8089.5e6;
@@ -10,7 +10,18 @@ export const DAC_RATE_HZ = 12e6;
 /** |offset| + half the signal within this fraction of the DAC rate (api.md 7.2). */
 export const OFFSET_LIMIT = 0.45;
 export const TX_SYM_RATES = [33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000, 2000000];
+/** The QPSK MODCODs every TX core sends (the list before protocol 1.14). */
 export const TX_MODCODS = ['qpsk1/4', 'qpsk1/3', 'qpsk2/5', 'qpsk1/2', 'qpsk3/5', 'qpsk2/3', 'qpsk3/4', 'qpsk4/5', 'qpsk5/6', 'qpsk8/9', 'qpsk9/10'];
+
+/**
+ * What the transmitter core sends (`/api/info` `tx_core`, 1.14: 8PSK and
+ * short frames from TX core 1.2): `{ modcods, short }`; an older daemon:
+ * the QPSK list, normal frames.
+ */
+export function txCodes(info) {
+  const t = info?.tx_core;
+  return { modcods: t?.modcods?.length ? t.modcods : TX_MODCODS, short: !!t?.short_frames };
+}
 export const ROLLOFFS = [0.35, 0.25, 0.2];
 export const ATTEN_MAX_DB = 89.75;
 
@@ -294,7 +305,7 @@ export function armSummaryRows(summary, limits = {}) {
     ['Band', bMin != null ? `${formatMHz(bMin, 3)} .. ${formatMHz(bMax, 3)} MHz${inBand ? '' : ' — OUTSIDE'}` : '—', inBand ? '' : 'tx'],
     ['TX LO', `${formatMHz(s.tx_lo_hz, 4)} MHz (NCO offset ${formatOffset(s.offset_hz)})`],
     ['Symbol rate', formatSymRate(s.sym_rate)],
-    ['MODCOD', `${modcodLabel(s.modcod) ?? '—'}${s.pilots ? ', pilots' : ''}, roll-off ${s.rolloff ?? '—'}`],
+    ['MODCOD', `${codeLabel(s.modcod, s.short) ?? '—'}${s.pilots ? ', pilots' : ''}, roll-off ${s.rolloff ?? '—'}`],
     ['Attenuation', `${s.atten_db ?? '—'} dB${s.atten_db != null && s.atten_db < 10 ? ' (near full power)' : ''}`, s.atten_db != null && s.atten_db < 10 ? 'warn' : ''],
     ...(s.power ? [['Output', powerText(s.power)]] : []),
     ['Callsign', s.callsign ?? '—'],
@@ -390,5 +401,5 @@ export function armSecondsLeft(status, arm, now = performance.now()) {
  */
 export function rxForTx(c, { hardware, rxLoHz = 0, lnbLo = 9750e6, loopback = hardware === 'sim', cable = false, txLoHz = null } = {}) {
   const offset = cable ? c.offset_hz + ((txLoHz ?? c.freq_hz - c.offset_hz) - rxLoHz) : loopback ? c.offset_hz : c.freq_hz + QO100_CONVERSION_HZ - lnbLo - rxLoHz;
-  return { loop: loopback && !cable, cable, patch: { sym_rate: c.sym_rate, modcod: c.modcod, pilots: !!c.pilots, rolloff: c.rolloff, gold: c.gold ?? 0, offset_hz: Math.round(offset) } };
+  return { loop: loopback && !cable, cable, patch: { sym_rate: c.sym_rate, modcod: c.modcod, pilots: !!c.pilots, short: !!c.short, rolloff: c.rolloff, gold: c.gold ?? 0, offset_hz: Math.round(offset) } };
 }

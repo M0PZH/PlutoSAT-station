@@ -3,7 +3,7 @@
 // standard symbol rate at the current MODCOD (GET /api/tx/plan/table).
 import { api } from '../../api/rest.js';
 import { el, kvGrid } from '../util.js';
-import { formatBitrate, formatSymRate, modcodLabel, symRateLabel } from '../../freq.js';
+import { formatBitrate, formatSymRate, codeLabel, symRateLabel } from '../../freq.js';
 
 export default {
   type: 'tx-plan',
@@ -25,7 +25,7 @@ export default {
     function render() {
       const p = store.state.txPlan ?? store.state.tx0?.plan;
       if (!p) return;
-      g.set('rate', `${formatSymRate(p.sym_rate)} (${p.sps} samples / symbol) · ${modcodLabel(p.modcod)}${p.pilots ? ' pilots' : ''} · PLFRAME ${p.frame_ms} ms`);
+      g.set('rate', `${formatSymRate(p.sym_rate)} (${p.sps} samples / symbol) · ${codeLabel(p.modcod, p.short)}${p.pilots ? ' pilots' : ''} · PLFRAME ${p.frame_ms} ms`);
       g.set('cap', `${formatBitrate(p.ts_capacity_bps)} (table ${formatBitrate(p.table_capacity_bps)})`);
       g.set('video', formatBitrate(p.video_bps));
       g.set('audio', `${p.audio_codec} ${formatBitrate(p.audio_bps)}`);
@@ -44,7 +44,7 @@ export default {
     async function loadTable() {
       const c = store.state.tx0?.config;
       if (!c) return;
-      const q = { modcod: c.modcod, pilots: c.pilots, rolloff: c.rolloff, audio_codec: c.audio_codec };
+      const q = { modcod: c.modcod, pilots: c.pilots, ...(c.short ? { short: true } : {}), rolloff: c.rolloff, audio_codec: c.audio_codec };
       const k = JSON.stringify({ ...q, sr: c.sym_rate });
       if (k === key) return;
       key = k;
@@ -58,7 +58,7 @@ export default {
             `${p.recommended?.width}×${p.recommended?.height} ${p.recommended?.fps}`, `${Math.round(p.mux?.delay_ms ?? 0)} ms`,
           ].map((t) => el('td', { text: t }))))),
         );
-        tnote.textContent = `${modcodLabel(c.modcod)}${c.pilots ? ', pilots' : ''}, ${c.audio_codec}; the highlighted row is configured.`;
+        tnote.textContent = `${codeLabel(c.modcod, c.short)}${c.pilots ? ', pilots' : ''}, ${c.audio_codec}; the highlighted row is configured.`;
       } catch (e) { tnote.textContent = `Table: ${e.message}`; key = ''; }
     }
 

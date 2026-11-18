@@ -106,6 +106,36 @@ export function modcodLabel(m) {
   return r ? `${r[1].toUpperCase()} ${r[2]}` : m.toUpperCase();
 }
 
+/** The MODCOD with the frame size: 'QPSK 1/2', '8PSK 2/3 short' (protocol 1.14). */
+export function codeLabel(m, short) {
+  const l = modcodLabel(m);
+  return l && short && m !== 'auto' ? `${l} short` : l;
+}
+
+/** Whether a MODCOD has a short-FECFRAME code (EN 302 307-1 Table 5b: no 9/10). */
+export function hasShort(m) {
+  return !!m && m !== 'auto' && !/9\/10$/.test(m);
+}
+
+/**
+ * Extra Es/N0 a short FECFRAME needs over the normal-frame QEF figure:
+ * ETSI EN 302 307 V1.3.1 (2012-11) clause 6, the text above Table 13 ("For
+ * short FECFRAMEs an additional degradation of 0,2 dB to 0,3 dB has to be
+ * taken into account"); the upper end, to be safe.
+ */
+export const SHORT_QEF_DB = 0.3;
+
+/**
+ * The QEF entry of a code for the MER bar: HamUI's table (EN 302 307 Table
+ * 13, ideal Es/N0 for normal FECFRAMEs, QPSK and 8PSK included) via
+ * `getModcod`, plus SHORT_QEF_DB for short frames; null if unknown.
+ */
+export function qefModcod(getModcod, m, short) {
+  const x = m ? getModcod(modcodLabel(m)) : null;
+  if (!x) return null;
+  return short ? { ...x, name: `${x.name} short`, esn0: x.esn0 + SHORT_QEF_DB } : x;
+}
+
 /**
  * One line for a slot's MODCOD auto search (`rx.status` `scan`, api.md 4):
  * the PLS header search (pilots off / on, protocol 1.9), a PLS hint being
@@ -118,17 +148,17 @@ export function scanText(sc) {
   const time = `${f1(sc.elapsed_s)} / ${f1(sc.dwell_s)} s`;
   const pil = (p) => `pilots ${p ? 'on' : 'off'}`;
   let t;
-  if (sc.detected) t = `PLS hint: trying ${modcodLabel(sc.modcod)}, ${pil(sc.pilots)} · ${time}`;
+  if (sc.detected) t = `PLS hint: trying ${codeLabel(sc.modcod, sc.short)}, ${pil(sc.pilots)} · ${time}`;
   else if (sc.mode === 'headers') {
     t = `Searching PLS headers (pilots on/off): ${pil(sc.pilots)} · ${time}`;
     if (sc.quiet_passes > 0 && sc.sweep_after > 0) t += ` · no header ${sc.quiet_passes}/${sc.sweep_after}`;
   } else {
-    const step = `${modcodLabel(sc.modcod)}, ${pil(sc.pilots)} (${sc.index + 1}/${sc.count}, pass ${sc.pass}) · ${time}`;
+    const step = `${codeLabel(sc.modcod, sc.short)}, ${pil(sc.pilots)} (${sc.index + 1}/${sc.count}, pass ${sc.pass}) · ${time}`;
     t = sc.pls && sc.mode === 'sweep' ? `No usable PLS header: sweeping MODCODs, ${step}` : `Trying ${step}`;
   }
   const d = sc.last_decode;
   if (d) {
-    const code = `${modcodLabel(d.modcod)}${d.short ? ' short' : ''}, ${pil(d.pilots)}`;
+    const code = `${codeLabel(d.modcod, d.short)}, ${pil(d.pilots)}`;
     t += ` · last PLS: ${code} ×${d.run}${d.supported ? '' : ' (not supported)'}, ${f1(d.age_s)} s ago`;
   } else if (sc.unsupported) t += ` · PLS: ${sc.unsupported} (not supported)`;
   return t;

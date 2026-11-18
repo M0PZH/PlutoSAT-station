@@ -3,7 +3,7 @@
 // waits, the glass-to-air estimate, and the glass-to-screen latency read
 // back from the test pattern's clock code in the previews.
 import { kvGrid } from '../util.js';
-import { formatBitrate, formatMHz, formatSymRate, modcodLabel } from '../../freq.js';
+import { formatBitrate, formatMHz, formatSymRate, codeLabel } from '../../freq.js';
 import { keyframeText, powerText } from '../../tx/plan.js';
 
 const ms = (v, d = 0) => (v == null || !Number.isFinite(v) ? '—' : `${v.toFixed(d)} ms`);
@@ -35,7 +35,7 @@ export default {
       const state = st?.state ?? slot?.state ?? 'off';
       g.set('state', `${state}${st?.reason ? ` (${st.reason})` : ''}${st?.error ? ` — ${st.error}` : ''}`, state === 'on_air' ? 'tx' : st?.error ? 'warn' : '');
       if (st?.freq_hz != null) {
-        g.set('rf', `${formatMHz(st.freq_hz, 4)} MHz · LO ${formatMHz(st.tx_lo_hz, 4)} · ${formatSymRate(st.sym_rate)} (${st.sps?.text ?? '—'}) · ${modcodLabel(st.modcod)}${st.pilots ? ' pilots' : ''} · ${st.atten_db} dB · ${(st.on_air_s ?? 0).toFixed(0)} s`);
+        g.set('rf', `${formatMHz(st.freq_hz, 4)} MHz · LO ${formatMHz(st.tx_lo_hz, 4)} · ${formatSymRate(st.sym_rate)} (${st.sps?.text ?? '—'}) · ${codeLabel(st.modcod, st.short)}${st.pilots ? ' pilots' : ''} · ${st.atten_db} dB · ${(st.on_air_s ?? 0).toFixed(0)} s`);
         g.set('radio', st.radio ? `LO ${formatMHz(st.radio.tx_lo_hz, 4)} · ${st.radio.atten_db} dB · DAC ${(st.radio.dac_rate_hz / 1e6).toFixed(2)} MS/s` : '—');
       } else { g.set('rf', '—'); g.set('radio', '—'); }
       g.set('power', st?.power ? powerText(st.power) : '—');

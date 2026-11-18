@@ -30,7 +30,7 @@ const SHOTS = args.shots ?? null;
 const EXPECT_DECODE = args['expect-decode'] !== 'false';
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
-/** Start `plutosatd --sim` on `url` (the RX core `rxCore`: "2.0" or "1.4"). */
+/** Start `plutosatd --sim` on `url` (the RX core `rxCore`: "2.1", "2.0" or "1.4"). */
 async function startDaemon(url, rxCore) {
   const dir = mkdtempSync(join(tmpdir(), 'plutosat-e2e-'));
   const port = new globalThis.URL(url).port || '18080';
@@ -39,8 +39,10 @@ async function startDaemon(url, rxCore) {
     '[http]', `listen = "127.0.0.1:${port}"`, `web_root = "${resolve('dist')}"`,
     '[auth]', `user_password = "${USER}"`, `admin_password = "${ADMIN}"`,
     '[hardware]', 'mode = "sim"', args.ts ? `sim_ts = "${resolve(args.ts)}"` : '', `sim_rx_core = "${rxCore}"`,
+    // the second signal: 8PSK 2/3 short frames, pilots (RX core 2.1, protocol 1.14)
+    ...(rxCore === '2.1' ? ['sim2_modcod = "8psk2/3 short"', 'sim2_pilots = true', 'sim2_esn0_db = 11'] : []),
     '[rx0]', 'sym_rate = 333000', 'offset_hz = 0', 'modcod = "auto"', 'auto_start = true',
-    // the simulator's second signal (hardware.sim2_*: 333 kS/s qpsk3/4 pilots at +1.25 MHz)
+    // the simulator's second signal (hardware.sim2_*: 333 kS/s at +1.25 MHz; qpsk3/4 pilots, 2.1: 8psk2/3 short pilots)
     '[rx1]', 'sym_rate = 333000', 'offset_hz = 1250000', 'modcod = "auto"', '',
   ].join('\n'));
   const d = spawn(resolve(args.daemon), ['-c', cfg, '--sim'], { stdio: ['ignore', 'ignore', 'inherit'] });
@@ -52,7 +54,7 @@ async function startDaemon(url, rxCore) {
 }
 
 let daemon = null;
-if (args.daemon) daemon = await startDaemon(URL0, '2.0');
+if (args.daemon) daemon = await startDaemon(URL0, '2.1');
 
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`); };
@@ -280,7 +282,23 @@ try {
     check('RX 1 locks on the second signal (MODCOD auto)', await waitFor(page, () => window.plutosat.state.status1?.locked === true, null, 30000),
       await page.evaluate(() => `${window.plutosat.state.status1?.state} ${window.plutosat.state.status1?.modcod}`));
     const st1 = await page.evaluate(() => window.plutosat.state.status1);
-    check('RX 1 found qpsk3/4 pilots', st1?.modcod === 'qpsk3/4' && st1?.pilots === true, `${st1?.modcod} pilots ${st1?.pilots}`);
+    if (info.short_frames) {
+      // RX core 2.1 (our own daemon: the second signal is 8PSK 2/3 short frames, found by a PLS hint)
+      if (args.daemon) {
+        check('RX 1 found 8psk2/3 short pilots', st1?.modcod === '8psk2/3' && st1?.short === true && st1?.pilots === true, `${st1?.modcod} short ${st1?.short} pilots ${st1?.pilots}`);
+        check('status card names the code with the frame size', await waitFor(page, () => /8PSK 2\/3 short \(auto\)/.test(document.querySelector('.hd-card[data-type="datv-status"]')?.textContent ?? ''), null, 5000));
+        check('MER bar at the short-frame QEF (6.62 + 0.3 dB)', await waitFor(page, () => /8PSK 2\/3 short needs 6\.92 dB/.test(document.querySelector('.hd-card[data-type="datv-status"]')?.innerHTML ?? ''), null, 5000));
+      }
+      const form = await page.evaluate(() => {
+        const card = document.querySelector('.hd-card[data-type="datv-control"]');
+        const opts = [...card.querySelectorAll('select[aria-label="MODCOD"] option')].map((o) => o.value);
+        const sw = [...card.querySelectorAll('label.ham-switch')].find((l) => l.textContent.includes('Short frames'));
+        return { opts, shortShown: !!sw && !sw.hidden };
+      });
+      check('RX settings offer 8PSK and short frames', form.opts.includes('8psk3/5') && form.opts.includes('8psk9/10') && form.shortShown, JSON.stringify(form));
+    } else {
+      check('RX 1 found qpsk3/4 pilots', st1?.modcod === 'qpsk3/4' && st1?.pilots === true, `${st1?.modcod} pilots ${st1?.pilots}`);
+    }
     check('RX 0 still locked', await page.evaluate(() => window.plutosat.state.status0?.locked === true && window.plutosat.state.rx0?.running === true));
     check('RX 0 on the scope as a dim marker', await waitFor(page, () => {
       const m = document.querySelector('.ps-pan')?.psPan?.spectrum?.markers ?? [];

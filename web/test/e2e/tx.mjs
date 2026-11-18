@@ -187,6 +187,22 @@ try {
   await a.click(`${form} button[type=submit]`);
   await waitFor(a, () => window.plutosat.state.tx0?.config?.sym_rate === 333000, null, 5000);
 
+  // 8PSK and short frames (TX core 1.2, protocol 1.14): offered, the plan follows, 9/10 has no short code
+  await a.selectOption(`${form} select[name=modcod]`, '8psk2/3');
+  await a.check(`${form} input[name=short]`);
+  check('settings: 8PSK 2/3 short, the plan of the edited values', await waitFor(a, (f) => /video \d+ kbit\/s/.test(document.querySelector(`${f} .ps-tx-planline`).textContent), form, 4000),
+    await a.$eval(`${form} .ps-tx-planline`, (e) => e.textContent));
+  await a.click(`${form} button[type=submit]`);
+  check('settings: 8psk2/3 short applied, PLFRAME 5490 symbols', await waitFor(a, () => {
+    const t = window.plutosat.state.tx0;
+    return t?.config?.modcod === '8psk2/3' && t?.config?.short === true && t?.plan?.short === true && Math.abs(t.plan.frame_ms - 5490 / 333.333333) < 0.01;
+  }, null, 5000), await a.evaluate(() => JSON.stringify({ c: window.plutosat.state.tx0?.config?.modcod, p: window.plutosat.state.tx0?.plan?.frame_ms })));
+  await a.selectOption(`${form} select[name=modcod]`, '8psk9/10');
+  check('settings: 9/10 -> the short switch off', await a.evaluate((f) => { const x = document.querySelector(`${f} input[name=short]`); return x.disabled && !x.checked; }, form));
+  await a.selectOption(`${form} select[name=modcod]`, 'qpsk2/3');
+  await a.click(`${form} button[type=submit]`);
+  check('settings: back to qpsk2/3 normal frames', await waitFor(a, () => window.plutosat.state.tx0?.config?.modcod === 'qpsk2/3' && window.plutosat.state.tx0?.config?.short === false, null, 5000));
+
   // arm: the daemon's summary; Go on air needs the checkbox; Cancel switches off
   check('arm: confirmation dialog', await arm(a));
   const text = await a.$eval('dialog.ps-tx-confirm', (d) => d.textContent);

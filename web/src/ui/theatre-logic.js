@@ -2,7 +2,7 @@
 // pictures are shown, what the RX switch buttons say, the peek line of the
 // selected slot, the keys and the remembered sheet position / tab.
 import { RX_STATE_TEXT, lockStage } from './rx-state.js';
-import { modcodLabel, scanText, formatSymRate, formatOffset, formatBitrate } from '../freq.js';
+import { codeLabel, scanText, formatSymRate, formatOffset, formatBitrate } from '../freq.js';
 
 export const SLOTS = 2;
 export const SHEET_SNAPS = { hidden: 20, peek: 112, open: 0.54 };
@@ -79,9 +79,9 @@ export function peekLine(s, { slot, qef = null } = {}) {
   let scan = null;
   if (s?.state === 'searching_modcod' && s.scan) scan = scanText(s.scan);
   else if (s?.state === 'error') scan = s.error || 'Error';
-  else if (s?.state === 'lost' && s.modcod_auto) scan = `Lost lock; holding ${modcodLabel(s.modcod)} before scanning again`;
+  else if (s?.state === 'lost' && s.modcod_auto) scan = `Lost lock; holding ${codeLabel(s.modcod, s.short)} before scanning again`;
   else if (s && !s.running) scan = 'Receiver stopped';
-  const mc = s?.modcod ? modcodLabel(s.modcod) : null;
+  const mc = s?.modcod ? codeLabel(s.modcod, s.short) : null;
   const items = scan ? [] : [
     ['modcod', 'MODCOD', mc ? `${mc}${s.modcod_auto ? ' (auto)' : ''} · pilots ${s.pilots ? 'on' : 'off'}` : '—'],
     ['sr', 'Symbol rate', s ? formatSymRate(s.sym_rate) : '—'],

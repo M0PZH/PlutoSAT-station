@@ -1,13 +1,14 @@
 // The transmitter's configuration (PUT /api/tx/0/config, admin): uplink
-// carrier, NCO offset, symbol rate (the fixed list), MODCOD, pilots,
+// carrier, NCO offset, symbol rate (the fixed list), MODCOD (8PSK and short
+// frames with TX core 1.2: /api/info tx_core), pilots,
 // roll-off, attenuation (with the output estimate, api.md 7.8), callsign,
 // the key-frame buffer (auto / manual ms, 7.4); advanced: Gold code, time
 // limit, mux delay, the unmodulated test carrier. Edited locally, sent with Apply;
 // the plan of the edited values is shown as they change.
 import { Segmented } from 'hamui';
 import { api } from '../../api/rest.js';
-import { symRateLabel, modcodLabel, formatMHz, formatOffset, formatSymRate } from '../../freq.js';
-import { TX_SYM_RATES, TX_MODCODS, ROLLOFFS, ATTEN_MAX_DB, checkTxConfig, downlinkOfUplink, planLine, powerText } from '../../tx/plan.js';
+import { symRateLabel, modcodLabel, hasShort, formatMHz, formatOffset, formatSymRate } from '../../freq.js';
+import { TX_SYM_RATES, txCodes, ROLLOFFS, ATTEN_MAX_DB, checkTxConfig, downlinkOfUplink, planLine, powerText } from '../../tx/plan.js';
 import { el } from '../util.js';
 
 const field = (label, control, help) => el('div', { class: 'ham-field' }, [el('label', { text: label }), control, help]);
@@ -33,8 +34,12 @@ export default {
     const offHelp = el('div', { class: 'ham-field-help' });
     const srSel = el('select', { class: 'ham-select', name: 'sym_rate', 'aria-label': 'Symbol rate' });
     const srHelp = el('div', { class: 'ham-field-help' });
-    const mcSel = el('select', { class: 'ham-select', name: 'modcod', 'aria-label': 'MODCOD' }, TX_MODCODS.map((m) => el('option', { value: m, text: modcodLabel(m) })));
+    const codes = txCodes(store.state.info);
+    const mcSel = el('select', { class: 'ham-select', name: 'modcod', 'aria-label': 'MODCOD' }, codes.modcods.map((m) => el('option', { value: m, text: modcodLabel(m) })));
     const pilots = el('input', { type: 'checkbox', name: 'pilots' });
+    const short = el('input', { type: 'checkbox', name: 'short' });
+    const shortLbl = el('label', { class: 'ham-switch', title: '16200-bit FECFRAMEs (no 9/10)' }, [short, ' Short frames']);
+    shortLbl.hidden = !codes.short;
     const rollEl = el('div', { class: 'ham-seg ham-seg-sm ham-seg-mono' });
     const roll = new Segmented(rollEl, { items: ROLLOFFS.map((r) => ({ value: String(r), label: r.toFixed(2) })), label: 'Roll-off' });
     const atten = el('input', { class: 'ham-input ham-mono', type: 'number', min: 0, max: ATTEN_MAX_DB, step: 0.25, name: 'atten', 'aria-label': 'TX attenuation in dB' });
@@ -60,7 +65,7 @@ export default {
     form.append(
       el('div', { class: 'ps-form-row' }, [field('Uplink MHz', freq, freqHelp), field('Offset kHz', offset, offHelp)]),
       el('div', { class: 'ps-form-row' }, [field('Symbol rate', srSel, srHelp), field('MODCOD', mcSel)]),
-      el('div', { class: 'ps-form-row' }, [field('Roll-off', rollEl), el('div', { class: 'ham-field ps-pilots' }, [el('label', { text: ' ' }), el('label', { class: 'ham-switch' }, [pilots, ' Pilots'])])]),
+      el('div', { class: 'ps-form-row' }, [field('Roll-off', rollEl), el('div', { class: 'ham-field ps-pilots' }, [el('label', { text: ' ' }), el('label', { class: 'ham-switch' }, [pilots, ' Pilots']), shortLbl])]),
       el('div', { class: 'ps-form-row' }, [field('Attenuation dB', atten, attenHelp), field('Callsign', call)]),
       el('div', { class: 'ps-form-row' }, [field('Key-frame buffer', el('div', { class: 'ps-form-row' }, [kfEl, kfMs]), kfHelp)]),
       adv, planEl,
@@ -71,14 +76,14 @@ export default {
     let dirty = false;
     const markDirty = () => { dirty = true; validate(); schedulePlan(); };
     for (const x of [freq, offset, atten, call, gold, timeout, delay, kfMs]) x.addEventListener('input', markDirty);
-    for (const x of [srSel, mcSel, pilots, carrier]) x.addEventListener('change', markDirty);
+    for (const x of [srSel, mcSel, pilots, short, carrier]) x.addEventListener('change', markDirty);
     roll.on('change', markDirty);
     kfMode.on('change', markDirty);
 
     function draft() {
       return {
         freq_hz: Math.round(num(freq.value) * 1e6), offset_hz: Math.round(num(offset.value) * 1e3), sym_rate: +srSel.value, modcod: mcSel.value,
-        pilots: pilots.checked, rolloff: +roll.value, atten_db: num(atten.value), callsign: call.value.trim(),
+        pilots: pilots.checked, ...(codes.short || short.checked ? { short: short.checked } : {}), rolloff: +roll.value, atten_db: num(atten.value), callsign: call.value.trim(),
         gold: +gold.value, timeout_s: +timeout.value, mux_delay_ms: +delay.value, carrier_only: carrier.checked,
         keyframe_mode: kfMode.value, keyframe_ms: num(kfMs.value),
       };
@@ -92,6 +97,9 @@ export default {
 
     function validate() {
       const slot = store.state.tx0;
+      // 9/10 has no short FECFRAME
+      short.disabled = !hasShort(mcSel.value);
+      if (short.disabled) short.checked = false;
       const d = draft();
       const chk = checkTxConfig(d, slot?.limits);
       const errs = [...chk.errors];
@@ -136,7 +144,7 @@ export default {
         const d = draft(), n = ++planSeq;
         const ac = tx.prefs.acodec === 'aac' ? 'aac' : 'opus';
         try {
-          const p = await api.txPlan({ sym_rate: d.sym_rate, modcod: d.modcod, pilots: d.pilots, rolloff: d.rolloff, audio_codec: ac });
+          const p = await api.txPlan({ sym_rate: d.sym_rate, modcod: d.modcod, pilots: d.pilots, ...(d.short ? { short: true } : {}), rolloff: d.rolloff, audio_codec: ac });
           if (n !== planSeq) return;
           const r = p.recommended || {};
           planEl.textContent = `Plan: ${planLine(p)} · ${r.width}x${r.height} ${r.fps} fps, key frame every ${r.keyint_s} s · delay ${p.mux?.delay_ms?.toFixed(0)} ms`;
@@ -160,8 +168,10 @@ export default {
       const preset = rates.find((r) => Math.abs(r - c.sym_rate) < 1);
       if (!preset && c.sym_rate) srSel.append(el('option', { value: String(c.sym_rate), text: `${symRateLabel(c.sym_rate)} (configured)` }));
       srSel.value = String(preset ?? c.sym_rate);
+      if (c.modcod && ![...mcSel.options].some((o) => o.value === c.modcod)) mcSel.append(el('option', { value: c.modcod, text: modcodLabel(c.modcod) }));
       mcSel.value = c.modcod ?? 'qpsk2/3';
       pilots.checked = !!c.pilots;
+      short.checked = !!c.short;
       roll.select(String(c.rolloff ?? 0.35), { silent: true });
       atten.value = String(c.atten_db ?? 30);
       call.value = c.callsign ?? '';

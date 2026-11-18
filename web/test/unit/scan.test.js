@@ -23,3 +23,23 @@ test('scanText: PLS header search, hint, sweep, no PLS decoder', () => {
   assert.equal(scanText(old), 'Trying QPSK 2/3, pilots on (3/22, pass 1) · 0.2 / 0.4 s');
   assert.equal(scanText({ ...old, pls: true, unsupported: '8psk2/3' }), 'Trying QPSK 2/3, pilots on (3/22, pass 1) · 0.2 / 0.4 s · PLS: 8psk2/3 (not supported)');
 });
+
+test('8PSK and short FECFRAMEs (protocol 1.14): labels, scan text, QEF thresholds', async () => {
+  const { codeLabel, hasShort, qefModcod, SHORT_QEF_DB } = await import('../../src/freq.js');
+  const dvbs2 = await import('hamui/src/js/ham/dvbs2.js');
+  assert.equal(codeLabel('8psk2/3', false), '8PSK 2/3');
+  assert.equal(codeLabel('qpsk1/4', true), 'QPSK 1/4 short');
+  assert.equal(codeLabel('auto', true), 'auto');
+  assert.ok(hasShort('8psk8/9') && hasShort('qpsk1/4') && !hasShort('qpsk9/10') && !hasShort('8psk9/10') && !hasShort('auto'));
+  const h = { ...base, mode: 'headers', detected: true, modcod: '8psk2/3', short: true, quiet_passes: 0, sweep_after: 3,
+    last_decode: { modcod: '8psk2/3', pilots: true, short: true, supported: true, confident: true, run: 2, age_s: 0.1 } };
+  assert.equal(scanText(h), 'PLS hint: trying 8PSK 2/3 short, pilots on · 0.2 / 0.4 s · last PLS: 8PSK 2/3 short, pilots on ×2, 0.1 s ago');
+  // EN 302 307 Table 13 (normal frames), + 0.2..0.3 dB for short frames (clause 6)
+  assert.equal(qefModcod(dvbs2.getModcod, '8psk3/5', false).esn0, 5.5);
+  assert.equal(qefModcod(dvbs2.getModcod, '8psk9/10', false).esn0, 10.98);
+  const s = qefModcod(dvbs2.getModcod, '8psk2/3', true);
+  assert.equal(s.name, '8PSK 2/3 short');
+  assert.ok(Math.abs(s.esn0 - (6.62 + SHORT_QEF_DB)) < 1e-9 && SHORT_QEF_DB >= 0.2 && SHORT_QEF_DB <= 0.3);
+  assert.equal(qefModcod(dvbs2.getModcod, 'qpsk1/4', true).esn0, -2.35 + SHORT_QEF_DB);
+  assert.equal(qefModcod(dvbs2.getModcod, null, false), null);
+});

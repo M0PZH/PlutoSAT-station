@@ -11,7 +11,7 @@ import { VideoStage, BottomSheet, LockStatus, Tabs, dvbs2 } from 'hamui';
 import { widgets, resolveOptions } from 'hamui-dashboard';
 import { mountSlotVideo } from './slot-video.js';
 import { el, kvGrid } from './util.js';
-import { unavailableReason, modcodLabel } from '../freq.js';
+import { unavailableReason, qefModcod } from '../freq.js';
 import {
   SLOTS, SHEET_SNAPS, SHEET_SNAPS_NARROW_PEEK, TABS, runningOf, entrySlot, stageVisible, overridesFrom, slotButton, peekLine, theatreKey, loadPrefs, savePrefs, PREFS_KEY,
 } from './theatre-logic.js';
@@ -392,7 +392,7 @@ export class Theatre {
     if (!this.root) return;
     const st = this.store.state, n = st.slot;
     const s = st[`status${n}`];
-    const m = s?.modcod ? dvbs2.getModcod(modcodLabel(s.modcod)) : null;
+    const m = qefModcod(dvbs2.getModcod, s?.modcod, s?.short);
     const p = peekLine(s, { slot: st[`rx${n}`], qef: m?.esn0 ?? null });
     const k = this.peek;
     k.slotEl.textContent = `RX ${n}`;

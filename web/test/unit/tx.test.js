@@ -239,7 +239,7 @@ test('glass-to-air estimate and rx0 settings for watching the own signal', () =>
   assert.equal(glassToAirMs({ encodeMs: 20, rttMs: 14, daemonToAirMs: 115, auBytes: 5000, capacityBps: 1322253 }), 20 + 7 + 115 + (5000 * 8 / 1322253) * 1000);
   assert.equal(glassToAirMs({ encodeMs: null, daemonToAirMs: 100 }), null);
   const c = { freq_hz: 2405.5e6, offset_hz: 1.25e6, sym_rate: 125000, modcod: 'qpsk1/2', pilots: false, rolloff: 0.35, gold: 0 };
-  assert.deepEqual(rxForTx(c, { hardware: 'sim' }).patch, { sym_rate: 125000, modcod: 'qpsk1/2', pilots: false, rolloff: 0.35, gold: 0, offset_hz: 1250000 });
+  assert.deepEqual(rxForTx(c, { hardware: 'sim' }).patch, { sym_rate: 125000, modcod: 'qpsk1/2', pilots: false, short: false, rolloff: 0.35, gold: 0, offset_hz: 1250000 });
   // via QO-100: downlink 10495 MHz, LNB 9750 -> IF 745 MHz, RX LO 744.5 -> +500 kHz
   const q = rxForTx(c, { hardware: 'board', rxLoHz: 744.5e6, lnbLo: 9750e6 });
   assert.equal(q.loop, false);

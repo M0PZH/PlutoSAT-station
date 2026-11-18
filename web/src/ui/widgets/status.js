@@ -1,7 +1,7 @@
 // Receiver status of the selected slot: lock steps, MODCOD search, MER
 // against the MODCOD threshold, frequency offset, BER, counters, TS rate.
 import { LockStatus, MerMeter, TrendChart, dvbs2 } from 'hamui';
-import { modcodLabel, scanText, formatSymRate, formatOffset, formatBitrate, formatBer, unavailableReason } from '../../freq.js';
+import { codeLabel, qefModcod, scanText, formatSymRate, formatOffset, formatBitrate, formatBer, unavailableReason } from '../../freq.js';
 import { el, kvGrid } from '../util.js';
 import { RX_STATE_TEXT, lockStage } from '../rx-state.js';
 
@@ -71,14 +71,15 @@ export default {
       if (s?.state === 'searching_modcod' && s.scan) {
         scanEl.textContent = scanText(s.scan);
       } else if (s?.state === 'error') scanEl.textContent = s.error || 'error';
-      else if (s?.state === 'lost' && s.modcod_auto) scanEl.textContent = `Lost lock; holding ${modcodLabel(s.modcod)} before scanning again`;
+      else if (s?.state === 'lost' && s.modcod_auto) scanEl.textContent = `Lost lock; holding ${codeLabel(s.modcod, s.short)} before scanning again`;
       else scanEl.textContent = '';
       scanEl.dataset.tone = s?.state === 'error' ? 'tx' : '';
 
-      const mc = s?.modcod ? modcodLabel(s.modcod) : null;
+      // the MER bar's threshold: the code's QEF Es/N0 (short frames: + SHORT_QEF_DB)
+      const mc = s?.modcod ? codeLabel(s.modcod, s.short) : null;
       if (mc && mc !== lastModcod) {
         lastModcod = mc;
-        const m = dvbs2.getModcod(mc);
+        const m = qefModcod(dvbs2.getModcod, s.modcod, s.short);
         if (m) {
           mer.setModcod(m);
           trend?.setThresholds([{ value: m.esn0, color: 'warn', label: `${m.name} QEF ${m.esn0.toFixed(2)} dB` }]);

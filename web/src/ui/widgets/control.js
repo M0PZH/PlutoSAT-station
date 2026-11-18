@@ -1,8 +1,8 @@
-// Settings of the selected receive slot: frequency, symbol rate, MODCOD,
-// pilots, roll-off, start / stop. Fields are edited locally and sent with
+// Settings of the selected receive slot: frequency, symbol rate, MODCOD
+// (8PSK on RX core 2.1), pilots, short frames (2.1), roll-off, start / stop. Fields are edited locally and sent with
 // Apply (the daemon restarts a running slot with the new configuration).
 import { Segmented } from 'hamui';
-import { SYM_RATE_PRESETS, checkSymRate, checkSymRateTotal, unavailableReason, symRateLabel, offsetFor, downlinkOfSlot, modcodLabel, formatMHz, formatOffset } from '../../freq.js';
+import { SYM_RATE_PRESETS, checkSymRate, checkSymRateTotal, unavailableReason, symRateLabel, offsetFor, downlinkOfSlot, modcodLabel, hasShort, formatMHz, formatOffset } from '../../freq.js';
 import { el, showError } from '../util.js';
 
 const field = (label, control, help) => el('div', { class: 'ham-field' }, [el('label', { text: label }), control, help]);
@@ -41,6 +41,10 @@ export default {
     for (const m of info.modcods || []) mcSel.append(el('option', { value: m, text: modcodLabel(m) }));
     const pilots = el('input', { type: 'checkbox' });
     const pilotsLbl = el('label', { class: 'ham-switch' }, [pilots, ' Pilots']);
+    // short FECFRAMEs (16200 bits): only on a receiver core that has them (info.short_frames, 2.1)
+    const short = el('input', { type: 'checkbox' });
+    const shortLbl = el('label', { class: 'ham-switch' }, [short, ' Short frames']);
+    shortLbl.hidden = !info.short_frames;
     const rollEl = el('div', { class: 'ham-seg ham-seg-sm ham-seg-mono' });
     const roll = new Segmented(rollEl, { items: (info.rolloffs || [0.35, 0.25, 0.2]).map((r) => ({ value: String(r), label: r.toFixed(2) })), label: 'Roll-off' });
     // advanced
@@ -56,7 +60,7 @@ export default {
 
     form.append(
       el('div', { class: 'ps-form-row' }, [field('Downlink MHz', freq, freqHelp), field('Symbol rate', srSel, srHelp)]),
-      el('div', { class: 'ps-form-row' }, [field('MODCOD', mcSel), field('Roll-off', rollEl), el('div', { class: 'ham-field ps-pilots' }, [el('label', { text: ' ' }), pilotsLbl])]),
+      el('div', { class: 'ps-form-row' }, [field('MODCOD', mcSel), field('Roll-off', rollEl), el('div', { class: 'ham-field ps-pilots' }, [el('label', { text: ' ' }), pilotsLbl, shortLbl])]),
       adv,
       el('div', { class: 'ps-form-actions' }, [startBtn, el('span', { class: 'ham-spacer' }), apply]),
       msg,
@@ -65,7 +69,7 @@ export default {
     let dirty = false;
     const markDirty = () => { dirty = true; validate(); };
     for (const x of [freq, gold, iters, ddc]) x.addEventListener('input', markDirty);
-    for (const x of [srSel, mcSel, pilots]) x.addEventListener('change', markDirty);
+    for (const x of [srSel, mcSel, pilots, short]) x.addEventListener('change', markDirty);
     roll.on('change', markDirty);
 
     const symRate = () => +srSel.value;
@@ -102,6 +106,10 @@ export default {
       }
       pilots.disabled = mcSel.value === 'auto';
       pilotsLbl.title = pilots.disabled ? 'The MODCOD scan tries both' : '';
+      // auto: the scan follows the PLS decoder (frame size included); 9/10 has no short code
+      short.disabled = mcSel.value === 'auto' || !hasShort(mcSel.value);
+      if (!hasShort(mcSel.value) && mcSel.value !== 'auto') short.checked = false;
+      shortLbl.title = mcSel.value === 'auto' ? 'The MODCOD scan reads the frame size from the headers' : short.disabled ? 'No short FECFRAME for 9/10' : '16200-bit FECFRAMEs';
       apply.disabled = !ok || !dirty || !store.state[`rx${n}`]?.available;
       return ok;
     }
@@ -121,8 +129,11 @@ export default {
       srOther.hidden = !!preset || !c.sym_rate;
       if (!preset && c.sym_rate) { srOther.value = String(c.sym_rate); srOther.textContent = `${symRateLabel(c.sym_rate)} (configured)`; }
       srSel.value = preset ? String(preset) : String(c.sym_rate ?? '');
+      // a configured MODCOD this core does not offer (config file) is shown as it is
+      if (c.modcod && c.modcod !== 'auto' && ![...mcSel.options].some((o) => o.value === c.modcod)) mcSel.append(el('option', { value: c.modcod, text: `${modcodLabel(c.modcod)} (not supported)` }));
       mcSel.value = c.modcod ?? 'auto';
       pilots.checked = !!c.pilots;
+      short.checked = !!c.short;
       roll.select(String(c.rolloff ?? 0.35), { silent: true });
       gold.value = c.gold ?? 0; iters.value = c.iterations ?? 30; ddc.value = c.ddc_gain ?? 4;
       msg.textContent = '';
@@ -138,6 +149,7 @@ export default {
         sym_rate: symRate(),
         modcod: mcSel.value,
         pilots: pilots.checked,
+        ...(info.short_frames || short.checked ? { short: short.checked && mcSel.value !== 'auto' } : {}),
         rolloff: +roll.value,
         gold: +gold.value, iterations: +iters.value, ddc_gain: +ddc.value,
       };
