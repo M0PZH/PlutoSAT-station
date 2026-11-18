@@ -2526,12 +2526,16 @@ the downlink hears the own SSB / CW / tones; the background FT8 / FT4
 decoder decodes the own messages. (DATV transmit's simulation feeds the
 DVB-S2 receiver instead, 7.6.)
 
-### 8.6 Hardware status
+### 8.6 Hardware
 
-Protocol 1.11 is implemented and tested against the simulated core
-(`tests/nbtx_e2e.rs`); the board driver waits for the iqtx core's
-register map (`regs/iqtx.toml`): until then `available` is false on the
-board.
+The board driver (`nbtx/hw.rs`) follows `iqtx/README.md` (core 1.x, UIO
+device `iqtx`, registers at 0x7C550000, the 1 MB ring at 0x3E700000): 48
+kS/s (RATE 50), a 5.3 ms start / stop ramp (RAMP 8), GAIN 1.0, FINC from
+the dial's offset to the TX LO; the TX source mux is switched to IQ at
+the start and back to DVB-S2 at the stop. The daemon keeps 60 ms queued
+in the ring. Tested against the simulated core (`tests/nbtx_e2e.rs`) and
+a register mock; not yet on the board. A daemon built without
+`regs/iqtx.toml` reports `available: false` on the board.
 
 ---
 
