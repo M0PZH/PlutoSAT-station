@@ -38,7 +38,21 @@ function concat(parts) {
   return y;
 }
 
-function roundTrip({ name, speechRate, modemRate, snrDb = null, block = 0.02, limit }) {
+/** Shifts a real signal by f Hz (Hilbert FIR, 255 taps): a mistuned SSB receiver. */
+function shift(x, f, rate) {
+  const L = 255, c = (L - 1) / 2, h = new Float32Array(L);
+  for (let k = 0; k < L; k++) { const t = k - c; h[k] = t % 2 === 0 ? 0 : 2 / (Math.PI * t) * (0.54 - 0.46 * Math.cos(2 * Math.PI * k / (L - 1))); }
+  const y = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) {
+    let q = 0;
+    for (let k = 0; k < L; k += 2) if (i - k >= 0) q += h[k] * x[i - k];   // the odd-offset taps (c = 127 is odd)
+    const ph = 2 * Math.PI * f * i / rate;
+    y[i] = (i >= c ? x[i - c] : 0) * Math.cos(ph) - q * Math.sin(ph);
+  }
+  return y;
+}
+
+function roundTrip({ name, speechRate, modemRate, snrDb = null, gain = 1, freqHz = 0, block = 0.02, limit }) {
   const speech = speechRate === 16000 ? speech16k : resampleLinear(speech16k, 16000, speechRate);
   const tx = rade.tx({ speechRate, modemRate });
   tx.logFeatures();
@@ -50,12 +64,14 @@ function roundTrip({ name, speechRate, modemRate, snrDb = null, block = 0.02, li
   const txMs = performance.now() - t0;
   const modem = concat(parts);
   const lead = new Float32Array(modemRate);
-  const ch = concat([lead, modem, lead]);
+  let ch = concat([lead, modem, lead]);
+  if (freqHz) ch = shift(ch, freqHz, modemRate);
+  if (gain !== 1) ch = ch.map((v) => v * gain);
   let peak = 0, pow = 0;
   for (const v of modem) { peak = Math.max(peak, Math.abs(v)); pow += v * v; }
   pow /= modem.length;
   if (snrDb != null) {
-    const sigma = Math.sqrt(pow / 10 ** (snrDb / 10) * (modemRate / 2) / 3000);
+    const sigma = gain * Math.sqrt(pow / 10 ** (snrDb / 10) * (modemRate / 2) / 3000);
     for (let i = 0; i < ch.length; i++) ch[i] += sigma * gauss();
   }
   const rx = rade.rx({ modemRate, speechRate });
@@ -89,6 +105,9 @@ fail += !base.ok;
 fail += !roundTrip({ name: '48 kHz speech / 12 kHz modem (browser), clean', speechRate: 48000, modemRate: 12000, limit: 0.15 }).ok;
 fail += !roundTrip({ name: '48 kHz speech / 48 kHz modem, clean', speechRate: 48000, modemRate: 48000, limit: 0.15 }).ok;
 fail += !roundTrip({ name: '16 kHz / 8 kHz, AWGN 3 dB SNR (3 kHz)', speechRate: 16000, modemRate: 8000, snrDb: 3, limit: 0.3 }).ok;
+fail += !roundTrip({ name: '16 kHz / 8 kHz, -30 dB level, AWGN 3 dB', speechRate: 16000, modemRate: 8000, snrDb: 3, gain: 0.03, limit: 0.3 }).ok;
+fail += !roundTrip({ name: '16 kHz / 8 kHz, mistuned +45 Hz', speechRate: 16000, modemRate: 8000, freqHz: 45, limit: 0.15 }).ok;
+fail += !roundTrip({ name: '16 kHz / 8 kHz, mistuned -45 Hz', speechRate: 16000, modemRate: 8000, freqHz: -45, limit: 0.15 }).ok;
 
 if (nativeTx && nativeRx) {
   // the host reference build (csrc/build-native.sh) on the same input
