@@ -21,6 +21,7 @@ pub mod gate;
 #[cfg(feature = "rade")]
 pub mod rade;
 pub mod resample;
+pub mod rest;
 pub mod store;
 pub mod worker;
 

@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.12)
+# plutosatd API (protocol version 1.13)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -34,10 +34,12 @@ TS at the channel capacity. Protocol 1.11 adds narrowband transmit
 (section 8): SSB, CW, FT8 / FT4 and test tones through the PL IQ
 transmitter, exclusive with DATV transmit. Protocol 1.12 adds the
 QO-100 beacon lock (section 6.7): a narrowband channel parked on a beacon
-measures the LNB's drift, and every receiver takes it out. Clients must ignore unknown JSON fields,
+measures the LNB's drift, and every receiver takes it out. Protocol 1.13
+adds the background recorder (section 6.6): unattended recording of a
+narrowband channel (SSB, CW, RADE digital voice). Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 14 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 13 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -1208,6 +1210,27 @@ max_correction_hz = 20000     # largest correction
 min_snr_db = 10               # measurements below: misses (dB per estimator bin)
 lost_s = 60                   # without a good measurement this long: search again
 apply_datv = true             # correct the DATV receive slots too
+[recorder]                    # background recorder (section 6.6; admin: PUT /api/recorder)
+dir = "/var/lib/plutosat/recordings"   # one directory per over
+max_mb = 2000                 # storage limit (10^6 bytes): oldest overs deleted first
+retention_days = 30           # older overs deleted (0: no age limit)
+nice = 19                     # of the post-processing (RADE decoding) thread
+decode = true                 # decode new RADE overs automatically
+[[recorder.channels]]         # each enabled one takes a narrowband channel of its own
+id = "rade"                   # 1..16 of a-z 0-9 - _
+enabled = false
+mode = "rade"                 # "rade" (RADE V1 in USB, recorded while in sync), "usb", "lsb", "cw" (while over the noise floor)
+freq_hz = 739640000           # dial (IF; 10489.640 MHz with the 9750 MHz LNB)
+filter_hz = 0                 # 0: the mode's (RADE 3000, SSB 2700, CW 500)
+agc = "slow"
+cw_pitch_hz = 700
+pre_roll_s = 2.0              # audio kept before the signal (0..3; RADE: latents re-demodulated as far back)
+post_roll_s = 1.5             # and after it (0..10)
+open_db = 8                   # power gate (usb, lsb, cw): opens this far over the noise floor,
+close_db = 4                  #   signal present while this far over it,
+hang_s = 0                    #   closes after this long without (0: SSB 3 s, CW 5 s)
+min_s = 1.0                   # overs with less signal are not kept
+max_s = 600                   # longer overs are split
 
 [tx]                          # DATV transmit (section 7): the slot config, plus
 enabled = true
@@ -1261,6 +1284,10 @@ mode = "board"                # "board" or "sim" (simulated cores, for front-end
 # sim_lnb_offset_hz = 0       # sim: the LNB's frequency error (6.7): every downlink signal arrives this far off,
 # sim_lnb_drift_hz_s = 0      #   drifting this fast, plus a random walk of this RMS per sqrt(s)
 # sim_lnb_walk_hz = 0
+# sim_rade_speech = "brian_g8sez.wav"  # sim: a RADE V1 station sending this speech (16 kHz mono WAV) on the narrowband band,
+# sim_rade_downlink_hz = 10489640000   #   at this dial, level and repeat period
+# sim_rade_level_dbfs = -86            #   (the receiver estimates about 5 dB SNR)
+# sim_rade_period_s = 20
 ```
 
 `plutosatd --sim` runs the whole daemon against simulated hardware on a
@@ -1298,7 +1325,7 @@ filters, written to rings in DDR. The daemon uses them like this:
 
 | nbiq channel | rate | use |
 |---|---|---|
-| 0..3 | 48 kS/s | the users' receivers: one channel per session, at most 4 at once; background owners (the FT8 decoder, 6.5; the beacon lock, 6.7) take one each |
+| 0..3 | 48 kS/s | the users' receivers: one channel per session, at most 4 at once; background owners (the FT8 decoder, 6.5; recorder channels, 6.6; the beacon lock, 6.7) take one each |
 | 4 | 600 kS/s | the overview of the transponder: the PL FFT's `nb.spectrum` (146.5 Hz bins, 600 kHz span) |
 
 A session demodulates on the ARM (USB, LSB, CW; AGC) and sends 12 kHz
@@ -1525,7 +1552,7 @@ the receive threads come first) on one A9 core at the end of each slot;
 the narrowband thread only queues the audio (2048 blocks; `blocks_dropped`
 counts what did not fit). `ft8.passes` (2) bounds the decode / subtract
 passes; each pass that finds nothing new ends the decode. Measured on the
-board, section 6.6.
+board, section 6.8.
 
 `GET /api/ft8` (user): the status.
 
@@ -1584,52 +1611,133 @@ dial, keyed by the host's wall clock: `CQ DL1SIM JO62` (FT8, even slots,
 1600 Hz) and `CQ DL2SIM JO31` (FT4, every slot, -98 dBFS, 2200 Hz); with
 `mode = "FT4"` the decoder finds the FT4 one.
 
-### 6.6 Measured on the board
+### 6.6 Background recorder
 
-pluto2 (2026-11-04), digital loopback, a test carrier at -2.0 dBFS,
-`nb.source = "rx0"` (the AD9363's digital loopback feeds rx0 only: rx1
-delivers zeros then), four USB sessions tuned so that the carrier sounds
-at 1000, 1200, 1400, 1600 Hz (session 0 opened 30 kHz away and tuned
-there: one re-centre), both spectra at 30 fps; daemon CPU from /proc (one
-A9 core = 100 %):
+Recorder channels record a narrowband channel unattended, only while there
+is a signal, independent of any browser (off by default: `[recorder]`,
+section 5, or `PUT /api/recorder` as admin). Each enabled channel takes a
+narrowband channel of its own, like the FT8 decoder's (`"channel"`
+source): one of the four user channels, channel table owner
+`{"kind": "background", "name": "rec:<id>"}`, not a session, retried
+every 3 s while all are taken. Several recorder channels can be
+configured (at most 8; each enabled one needs a free channel). Like
+every narrowband channel, a recorder's follows the beacon lock's
+correction (6.7): its dial is the downlink frequency minus the LNB's
+drift. RADE's receiver tracks the lock's ramp (at most `slew_hz_s` on top
+of the drift, 0.5 Hz/s by default; tested to 2 Hz/s) without losing sync.
 
-| | CPU (daemon) | narrowband thread |
-|---|---|---|
-| 1 session | 5.3 % | 3.9 % |
-| 4 sessions | 20.7 % | 14.6 % (3.3-3.4 % per session) |
-| 4 sessions + overview + wideband spectrum (30 fps each) | 33.6 % | 14.9 % (spectrum thread 9.8 %) |
-| as above + a zoom (11.7 fps) | 38.9 % | 19.3 % (the zoom: +4.3 %) |
-| spectra only | 13.2 % | 0.7 % (spectrum thread 9.3 %) |
-
-The rest is the network side (the tokio thread: WebSocket writes, about
-1.5 % per audio client and per 30 fps f32 spectrum stream). Audio tones
-at the expected frequencies (to 0.25 Hz), no gaps, 33.3 messages/s;
-meters: passband -1.99 dBFS, channel -2.00 dBFS; ring read -> WebSocket
-write 1.56 ms mean, 6.5 ms p99, 8.9 ms max; overview peak -2.24 dBFS
-(0.25 dB scalloping), wideband -2.04, zoom -2.01. FFT: wideband NAVG 25,
-overview NAVG 1, both at 30.0 fps, 94.5 % of the FFT in use; the result
-readout over AXI-Lite takes 0.87 ms per frame (60 frames/s: 5 % of the FFT
-time; with the dB conversion and encoding it is the spectrum thread's
-9.3 % of a core).
-
-**FT8 / FT4 decoder** (pluto2, 2026-11-04; the board's clock is not
-NTP-synchronised, it says 2024: real FT8 signals would be missed, the
-simulated ones are keyed by the same clock). CPU time per decoded slot
-(`cpu_ms`, thread CPU time of `ft8d`), threads from /proc (% of one A9
-core):
-
-| | per slot | `ft8d` | narrowband thread |
+| `mode` | records while | stores | post-processing |
 |---|---|---|---|
-| board hardware, channel source, rx1 at 739.544 MHz, FT8, 2 passes, no decodes | 0.47 s (max 0.51) | 3.3 % | 3.5 % (the decoder's channel 2.9 %) |
-| `--sim`, FT8, one decode per slot: 1 pass | 0.72 s | | |
-| `--sim`, FT8, one decode per slot: 2 or 3 passes | 1.07 s (max 1.11) | 7.4 % | 15 % (the simulated band) |
-| `--sim`, FT4, one decode per slot: 1 / 2 / 3 passes | 0.65 / 1.02 / 0.93 s | | |
+| `"usb"`, `"lsb"`, `"cw"` | the passband level (before the AGC) is `open_db` over the noise floor for 300 ms; open while `close_db` over it; closed after `hang_s` without | the audio | none |
+| `"rade"` | RADE V1 (FreeDV 2.0, `docs/rade.md`) is in sync | the audio and the demodulated latent symbols | RADE decoder + FARGAN -> speech |
 
-Busier slots cost more: plutosat-ft8's own measurements on this board
-(`crates/plutosat-ft8/README.md`, "Performance") give 3.2 s for a busy
-20 m slot with 27 decodes at 2 passes (1.5 s with 1 pass): about a fifth
-of one core over the 15 s slot; FT4 with 15 signals 2.1 s per 7.5 s slot
-(28 %). The other core stays free. No blocks were dropped.
+The noise floor is the 10th percentile of the last 5 minutes of level
+readings (10 per second); the gate starts working after 5 s. An over is
+the signal plus `pre_roll_s` before (from a ring of the last 7 s, not
+before the previous over's end) and `post_roll_s` after it; overs with
+less than `min_s` of signal are dropped, longer than `max_s` are split.
+RADE: the latents of the frames that went by while the receiver acquired
+sync are demodulated again at sync, as far back as the pre-roll goes, so
+the decoded speech starts with the over; frames whose pilots fail are kept
+only if a good frame follows (the receiver holds sync 3 s after a signal
+ends: that is not stored). In the post-processing RADE's unique-word check
+applies (more than 7 UW errors in a second restarts the decoder); an over
+whose first second fails and that fails in most seconds was a false sync
+and is deleted (`recorder.deleted`, reason `"false_sync"`).
+
+**Storage** (`recorder.dir`): one directory per over, named by its UTC
+start and channel id (`20261118T120102.345Z-rade`): `meta.json` (the over
+object), `audio.wav` (8 kHz 16-bit mono: 16 kB/s), RADE also `rade.sym`
+(the latents as half floats: 4.1 kB/s, `docs/rade.md`) and, once decoded,
+`speech.wav` (16 kHz 16-bit mono, aligned with `audio.wav`). The size
+limit `max_mb` and the age limit `retention_days` delete the oldest overs
+first (checked after each over and every minute). Overs cut short by a
+restart are closed at the next start; pending decodes are resumed.
+
+**Threads.** One per recorder channel in real time (`rec-<id>`, nice 5:
+the 12 kHz audio to 8 kHz, the detector, the files); one shared
+post-processing thread (`recpost`, nice `recorder.nice` = 19, one core at
+most, slower than real time is fine) decodes the RADE overs in order.
+CPU on the board: section 6.8.
+
+`GET /api/recorder` (user): the status.
+
+```json
+{
+  "rade_available": true,                     // built with RADE
+  "error": null,                              // e.g. the store directory cannot be created
+  "store": {"dir": "/var/lib/plutosat/recordings", "open": true, "overs": 12, "used_mb": 8.4, "max_mb": 2000, "retention_days": 30},
+  "channels": [
+    {"id": "rade", "mode": "rade", "enabled": true, "state": "running",   // "off" | "waiting" | "running" | "error"
+     "error": null, "freq_hz": 739640000, "downlink_hz": 10489640000, "channel": 0, "session": 3,
+     "live": {"sync": true, "snr_db": 6.2, "freq_offset_hz": -3.1,          // RADE; power gate: "gate", "level_dbfs", "floor_dbfs"
+              "recording": {"id": "20261118T120102.345Z-rade", "duration_s": 4.2, "signal": true, "signal_s": 2.1},
+              "overs": 12, "discarded": 1},
+     "blocks_dropped": 0}
+  ],
+  "post": {"pending": 0, "current": {"state": "idle"}},   // or {"id": ..., "job": "decode" | "redemod"}
+  "config": { ... the [recorder] keys ... }
+}
+```
+
+`PUT /api/recorder` (admin): any `[recorder]` keys; `channels`, when
+given, replaces the list (each entry completed with the defaults). `400`
+for invalid values. Channels whose settings changed start again (an over
+being recorded on them is closed); a new `dir` opens that store. Returns
+the status; `recorder` subscribers get it as `recorder.status`. The change
+is not written to the configuration file.
+
+`GET /api/recorder/overs?recorder=<id>&before=<UTC s>&limit=<n>` (user):
+`{"overs": [...], "total": n}`, newest first (default limit 100). An over:
+
+```json
+{
+  "id": "20261118T120102.345Z-rade", "recorder": "rade", "mode": "rade",
+  "state": "done",                           // "recording" | "done"
+  "start": 1794974102.345,                   // UTC of the first audio sample (pre-roll included)
+  "signal_start": 1794974104.300,            // where the signal was detected
+  "duration_s": 13.3, "signal_s": 9.5,       // audio; with signal (gate open / RADE frames x 0.12 s)
+  "freq_hz": 739640000, "downlink_hz": 10489640000, "audio_rate": 8000, "bytes": 245760,
+  "info": {                                  // RADE:
+    "frames": 79, "frames_backfilled": 4, "frames_held": 0, "syncs": 1,
+    "snr_db": {"min": -1.2, "median": 6.5, "max": 8.0, "mean": 5.9},
+    "freq_offset_hz": {"first": -3.0, "last": -2.8},
+    "eoo": true, "eoo_bits": "1001...", "eoo_quality": 0.9    // the 180 end-of-over bits (hard), mean |soft|
+                                             // after a re-demodulation also "redemod": {"shift_hz", "shifts_hz", "result"}
+  },                                         // power gate: {"level_dbfs": {"mean", "max"}, "floor_dbfs"}
+  "post": {"state": "done",                  // "none" | "pending" | "running" | "done" | "failed"
+           "error": null, "cpu_s": 8.6, "rtf": 0.91, "at": 1794974130.1,
+           "info": {"frames": 79, "segments": 1, "speech_s": 9.4, "uw_seconds": 9, "uw_fail_s": 0}}
+}
+```
+
+`GET /api/recorder/overs/<id>` (user): the over. `GET
+/api/recorder/overs/<id>/files/<name>` (user): `audio.wav`, `speech.wav`
+(`audio/wav`), `rade.sym`, `rade.rt.sym` (the real-time symbols kept after
+a re-demodulation); HTTP ranges (`206`) for seeking. `DELETE
+/api/recorder/overs/<id>` (admin; `409` while it is recorded or decoded).
+`POST /api/recorder/overs/<id>/decode` (admin): decode again.
+`POST /api/recorder/overs/<id>/redemod` (admin, RADE; body optional
+`{"shifts_hz": [0, -90, 90]}`, 1..9 shifts within +-500 Hz): demodulate the
+stored audio again offline, once per frequency shift (the receiver pulls in
++-50 Hz; the shifts widen that), with the start re-demodulation at every
+sync, keep the shift with the most good frames (the real-time symbols are
+kept as `rade.rt.sym`), then decode. For overs the real-time receiver
+caught late or mistuned.
+
+**WebSocket**: subscribe to `recorder`. On subscribing and after `PUT`:
+`{"type": "recorder.status", ...}`. `{"type": "recorder.over", "over":
+{...}}` when an over starts, ends, and its post-processing starts and
+ends; `{"type": "recorder.deleted", "id": ..., "reason": "too_short" |
+"false_sync" | "retention" | "deleted"}`.
+
+**`--sim`**: `hardware.sim_rade_speech` (a 16 kHz mono WAV, e.g. rade_c's
+`wav/brian_g8sez.wav` from `crates/plutosat-rade/fetch-sources.sh`) adds a
+RADE V1 station to the simulated band: the speech encoded once at start,
+sent in USB at `sim_rade_downlink_hz` (10489.640 MHz, the default
+recorder channel's dial) at `sim_rade_level_dbfs` (-86 dBFS: about 7 dB
+SNR in 3 kHz) every `sim_rade_period_s` (20 s; the first over begins when
+the narrowband core opens).
 
 ### 6.7 Beacon lock (1.12)
 
@@ -1811,6 +1919,52 @@ decoded in every slot, also during the ramp; rx0 locked throughout, its
 DDC moved in steps of at most 0.05 Hz, its frequency error from 17 Hz to
 below 1 Hz.
 
+### 6.8 Measured on the board
+
+pluto2 (2026-11-04), digital loopback, a test carrier at -2.0 dBFS,
+`nb.source = "rx0"` (the AD9363's digital loopback feeds rx0 only: rx1
+delivers zeros then), four USB sessions tuned so that the carrier sounds
+at 1000, 1200, 1400, 1600 Hz (session 0 opened 30 kHz away and tuned
+there: one re-centre), both spectra at 30 fps; daemon CPU from /proc (one
+A9 core = 100 %):
+
+| | CPU (daemon) | narrowband thread |
+|---|---|---|
+| 1 session | 5.3 % | 3.9 % |
+| 4 sessions | 20.7 % | 14.6 % (3.3-3.4 % per session) |
+| 4 sessions + overview + wideband spectrum (30 fps each) | 33.6 % | 14.9 % (spectrum thread 9.8 %) |
+| as above + a zoom (11.7 fps) | 38.9 % | 19.3 % (the zoom: +4.3 %) |
+| spectra only | 13.2 % | 0.7 % (spectrum thread 9.3 %) |
+
+The rest is the network side (the tokio thread: WebSocket writes, about
+1.5 % per audio client and per 30 fps f32 spectrum stream). Audio tones
+at the expected frequencies (to 0.25 Hz), no gaps, 33.3 messages/s;
+meters: passband -1.99 dBFS, channel -2.00 dBFS; ring read -> WebSocket
+write 1.56 ms mean, 6.5 ms p99, 8.9 ms max; overview peak -2.24 dBFS
+(0.25 dB scalloping), wideband -2.04, zoom -2.01. FFT: wideband NAVG 25,
+overview NAVG 1, both at 30.0 fps, 94.5 % of the FFT in use; the result
+readout over AXI-Lite takes 0.87 ms per frame (60 frames/s: 5 % of the FFT
+time; with the dB conversion and encoding it is the spectrum thread's
+9.3 % of a core).
+
+**FT8 / FT4 decoder** (pluto2, 2026-11-04; the board's clock is not
+NTP-synchronised, it says 2024: real FT8 signals would be missed, the
+simulated ones are keyed by the same clock). CPU time per decoded slot
+(`cpu_ms`, thread CPU time of `ft8d`), threads from /proc (% of one A9
+core):
+
+| | per slot | `ft8d` | narrowband thread |
+|---|---|---|---|
+| board hardware, channel source, rx1 at 739.544 MHz, FT8, 2 passes, no decodes | 0.47 s (max 0.51) | 3.3 % | 3.5 % (the decoder's channel 2.9 %) |
+| `--sim`, FT8, one decode per slot: 1 pass | 0.72 s | | |
+| `--sim`, FT8, one decode per slot: 2 or 3 passes | 1.07 s (max 1.11) | 7.4 % | 15 % (the simulated band) |
+| `--sim`, FT4, one decode per slot: 1 / 2 / 3 passes | 0.65 / 1.02 / 0.93 s | | |
+
+Busier slots cost more: plutosat-ft8's own measurements on this board
+(`crates/plutosat-ft8/README.md`, "Performance") give 3.2 s for a busy
+20 m slot with 27 decodes at 2 passes (1.5 s with 1 pass): about a fifth
+of one core over the 15 s slot; FT4 with 15 signals 2.1 s per 7.5 s slot
+(28 %). The other core stays free. No blocks were dropped.
 
 ---
 
@@ -3031,3 +3185,14 @@ from start to start).
   correction): spectrum / zoom frame centres, `channel_centre_hz`. The
   simulated band's CW beacons moved to the plan's 10489.500 / 10490.000
   MHz and send F1A (FSK, 400 Hz shift).
+* v1.13 (2026-11-18): the background
+  recorder (section 6.6). Additions only: the `[recorder]` config section
+  and `hardware.sim_rade_*`; REST `GET` / `PUT /api/recorder`, `GET
+  /api/recorder/overs`, `GET` / `DELETE /api/recorder/overs/<id>`, `GET
+  /api/recorder/overs/<id>/files/<name>`, `POST
+  /api/recorder/overs/<id>/decode` and `/redemod`; the WebSocket stream
+  `recorder` (`recorder.status`, `recorder.over`, `recorder.deleted`).
+  Recorder channels own narrowband channels as `rec:<id>` (channel table
+  `owner`); `GET /api/stats` narrowband sessions gained `owner` (the
+  background owner's name, null for a user's session) next to
+  `background`.

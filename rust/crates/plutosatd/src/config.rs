@@ -1236,6 +1236,14 @@ pub struct HwCfg {
     pub sim_lnb_offset_hz: f64,
     pub sim_lnb_drift_hz_s: f64,
     pub sim_lnb_walk_hz: f64,
+    /// sim: a RADE V1 station on the narrowband band: this speech (16 kHz
+    /// mono WAV) encoded and sent in USB at `sim_rade_downlink_hz` (dial),
+    /// `sim_rade_level_dbfs`, every `sim_rade_period_s` (the over, then
+    /// silence). "" = none.
+    pub sim_rade_speech: String,
+    pub sim_rade_downlink_hz: f64,
+    pub sim_rade_level_dbfs: f64,
+    pub sim_rade_period_s: f64,
 }
 
 impl HwCfg {
@@ -1269,6 +1277,10 @@ impl Default for HwCfg {
             sim_lnb_offset_hz: 0.0,
             sim_lnb_drift_hz_s: 0.0,
             sim_lnb_walk_hz: 0.0,
+            sim_rade_speech: String::new(),
+            sim_rade_downlink_hz: 10_489.640e6,
+            sim_rade_level_dbfs: -86.0,
+            sim_rade_period_s: 20.0,
         }
     }
 }

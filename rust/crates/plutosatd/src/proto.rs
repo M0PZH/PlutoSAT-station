@@ -12,8 +12,9 @@ pub const VERSION: u8 = 1;
 /// 10 = MODCOD auto header search (`scan.mode`,
 /// `scan.last_decode`, `scan.sweep_after`); 11 = narrowband transmit
 /// (`/ws/nbtx`, `/api/nbtx`, binary kind 18); 12 = the beacon lock
-/// (`/api/beacon`, stream `beacon`).
-pub const PROTOCOL_MINOR: u32 = 12;
+/// (`/api/beacon`, stream `beacon`); 13 = the background recorder
+/// (`/api/recorder`, stream `recorder`).
+pub const PROTOCOL_MINOR: u32 = 13;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

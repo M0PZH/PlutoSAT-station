@@ -39,7 +39,30 @@ pub enum Kind {
     /// clock with k % `every` == `phase`, starting 0.5 s after the slot
     /// boundary as the modes prescribe.
     Ft8 { text: String, mode: plutosat_ft8::Mode, every: u32, phase: u32 },
+    /// A recorded complex baseband signal (8 kHz, the analytic signal of
+    /// USB audio: its 0 Hz is the signal's `freq_hz`), sent from band time
+    /// 0 every `period_s` (once through, then silence): a RADE station.
+    Wave { iq: Wave, period_s: f64 },
 }
+
+/// Samples of a [`Kind::Wave`] (compared by identity, shown by length).
+#[derive(Clone)]
+pub struct Wave(pub Arc<Vec<[f32; 2]>>);
+
+impl std::fmt::Debug for Wave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wave({} samples)", self.0.len())
+    }
+}
+
+impl PartialEq for Wave {
+    fn eq(&self, o: &Wave) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+/// Sample rate of [`Kind::Wave`].
+pub const WAVE_RATE: f64 = 8000.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Signal {
@@ -193,6 +216,16 @@ enum Env {
     Ft8(Ft8Env),
 }
 
+/// A [`Kind::Wave`] signal in a generator.
+struct WaveSig {
+    iq: Arc<Vec<[f32; 2]>>,
+    period_s: f64,
+    amp: f64,
+    /// Offset in the channel, Hz, and the carrier phasor.
+    off: f64,
+    ph: [f64; 2],
+}
+
 /// An FT8 / FT4 signal's keying and GFSK phase.
 #[derive(Clone)]
 struct Ft8Env {
@@ -333,6 +366,7 @@ const SUB_S: f64 = 0.25e-3;
 pub struct Generator {
     fout: f64,
     sigs: Vec<Sig>,
+    waves: Vec<WaveSig>,
     comps: Vec<Comp>,
     sigma: f64,
     /// Time of the next sample, s.
@@ -366,8 +400,20 @@ impl Generator {
         let unix_off = unix_t0 - t0;
         let mut sigs = Vec::new();
         let mut comps = Vec::new();
+        let mut waves = Vec::new();
         for s in &band.signals {
             let off = s.freq_hz - centre_hz;
+            if let Kind::Wave { iq, period_s } = &s.kind {
+                if off + 3000.0 < -0.45 * fout || off > 0.45 * fout || iq.0.is_empty() {
+                    continue;
+                }
+                // level: the signal's mean power while it is on
+                let p = iq.0.iter().map(|v| (v[0] as f64).powi(2) + (v[1] as f64).powi(2)).sum::<f64>() / iq.0.len() as f64;
+                let amp = FS_AMP * 10f64.powf(s.level_dbfs / 20.0) / p.max(1e-20).sqrt();
+                let w0 = 2.0 * PI * off * t0;
+                waves.push(WaveSig { iq: iq.0.clone(), period_s: *period_s, amp, off, ph: [w0.cos(), w0.sin()] });
+                continue;
+            }
             let (env, width) = match &s.kind {
                 Kind::Carrier => (Env::Carrier, 50.0),
                 Kind::Cw { wpm, text } => (Env::Cw { unit_s: 1.2 / wpm, units: morse_units(text) }, 100.0),
@@ -380,6 +426,7 @@ impl Generator {
                     Some(f) => (Env::Ft8(Ft8Env { unix_off, ..f }), 2.0 * mode.num_tones() as f64 * mode.tone_spacing() as f64),
                     None => continue, // an unpackable text
                 },
+                Kind::Wave { .. } => unreachable!(),
             };
             // what the channel filter passes (partly passed signals: the
             // components beyond +-0.45 fout are silent)
@@ -406,7 +453,7 @@ impl Generator {
         }
         // white noise: variance per complex sample = density x rate
         let var = FS_AMP * FS_AMP * 10f64.powf(band.noise_dbfs_hz / 10.0) * fout;
-        Generator { fout, sigs, comps, sigma: (var / 2.0).sqrt(), t: t0, rng: 0x1234_5678 ^ (centre_hz as u64), frac: 0.0, unix_off, wall: false, lnb: None }
+        Generator { fout, sigs, waves, comps, sigma: (var / 2.0).sqrt(), t: t0, rng: 0x1234_5678 ^ (centre_hz as u64), frac: 0.0, unix_off, wall: false, lnb: None }
     }
 
     /// The channel's centre moved by `delta_hz` (a FINC write of the nbiq
@@ -415,6 +462,9 @@ impl Generator {
     pub fn retune(&mut self, delta_hz: f64) {
         for s in self.sigs.iter_mut() {
             s.off -= delta_hz;
+        }
+        for w in self.waves.iter_mut() {
+            w.off -= delta_hz;
         }
     }
 
@@ -506,6 +556,26 @@ impl Generator {
                 let g = 1.0 / (c.ph[0] * c.ph[0] + c.ph[1] * c.ph[1]).sqrt();
                 c.ph = [c.ph[0] * g, c.ph[1] * g];
                 c.amp = a1;
+            }
+            for w in self.waves.iter_mut() {
+                let n = w.iq.len() as f64;
+                let ws = 2.0 * PI * (w.off + shift) / self.fout;
+                let step = [ws.cos(), ws.sin()];
+                for (k, o) in acc[..m].iter_mut().enumerate() {
+                    let t = self.t + k as f64 / self.fout;
+                    let x = t.rem_euclid(w.period_s) * WAVE_RATE;
+                    if x < n - 1.0 {
+                        let (i0, fr) = (x.floor() as usize, x - x.floor());
+                        let (a, b) = (w.iq[i0], w.iq[i0 + 1]);
+                        let re = (a[0] as f64 * (1.0 - fr) + b[0] as f64 * fr) * w.amp;
+                        let im = (a[1] as f64 * (1.0 - fr) + b[1] as f64 * fr) * w.amp;
+                        o[0] += re * w.ph[0] - im * w.ph[1];
+                        o[1] += re * w.ph[1] + im * w.ph[0];
+                    }
+                    w.ph = [w.ph[0] * step[0] - w.ph[1] * step[1], w.ph[0] * step[1] + w.ph[1] * step[0]];
+                }
+                let g = 1.0 / (w.ph[0] * w.ph[0] + w.ph[1] * w.ph[1]).sqrt();
+                w.ph = [w.ph[0] * g, w.ph[1] * g];
             }
             for a in acc[..m].iter() {
                 let i = a[0] + self.sigma * self.noise();
