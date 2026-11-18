@@ -540,6 +540,8 @@ async fn tx_8psk_short_loop() {
     assert_eq!(plan["ts_capacity_bps"], (sr * 10552.0 / 5598.0).round());
     let (c, q) = http(addr, "GET", "/api/tx/plan?modcod=qpsk1/2&short=1&pilots=0", None, None).await;
     assert_eq!((c, q["short"].as_bool(), q["frame_ms"].as_f64()), (200, Some(true), Some(8.19)), "{q}");
+    let (c, q) = http(addr, "GET", "/api/tx/plan?modcod=8psk3/4%20short", None, None).await;
+    assert_eq!((c, q["modcod"].as_str(), q["short"].as_bool()), (200, Some("8psk3/4"), Some(true)), "{q}");
     let (c, _) = http(addr, "GET", "/api/tx/plan?modcod=qpsk9/10&short=1", None, None).await;
     assert_eq!(c, 400);
     let (c, e) = http(addr, "PUT", "/api/tx/0/config", Some(&tok), Some(json!({"modcod": "8psk9/10"}))).await;

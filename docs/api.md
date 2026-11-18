@@ -2531,6 +2531,7 @@ controller:
   "on_air_s": 12.4, "timeout_left_s": 887.6, "arm_expires_in_s": null, "heartbeat_age_s": 0.31,
   "frames": {"data": 380, "dummy": 1, "len_errors": 0, "hdr_errors": 0, "underruns": 0, "fifo_level": 32400,
              "fifo_frames": 1, "in_flight": 2, "built": 382, "rate": 30.8, "frame_ms": 32.49},
+                 // fifo_level: the core's FIFO_LEVEL (TX core 1.2: FECFRAME bits held or reserved / 2; 1.1: symbols held)
   "rates": {"ts_capacity_bps": 1322253, "ts_out_bps": 1322100, "ts_useful_bps": 1250000, "null_pct": 5.4,
             "in_bps": 1150000, "video_bps": 1090000, "audio_bps": 32000,
             "target_video_bps": 1112598, "target_audio_bps": 32000},

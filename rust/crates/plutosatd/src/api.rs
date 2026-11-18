@@ -681,7 +681,10 @@ fn plan_cfg(app: &App, q: &std::collections::HashMap<String, String>) -> Result<
         c.rolloff = v?;
     }
     if let Some(m) = q.get("modcod") {
-        c.modcod = crate::config::ModcodSel::Fixed(m.parse::<Modcod>().map_err(|e| bad(e.to_string()))?);
+        // ("8psk2/3 short" sets the frame size too)
+        let m = m.parse::<Modcod>().map_err(|e| bad(e.to_string()))?;
+        c.short |= m.short();
+        c.modcod = crate::config::ModcodSel::Fixed(m.with_short(false).unwrap_or(m));
     }
     if let Some(p) = q.get("pilots") {
         c.pilots = matches!(p.as_str(), "1" | "true" | "on");
