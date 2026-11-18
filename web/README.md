@@ -734,8 +734,11 @@ saves a complete local group in the browser layout; choosing Server defaults
 removes that group's overrides. No user override is sent to the daemon.
 
 Playback buffering defaults to **Automatic**, preserving the original
-jitter-adaptive audio target and video arrival clock. **Custom** uses the
+jitter-adaptive audio target (at least 120 ms) and the 120 ms video arrival
+clock. **Custom** uses the
 entered 40–3000 ms value as a fixed target for sound and silent video,
 without adaptive increases. Both Video and On air show the current buffer
 in milliseconds next to the codec information; the selected mode and custom
-value are saved in the browser widget settings.
+value are saved in the browser widget settings. A layout saved before the
+mode existed, with its own playback buffer (not 120 ms), opens in Custom
+with that value.

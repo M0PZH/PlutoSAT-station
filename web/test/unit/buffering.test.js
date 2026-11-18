@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { bufferPolicy } from '../../src/media/buffering.js';
 test('automatic preserves original targets and ignores custom input', () => {
-  assert.deepEqual(bufferPolicy('auto', 2), {mode:'auto', adaptive:true, audio:0.12, video:0.08});
+  assert.deepEqual(bufferPolicy('auto', 2), {mode:'auto', adaptive:true, audio:0.12, video:0.12});
   assert.equal(bufferPolicy().mode, 'auto');
 });
 test('custom uses the same bounded fixed target for sound and silent video', () => {

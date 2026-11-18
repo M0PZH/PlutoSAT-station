@@ -242,7 +242,6 @@ export class Player extends EventTarget {
     if (this.arrival.delay != null) this.arrival.delay += delta;
   }
 
-
   /** Drop the buffered audio (and its jitter history): the next audio prefills again. */
   _flushAudio() {
     this.asp.flush();

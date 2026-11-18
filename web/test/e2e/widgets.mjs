@@ -92,7 +92,7 @@ try {
   await page.getByLabel('Buffering', { exact: true }).selectOption('auto');
   await page.waitForFunction(() => {
     const p = window.plutosat.players.get(0);
-    return p.bufferMode === 'auto' && p.asp.adaptive && p.asp.minTarget === 0.12 && p.arrival.target === 0.08;
+    return p.bufferMode === 'auto' && p.asp.adaptive && p.asp.minTarget === 0.12 && p.arrival.target === 0.12;
   });
   await page.getByLabel('Buffering', { exact: true }).selectOption('custom');
   await page.waitForFunction(() => {

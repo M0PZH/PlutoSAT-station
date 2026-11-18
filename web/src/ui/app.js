@@ -14,6 +14,7 @@ import { withDisplayDefaults } from './scope.js';
 import { el, showError } from './util.js';
 import { unavailableReason } from '../freq.js';
 import spectrum from './widgets/spectrum.js';
+import { migrateBufferMode } from './layout-upgrade.js';
 import video from './widgets/video.js';
 import status from './widgets/status.js';
 import constellation from './widgets/constellation.js';
@@ -187,12 +188,14 @@ export async function startApp(root, session) {
     const admin = store.state.role === 'admin';
     const view = effectiveView(store.state.view, admin);
     const v = VIEWS[view];
+    const storageKey = `${v.storage}-${narrow ? 'narrow' : 'wide'}`;
+    migrateBufferMode(storageKey);
     dash = new Dashboard(dashEl, {
       store,
       title: 'PlutoSAT',
       subtitle: v.subtitle,
       defaultLayout: (narrow ? v.narrow : v.wide).filter(([t]) => admin || t !== 'radio'),
-      storage: `${v.storage}-${narrow ? 'narrow' : 'wide'}`,
+      storage: storageKey,
       widgets: admin ? [...v.widgets, 'radio'] : v.widgets,
     });
     dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry, onAir, onAirOff);
