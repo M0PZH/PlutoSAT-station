@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.8)
+# plutosatd API (protocol version 1.9)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -1136,6 +1136,11 @@ band_min_hz = 2401500000      # the signal must lie in this band (file only)
 band_max_hz = 2409500000
 idle_atten_db = 89.75         # attenuation while armed / off (file only)
 arm_timeout_s = 120           # armed without going on air: off (file only)
+keyframe_mode = "auto"        # key-frame buffer: "auto" (measured) or "manual" (keyframe_ms), 7.4
+# keyframe_ms = 500           # manual: the air time a key frame may take
+# [tx.power_cal]              # output power calibration (7.8); without it no dBm is shown
+# dbm_0dbfs = 7.0             #   dBm of a 0 dBFS signal at 0 dB attenuation
+# note = "TX1 SMA, power meter"
 
 [ws]
 video_max_bytes = 1500000
@@ -1621,20 +1626,29 @@ file's `[tx]` section has the same keys):
   "audio_codec": "opus",     // "opus" | "aac"
   "audio_bps": 0,            // audio bit rate the plan assumes; 0 = the table's (section 7.4)
   "mux_delay_ms": 200,       // decoder delay: DTS = capture time + delay (the least; the plan raises it, 7.4)
-  "keyframe_frames": 14,     // the key frame the delay covers, in average frames at the target video rate, 0 .. 30 (7.4)
+  "keyframe_mode": "auto",   // the key-frame buffer (7.4): "auto" (measured from the uplink) | "manual" (keyframe_ms) (1.9)
+  "keyframe_frames": 0,      // auto: the budget before the first measurement, average frames, 0 .. 30; 0 = by codec (14 H.264 / H.265, 5 AV1) (1.9: was the fixed budget, 14)
+  "keyframe_ms": 500,        // manual: the air time a key frame may take, ms, 0 .. 5000 (0: not covered) (1.9)
   "queue_max_ms": 800,       // mux queue bound, in channel time (+ 2 frames: the muxer takes a frame at a time), beyond which video is dropped
   "inflight_ms": 50,         // BBFRAMEs queued ahead of the one on air, in air time (at least 2)
   "rate_margin": 0.05,       // safety margin of the target video bit rate
   "timeout_s": 900,          // hard limit of one transmission, 10 .. 7200
-  "heartbeat_s": 3           // controller heartbeat timeout, 1 .. 30
+  "heartbeat_s": 3,          // controller heartbeat timeout, 1 .. 30
+  "power_cal": null          // output power calibration (7.8), or {"dbm_0dbfs": 7.5, "points": [[2400e6, 7.5], ...], "note": "SMA, power meter"} (1.9)
 }
 ```
+
+`GET /api/tx/0` also carries `power` (1.9): the output estimate for the
+configured `atten_db` on air (7.8, the same object as `tx.status.power`).
 
 `PUT` returns the slot object and sends `tx.config` (`{"type": "tx.config",
 "slot": 0, "config": {...}, "plan": {...}}`) to every client and `tx.rate`
 to the controller. On air, `freq_hz`, `offset_hz` and `atten_db` change
-live (TX LO, NCO register, attenuation); everything else restarts the core
+live (TX LO, NCO register, attenuation), and so does `power_cal` (only the
+estimate); everything else restarts the core
 and the muxer (a short break, a new TS: receivers see a discontinuity).
+The `keyframe_*` keys restart it only when they change the key-frame
+budget in force (7.4).
 
 **Symbol rates.** The front end offers the standard QO-100 rates (integer
 S/s): 33000, 66000, 125000, 250000, 333000, 500000, 1000000, 1500000,
@@ -1706,7 +1720,8 @@ The `tx.armed` reply (`expires_in` = `arm_timeout_s`; the countdown is
              "pilots": false, "rolloff": 0.35, "atten_db": 30, "carrier_only": false, "callsign": "M0XYZ",
              "timeout_s": 900, "heartbeat_s": 3, "occupied_hz": 450000,
              "band_min_hz": 2401500000, "band_max_hz": 2409500000,   // the allowed band (1.4; GET /api/tx/0 limits)
-             "arm_timeout_s": 120}}                                   // 1.4
+             "arm_timeout_s": 120,                                    // 1.4
+             "power": { ... 7.8, at atten_db ... }}}                  // 1.9
 ```
 
 The whole signal, `freq_hz` +- `occupied_hz` / 2, lies within
@@ -1795,7 +1810,8 @@ core sends dummy PLFRAMEs.
   "audio_bps": 32000, "audio_codec": "opus",
   "overhead": {"psi_bps": 46125, "pcr_bps": 2133, "audio_ts_bps": 55583, "video_pes_bps": 21661, "ts_header_pct": 2.13, "margin": 0.05},
   "mux": {"psi_interval_ms": 100.0, "sdt_interval_ms": 100.0, "pcr_interval_ms": 30.0, "audio_pes_ms": 40.0, "keyframe_ms": 510.9,
-          "delay_ms": 692.1, "queue_max_ms": 865.0, "max_queued_frames": 2},
+          "delay_ms": 692.1, "queue_max_ms": 865.0, "max_queued_frames": 2,
+          "keyframe": {"mode": "auto", "source": "default", "frames": 14.0, "ms": 510.9, "ratio": null, "fps": null, "samples": null}},  // 1.9
   "recommended": {"width": 960, "height": 540, "fps": 25.0, "keyint_s": 2.0, "keyint_frames": 50, "opus_bps": 32000, "opus_frame_ms": 20.0,
                   "table_row_sym_rate": 1000000}
 }
@@ -1850,8 +1866,9 @@ for media (media = capacity - psi_bps - pcr_bps), 50 ms of slack (uplink
 jitter, the TX thread's polling), and then its own air time: for audio
 the PES's gathering (`audio_pes_ms`) and its air time in the media
 share, for a key frame (the largest video AU) its air time in the video
-share (media - audio_ts_bps), `keyframe_ms` = `keyframe_frames` (default
-14, 1.5; was 5) x video_bps / fps / video share. So
+share (media - audio_ts_bps), `keyframe_ms`, the **key-frame budget**
+(below: auto, `keyframe_frames` x video_bps / fps / video share, or
+manual, `keyframe_ms` as configured). So
 
   delay_ms = max(mux_delay_ms, (max_queued_frames + 1) x frame
                  + frame x capacity / media + 50 ms
@@ -1860,15 +1877,61 @@ share (media - audio_ts_bps), `keyframe_ms` = `keyframe_frames` (default
 A key frame of 14 average frames takes about 14 frame periods at the
 target rate (520 ms at 25 fps); browsers' hardware realtime H.264 / H.265
 encoders make key frames of about 8-20 average frames (software AV1 and
-the host test encoder 3.5-4.6: `keyframe_frames` 5 suffices for those and
-saves 300-800 ms; with too small a value every frame for a few hundred ms
+the host test encoder 3.5-4.6: a budget of 5 suffices for those and
+saves 300-800 ms; with too small a budget every frame for a few hundred ms
 after a key frame leaves the muxer late, which standard receivers show as
 a stutter, and the mux queue runs near its bound, so video is dropped).
 The own web player absorbs late frames (about +40 ms there for 14
-against 5); standard receivers play at PCR + delay. With `keyframe_frames` 0
-the key frame is left out (as up to protocol 1.3, delay 220 ms at
-1 MS/s) and key frames are late at 1 MS/s (`late_aus` grows with every
-key frame); a lower value trades late key frames for less delay.
+against 5); standard receivers play at PCR + delay. With a budget of 0
+(manual, `keyframe_ms` 0) the key frame is left out (as up to protocol
+1.3, delay 220 ms at 1 MS/s) and key frames are late at 1 MS/s
+(`late_aus` grows with every key frame); a smaller budget trades late key
+frames for less delay.
+
+The mux queue bound (`mux.queue_max_ms`) is the larger of `queue_max_ms`
+and 1.25 key-frame budgets, plus 2 frames (1.9): a key frame and the
+frames behind it fit.
+
+**The key-frame budget, auto and manual** (1.9, `keyframe_mode`):
+
+* **auto** (default): the daemon measures the encoder. For every video
+  access unit from the controller (also while armed, and also those the
+  queue drops: it measures the encoder, not the channel) it keeps the
+  key frame sizes against the mean size of the other frames between two
+  key frames, and the frame rate between them (capture time stamps). A
+  GOP counts with at least 5 other frames (a key frame forced right after
+  another one is skipped); the window is the last 4 GOPs, and the
+  measurement is the GOP with the largest key frame in time
+  (ratio / fps). The budget is then ratio x 1.2 (margin) x
+  `recommended.fps` / measured fps average frames (an encoder that thins
+  its frame rate makes each frame larger), within 3 .. 40. Measuring
+  against the other frames rather than the target is conservative (they
+  are smaller than the average, which includes the key frames). Before
+  the first complete GOP the budget is `keyframe_frames`, or with 0 (the
+  default) by codec: 14 for H.264 / H.265, 5 for AV1. The measurement
+  is kept across transmissions and starts over when the video codec
+  changes. The web client sends its video while armed for this (the
+  daemon counts it in `uplink.not_on_air` and discards it), so the first
+  transmission already starts with a measured budget.
+* **manual**: `keyframe_ms` is the budget: the air time a key frame may
+  take, in ms (the time the station buffers for it). `delay_ms` follows
+  it one to one once it exceeds the audio PES term.
+
+**When the budget changes.** The budget sets `delay_ms`, and the delay
+is part of every PTS / DTS (DTS = capture + delay, against a PCR that
+runs at the air time). Changing it within a TS would move every
+following time stamp: a larger delay leaves a gap in the PTS (a freeze
+and an audio gap, or an audio resync, at standard receivers), a smaller
+one makes PTS go backwards against the queued ones. A slow drift instead
+(PTS running slower than PCR) stretches playback and makes receivers
+resample or drop audio. So the budget is **fixed for a transmission**:
+it is taken when the muxer starts (going on air, on air again after PTT
+up, a restart for a configuration or codec change) from the measurement
+so far, and a newer measurement applies at the next such start. The
+uplink queue bound is set with it. `tx.status.keyframe` shows the budget
+in force and the one the next transmission would use (`next`); the
+slot's `plan` (`GET /api/tx/0`, `tx.config`) is the running
+transmission's while on air, else the next one's.
 
 | requested rate | 2 M | 1.5 M | 1 M | 500 k | 333 k | 250 k | 125 k | 66 k | 33 k |
 |---|---|---|---|---|---|---|---|---|---|
@@ -1878,18 +1941,25 @@ key frame); a lower value trades late key frames for less delay.
 | SDT interval, ms | 100 | 100 | 100 | 136 | 205 | 273 | 1000 | 1500 | 2000 |
 | PCR interval, ms | 30 | 30 | 30 | 30 | 30 | 30 | 30 | 52 | 104 |
 | audio PES, ms | 40 | 40 | 40 | 40 | 100 | 100 | 250 | 333 | 500 |
-| key frame air time, ms | 516 | 514 | 511 | 500 | 620 | 825 | 780 | 1117 | 1162 |
-| delay, ms | 664 | 673 | 692 | 814 | 1065 | 1403 | 1886 | 3169 | 5335 |
-| queue bound, ms | 833 | 843 | 865 | 930 | 995 | 1060 | 1320 | 1775 | 2749 |
+| key frame air time, ms | 516 | 514 | 511 | 500 | 620 | 825 | 780 | 1114 | 1154 |
+| delay, ms | 664 | 673 | 692 | 814 | 1065 | 1403 | 1886 | 3190 | 5374 |
+| queue bound, ms | 833 | 843 | 865 | 930 | 995 | 1291 | 1495 | 2378 | 3414 |
 
-(QPSK 2/3, the table's Opus rate; a PLFRAME lasts 16 ms at 2 MS/s, 1 s
+(QPSK 2/3, the table's Opus rate, H.265 with the budget before a
+measurement, 14 frames; a PLFRAME lasts 16 ms at 2 MS/s, 1 s
 at 33 kS/s.) `tx.status.mux.late_aus` counts access units (video AUs and
 audio PES) whose last packet left the muxer after their DTS, as the
-muxer sent them (a key frame larger than `keyframe_frames`, a stall of
-the TX thread, an encoder above the target): raise `keyframe_frames` or
+muxer sent them (a key frame larger than the budget, a stall of
+the TX thread, an encoder above the target): auto corrects the budget at
+the next transmission; in manual mode raise `keyframe_ms`, or raise
 `mux_delay_ms` if it grows. In the host test of the pipeline (a CBR-like
 encoder at the target, key frames of 4.6 average frames, every standard
-rate) it stays 0.
+rate) it stays 0; with encoders whose key frames are 14 x and 4 x the
+other frames the auto budget measures 14.0 and 4.0, the next
+transmission runs with 16.8 and 4.8 frames (1 MS/s: delay 796 and 357
+ms, against 692 ms with the start value 14) and no access unit is late
+(starting at 5 frames, the 14 x encoder's first transmission had 133
+late video AUs in 20 s).
 
 **Very low rates and browser encoders.** At 33 kS/s the target video
 rate is about 17 kbit/s (66 kS/s: 50 kbit/s). That is below what browser
@@ -1934,6 +2004,8 @@ controller:
   "freq_hz": 2405500000, "tx_lo_hz": 2404250000, "offset_hz": 1250000,
   "sym_rate": 1000000.0, "sym_rate_config": 1000000, "sps": {"total": 12, "rrc": 12, "cic": 1, "text": "12 x 1"},
   "modcod": "qpsk2/3", "pilots": false, "rolloff": 0.35, "gold": 0, "atten_db": 30,
+  "power": {"atten_db": 30, "level_dbfs": -2.99, "carrier_only": false, "rel_db": -32.99, "calibrated": false,
+            "cal_dbm_0dbfs": null, "dbm": null, "note": null},                     // 7.8 (1.9)
   "loopback": "off",                                                        // the AD9363 loopback (section 2, /api/radio)
   "radio": {"tx_lo_hz": 2404250000, "atten_db": 30, "tx2_atten_db": 89.75, "dac_rate_hz": 12000000, "loopback": "off"},   // read back from the AD9363
   "on_air_s": 12.4, "timeout_left_s": 887.6, "arm_expires_in_s": null, "heartbeat_age_s": 0.31,
@@ -1951,9 +2023,26 @@ controller:
              "audio_bytes": 76379, "video_dropped": 0, "video_skipped": 0, "audio_dropped": 0, "keyframe_requests": 1,
              "not_on_air": 0, "stale": 0, "bad": 0, "clock_resets": 0, "seq_gaps": 0},
   "latency": {"queue_wait_ms": 26.0, "queue_wait_max_ms": 72.2, "air_wait_ms": 64.8, "daemon_to_air_ms": 107.0},
+  "keyframe": {"mode": "auto", "source": "measured", "frames": 16.8, "ms": 613.1, "delay_ms": 796.3, "queue_max_ms": 865.0,   // 1.9
+               "next": {"source": "measured", "frames": 16.8, "ms": 613.1, "delay_ms": 796.3},
+               "measured": {"ratio": 14.03, "fps": 25.0, "samples": 4, "key_frames": 12, "key_bytes": 61200, "delta_bytes": 4360}},
   "cpu_pct": 6.1
 }
 ```
+
+* `keyframe` (1.9; also in the 1 Hz status while off): the key-frame
+  budget (7.4) in force (on air; else what the next transmission would
+  use): `mode`, `source` (`default`: the start value before a
+  measurement, `measured`, `manual`), `frames` (average frames at the
+  target), `ms`, the resulting `delay_ms` and queue bound; `next`: the
+  budget the next transmission would start with (it differs from the one
+  in force when a newer measurement came in on air); `measured`: the
+  uplink's key-frame statistics (`ratio` and `fps` of the window's
+  measurement, null before a complete GOP; `samples` GOPs in the window;
+  `key_frames` seen; the last key frame's size and the mean size of the
+  other frames, bytes).
+* `power` (1.9): the output estimate at the attenuation in force (7.8);
+  null while off.
 
 * `arm_expires_in_s` (1.4): while armed, the seconds until the arm
   timeout switches off (`arm_timeout_s` after arming or the last
@@ -2078,6 +2167,62 @@ hangs), TX went off 2.7 s later (3.2 s after the last heartbeat,
 `heartbeat_s` 3), reason `heartbeat`; rx0 lost lock. Tone
 (`carrier_only`): the wideband spectrum's peak at +1250977 Hz (2.93 kHz
 bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
+
+### 7.8 Output power
+
+The status shows the output honestly: what the station knows exactly,
+and dBm only when the station was calibrated.
+
+* `level_dbfs`: the core's mean output power relative to a full-scale
+  complex tone (0 dBFS = magnitude 32767 at the DAC input), computed from
+  the RRC taps the core is loaded with: random QPSK symbols (+-23170 per
+  axis) through the interpolator, the CIC's gain put back (the taps divide
+  it out). About -3.0 dBFS at roll-off 0.35 (-3.9 at 0.25, -4.6 at 0.20),
+  the same at every symbol rate within 1 dB; the peaks stay below 0.8 of
+  full scale per axis. The carrier-only tone is at the same level (an RRC
+  passes a random symbol stream at the power of a constant one). The
+  protocol 1.3 run (7.7) saw the tone at -3.4 dBFS in the digital
+  loopback.
+* `rel_db` = `level_dbfs` - `atten_db`: the output relative to a 0 dBFS
+  signal at 0 dB attenuation. Without a calibration this is all there is
+  (`dbm` null, `calibrated` false): the AD9363's output at full scale
+  depends on the frequency, the board's matching and filters, and the
+  part (the datasheet's figure is a typical value, not this board's).
+* `[tx.power_cal]` (config file, or `power_cal` in `PUT
+  /api/tx/0/config`; `null` removes it): `dbm_0dbfs`, the output in dBm of
+  a 0 dBFS signal at 0 dB attenuation, at the point where it was measured
+  (the SMA, or after an amplifier: say so in `note`); or `points`,
+  `[[freq_hz, dbm_0dbfs], ...]` ascending, interpolated linearly and flat
+  beyond the ends (they take precedence over `dbm_0dbfs`). Then
+  `cal_dbm_0dbfs` is the value at the carrier frequency and `dbm` =
+  `cal_dbm_0dbfs` + `rel_db`, an estimate: the attenuator is assumed exact (check its steps
+  at a few settings when calibrating), and an external amplifier is only linear below its
+  compression point.
+
+```toml
+[tx.power_cal]
+dbm_0dbfs = 7.0                       # or per frequency:
+# points = [[2400e6, 7.0], [2410e6, 6.8]]
+note = "TX1 SMA, power meter, 2026-11-18"
+```
+
+**Calibrating.**
+
+1. *Power meter or spectrum analyser* (the best): connect it to TX1
+   (through an attenuator rated for the power), go on air with the
+   carrier-only tone (or the DVB-S2 signal; a thermal power meter reads
+   both, a spectrum analyser needs channel power for the modulated
+   signal) at an attenuation where the meter is accurate, e.g. 20 dB.
+   Read `tx.status.power.rel_db`; then `dbm_0dbfs` = measured dBm +
+   the external attenuator's loss - `rel_db`. Repeat at a few
+   frequencies for `points`.
+2. *The 40 dB cable loop into RX1* (the test board's setup, only as good
+   as the receiver's own calibration): with RX gain fixed (manual gain)
+   and a receive level calibrated against a known source (signal
+   generator), the received power + the pad (40 dB) + the cable loss is
+   the TX output; then as in 1. Without a calibrated receiver this gives
+   only relative values (useful for checking the attenuator steps, not
+   for dBm).
 
 ---
 
@@ -2275,3 +2420,23 @@ bins), -3.4 dBFS. Afterwards: loopback 0, the TX core's CTRL 0.
   update with the server without being written into localStorage. User
   edits save a complete local range/detection group. Selecting Server
   defaults removes that group's local overrides and follows updates again.
+
+* v1.9 (2026-11-18): TX key-frame buffer modes and the output power.
+  * `[tx] keyframe_mode` (`"auto"` default, `"manual"`), `keyframe_ms`
+    (manual budget, ms, default 500); `keyframe_frames` is now auto's
+    start value before a measurement, default 0 = by codec (14 H.264 /
+    H.265, 5 AV1; was the fixed budget, 14). Auto measures the encoder's
+    key / other frame ratio from the uplink (last 4 GOPs, x 1.2, 3 .. 40
+    frames); the budget is fixed per transmission (a new TS: going on air,
+    after PTT, a restart), because it is part of every PTS (7.4).
+  * The mux queue bound is at least 1.25 key-frame budgets (+ 2 frames):
+    at the default budget it grows at 250 kS/s and below (table, 7.4).
+  * Plan `mux.keyframe`; the slot's `plan` is the running transmission's
+    on air, else the next one's (it follows the measurement);
+    `tx.status.keyframe`.
+  * `[tx.power_cal]` / `power_cal` (`dbm_0dbfs`, `points`, `note`);
+    `tx.status.power`, `GET /api/tx/0` `power`, `tx.armed` `summary.power`
+    (7.8): the core's digital level in dBFS, `rel_db`, and `dbm` only
+    when calibrated.
+  * The web client sends its video while armed (discarded, counted in
+    `uplink.not_on_air`) so the first transmission starts measured.
