@@ -4,8 +4,11 @@
 //! runs on it unchanged.
 //!
 //! The model consumes the DMA at the symbol rate: a data PLFRAME lasts
-//! 32490 (33282 with pilots) symbols, a dummy PLFRAME (sent when no BBFRAME
-//! is ready) 3330. The DMA moves transfers into a two-frame FIFO as the
+//! the code's PLFRAME symbols (QPSK 32490 / 33282 with pilots, 8PSK 21690 /
+//! 22194, short frames 8190 / 8370 and 5490 / 5598), a dummy PLFRAME (sent
+//! when no BBFRAME is ready) 3330. It is a TX core 1.2 (8PSK and short
+//! FECFRAMEs, frame header bits 6 / 5) unless [`FakeTxDevice::set_version`]
+//! makes it an older one, which rejects their headers. The DMA moves transfers into a two-frame FIFO as the
 //! core does; DATA_FRAMES / DUMMY_FRAMES count at each frame start. Every
 //! data frame is checked (header word, length) and its BBFRAME decoded back
 //! to TS ([`BbDeframer`]) into a [`TsCheck`]: per-PID continuity, PCR
@@ -20,7 +23,8 @@ use super::driver::{PlTx, NSLOTS, SLOT_BYTES};
 use crate::rx::fake::{FakeRxDevice, FakeSignal, Quiet, SimMem, TsSource};
 use plutosat_dsp::bbframe::BbDeframer;
 use plutosat_dsp::dvbs2::gold_x;
-use plutosat_dsp::modcod::{plframe_symbols, Modcod, DUMMY_PLFRAME_SYMBOLS};
+use plutosat_dsp::dvbs2::tx::{HDR_PSK8, HDR_SHORT, VERSION_8PSK};
+use plutosat_dsp::modcod::{Modcod, DUMMY_PLFRAME_SYMBOLS};
 use plutosat_dsp::mpegts::{Demux, Packet, PID_NULL};
 use plutosat_dsp::TS_LEN;
 use plutosat_hw::dma::reg as dr;
@@ -193,6 +197,8 @@ struct State {
     check: TsCheck,
     link: Option<FakeRxDevice>,
     looped: Option<(Modcod, bool)>,
+    /// The VERSION register (8PSK and short frames from 1.2).
+    version: u32,
     air: Arc<Mutex<VecDeque<[u8; TS_LEN]>>>,
     /// Data frames' (start time µs, modcod, pilots, DFL bits).
     pub frames: Vec<(f64, Modcod, bool, usize)>,
@@ -250,7 +256,7 @@ impl State {
             let dur = match self.fifo.pop_front() {
                 Some(f) => {
                     let t = self.t_next;
-                    self.data_frame(&f, t).map(|p| plframe_symbols(p) as f64 / sr * 1e6)
+                    self.data_frame(&f, t).map(|(m, p)| m.plframe_symbols(p) as f64 / sr * 1e6)
                 }
                 None => None,
             };
@@ -262,11 +268,21 @@ impl State {
         }
     }
 
-    /// A data frame starts at `t` (µs): returns its pilots (None: rejected,
-    /// a dummy frame goes instead).
-    fn data_frame(&mut self, f: &[u8], t: f64) -> Option<bool> {
+    /// The code of a frame header word (dvbs2_bb_adapter.sv: {psk8, short,
+    /// pilots, rate index}; a core before 1.2 knows QPSK normal frames only).
+    fn header_code(&self, h: u32) -> Option<Modcod> {
+        let ext = h & (HDR_PSK8 | HDR_SHORT);
+        if h >> 24 != 0xB5 || (ext != 0 && self.version < VERSION_8PSK) {
+            return None;
+        }
+        Modcod::from_rate_index((h & 0xF) as usize, h & HDR_PSK8 != 0, h & HDR_SHORT != 0)
+    }
+
+    /// A data frame starts at `t` (µs): returns its code and pilots (None:
+    /// rejected, a dummy frame goes instead).
+    fn data_frame(&mut self, f: &[u8], t: f64) -> Option<(Modcod, bool)> {
         let h = u32::from_le_bytes(f.get(..4)?.try_into().ok()?);
-        let Some(m) = Modcod::from_index((h & 0xF) as usize).filter(|_| h >> 24 == 0xB5) else {
+        let Some(m) = self.header_code(h) else {
             self.c.hdr_err += 1;
             return None;
         };
@@ -277,7 +293,7 @@ impl State {
             return None;
         }
         self.c.data += 1;
-        let frame_s = plframe_symbols(pilots) as f64 / self.sym_rate();
+        let frame_s = m.plframe_symbols(pilots) as f64 / self.sym_rate();
         if let Some(l) = &self.link {
             if self.looped != Some((m, pilots)) {
                 self.looped = Some((m, pilots));
@@ -311,7 +327,7 @@ impl State {
                 a.pop_front();
             }
         }
-        Some(pilots)
+        Some((m, pilots))
     }
 
     fn reg_read(&mut self, off: usize) -> Option<u32> {
@@ -324,7 +340,15 @@ impl State {
             o if o == r(reg::LEN_ERRORS) => self.c.len_err,
             o if o == r(reg::HDR_ERRORS) => self.c.hdr_err,
             o if o == r(reg::FIFO_FRAMES) => self.fifo.len() as u32,
-            o if o == r(reg::FIFO_LEVEL) => (self.fifo.len() as u32) * 32400,
+            // 1.2: bits stored / 2 (QPSK symbols), up to 1.1 symbols
+            o if o == r(reg::FIFO_LEVEL) => self
+                .fifo
+                .iter()
+                .map(|f| {
+                    let m = f.get(..4).and_then(|b| self.header_code(u32::from_le_bytes(b.try_into().unwrap())));
+                    m.map(|m| if self.version >= VERSION_8PSK { m.nldpc() / 2 } else { m.nldpc() / m.bits_per_symbol() }).unwrap_or(32400)
+                })
+                .sum(),
             o if o == r(reg::DAC_UNDERRUN) => 0,
             _ => return None,
         })
@@ -406,6 +430,7 @@ impl FakeTxDevice {
             check: TsCheck::default(),
             link,
             looped: None,
+            version: VERSION_8PSK,
             air: Arc::new(Mutex::new(VecDeque::new())),
             frames: Vec::new(),
             keep_frames: false,
@@ -423,7 +448,7 @@ impl FakeTxDevice {
             }
         }));
         regs.poke(reg::CORE.id_offset, reg::CORE.id_value);
-        regs.poke(reg::CORE.version_offset, reg::CORE.version_value);
+        regs.poke(reg::CORE.version_offset, VERSION_8PSK);
         let st = state.clone();
         let dmac = Arc::new(MockRegs::with_hook(0x1000, move |w, op| {
             let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,6 +483,17 @@ impl FakeTxDevice {
             return Err("dvbs2-tx is in use by another process (simulated)".into());
         }
         PlTx::new(Quiet::new(self.regs.clone()), Quiet::new(self.dmac.clone()), self.buf.clone(), BUF_PHYS, None)
+    }
+
+    /// Pretend another core version (e.g. 0x0001_0001: no 8PSK, no short
+    /// frames).
+    pub fn set_version(&self, v: u32) {
+        self.state.lock().unwrap().version = v;
+        self.regs.poke(reg::CORE.version_offset, v);
+    }
+
+    pub fn version(&self) -> u32 {
+        self.state.lock().unwrap().version
     }
 
     /// Run the model up to now (tests with a virtual clock).

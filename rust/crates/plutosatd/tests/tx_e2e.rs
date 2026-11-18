@@ -512,3 +512,117 @@ async fn armed_summary_countdown_loopback() {
     let a2 = d.app.clone();
     tokio::task::spawn_blocking(move || a2.shutdown()).await.unwrap();
 }
+
+/// 8PSK and short FECFRAMEs through the loop (TX core 1.2 into RX core
+/// 2.1, 1.14): the plan follows the code, every frame on the fake air is
+/// the configured code with its own length and no header error, and the
+/// RX slot's MODCOD auto finds 8psk2/3 short pilots by a PLS hint and
+/// decodes the media. A TX core 1.1 refuses the code (400).
+#[tokio::test]
+async fn tx_8psk_short_loop() {
+    let sr = 1e6;
+    let d = daemon(|c| {
+        c.tx.tx.sym_rate = sr;
+        c.tx.tx.offset_hz = 1.25e6;
+        c.tx.tx.modcod = ModcodSel::Fixed("8psk2/3".parse().unwrap());
+        c.tx.tx.pilots = true;
+        c.tx.tx.short = true;
+        c.rx0.rx.sym_rate = sr;
+        c.rx0.rx.offset_hz = 1.25e6;
+        c.rx0.rx.auto_start = true;
+    })
+    .await;
+    let (addr, tok) = (d.addr, d.tok.clone());
+    let (c, plan) = http(addr, "GET", "/api/tx/plan", None, None).await;
+    assert_eq!((c, plan["modcod"].as_str(), plan["short"].as_bool(), plan["pilots"].as_bool()), (200, Some("8psk2/3"), Some(true), Some(true)), "{plan}");
+    assert_eq!(plan["frame_ms"], 5.598);
+    // (10632 - 80) bits per 5598 symbols
+    assert_eq!(plan["ts_capacity_bps"], (sr * 10552.0 / 5598.0).round());
+    let (c, q) = http(addr, "GET", "/api/tx/plan?modcod=qpsk1/2&short=1&pilots=0", None, None).await;
+    assert_eq!((c, q["short"].as_bool(), q["frame_ms"].as_f64()), (200, Some(true), Some(8.19)), "{q}");
+    let (c, _) = http(addr, "GET", "/api/tx/plan?modcod=qpsk9/10&short=1", None, None).await;
+    assert_eq!(c, 400);
+    let (c, e) = http(addr, "PUT", "/api/tx/0/config", Some(&tok), Some(json!({"modcod": "8psk9/10"}))).await;
+    assert_eq!(c, 400, "short 9/10: {e}");
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    ws.send(WsMsg::Text(json!({"type": "subscribe", "streams": ["rx0.status", "rx0.video", "tx0.status"]}).to_string().into()))
+        .await
+        .unwrap();
+    let fake_tx = d.app.fake_tx.clone().unwrap();
+    fake_tx.keep_frames(true);
+    let mut up = Up::connect(addr, &tok).await;
+    let r = up.request(json!({"type": "tx.stream", "id": 0, "video": {"codec": "h265"}, "audio": {"codec": "opus", "sample_rate": 48000, "channels": 2}})).await;
+    assert_eq!(r["type"], "tx.ok");
+    let a = up.arm_on_air().await;
+    assert_eq!((a["summary"]["modcod"].as_str(), a["summary"]["short"].as_bool()), (Some("8psk2/3"), Some(true)), "{a}");
+    let units = synthetic_units(6.0);
+    let sent = Mutex::new(HashMap::new());
+    let reader = tokio::spawn(async move {
+        let (mut rx, mut tx, mut video) = (Value::Null, Value::Null, 0u32);
+        // (until the media ends: then the heartbeats stop, and the TX)
+        let end = Instant::now() + Duration::from_secs_f64(6.2);
+        while Instant::now() < end {
+            let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(200), ws.next()).await else { continue };
+            match &m {
+                WsMsg::Binary(b) => video += (Header::parse(b).unwrap().kind == KIND_VIDEO) as u32,
+                m => {
+                    if let Some(v) = json_of(m) {
+                        match v["type"].as_str().unwrap_or("") {
+                            "rx.status" if v["locked"] == true => rx = v,
+                            "tx.status" if v["state"] == "on_air" => tx = v,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        (rx, tx, video)
+    });
+    send_media(&mut up, &units, 6.0, &sent).await;
+    let (rx, tx, video) = reader.await.unwrap();
+    assert_eq!((tx["modcod"].as_str(), tx["short"].as_bool()), (Some("8psk2/3"), Some(true)), "{tx}");
+    assert_eq!((rx["modcod"].as_str(), rx["pilots"].as_bool(), rx["short"].as_bool()), (Some("8psk2/3"), Some(true), Some(true)), "{rx}");
+    assert_eq!((rx["counters"]["crc_errors"].as_u64(), rx["counters"]["ts_cc_errors"].as_u64()), (Some(0), Some(0)), "{rx}");
+    assert!(video >= 50, "rx0 video access units: {video}");
+    let (data, _, len_err, hdr_err) = fake_tx.counters();
+    assert_eq!((len_err, hdr_err), (0, 0));
+    let frames = fake_tx.frames();
+    assert!(data > 500 && frames.iter().all(|f| f.1 == "8psk2/3 short".parse().unwrap() && f.2), "{data} frames");
+    // the frames follow each other at the short 8PSK frame's air time
+    let w = &frames[frames.len() - 40..];
+    let dt = (w[w.len() - 1].0 - w[0].0) / (w.len() - 1) as f64;
+    assert!((dt - 5598.0).abs() < 1.0, "{dt} us per frame");
+    eprintln!("8psk2/3 short pilots loop: {data} frames, rx0 video {video}");
+    up.request(json!({"type": "tx.release", "id": 7})).await;
+    let a = d.app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+
+    // TX core 1.1: 8PSK and short frames refused
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: "qpsk1/2".parse().unwrap(), pilots: false, sym_rate: 333_333.333, gold: 0, offset_hz: 0.0, esn0_db: 9.0, adc_rate: 12e6,
+        ts: TsSource::Synth(Box::new(Synth::new(400e3))),
+    });
+    let mut hw = Hardware::with_fake(fake);
+    hw.fake_tx.as_ref().unwrap().set_version(0x0001_0001);
+    hw.tx_version = Some(0x0001_0001);
+    let mut cfg = Config::default();
+    cfg.auth.admin_password = "secret".into();
+    let app = App::new(cfg, hw);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (_, l) = http(addr, "POST", "/api/login", None, Some(json!({"password": "secret"}))).await;
+    let tok = l["token"].as_str().unwrap().to_string();
+    let (c, info) = http(addr, "GET", "/api/info", None, None).await;
+    assert_eq!((c, info["tx_core"]["short_frames"].as_bool(), info["tx_core"]["modcods"].as_array().unwrap().len()), (200, Some(false), 11));
+    let (c, e) = http(addr, "PUT", "/api/tx/0/config", Some(&tok), Some(json!({"modcod": "8psk2/3"}))).await;
+    assert_eq!(c, 400, "{e}");
+    assert!(e["error"].as_str().unwrap().contains("need TX core 1.2"), "{e}");
+    let (c, _) = http(addr, "PUT", "/api/tx/0/config", Some(&tok), Some(json!({"short": true}))).await;
+    assert_eq!(c, 400);
+    let (c, _) = http(addr, "PUT", "/api/tx/0/config", Some(&tok), Some(json!({"modcod": "qpsk3/4"}))).await;
+    assert_eq!(c, 200);
+    tokio::task::spawn_blocking(move || app.shutdown()).await.unwrap();
+}

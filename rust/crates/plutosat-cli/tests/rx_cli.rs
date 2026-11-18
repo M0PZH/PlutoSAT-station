@@ -16,6 +16,11 @@ fn fw_root() -> Option<PathBuf> {
 }
 
 /// Built once per test process (the tests run in parallel threads).
+/// The C tools know 8PSK and short FECFRAMEs (main repo with RX 2.1 / TX 1.2).
+fn c_8psk() -> bool {
+    fw_root().is_some_and(|r| std::fs::read_to_string(r.join("dvbs2/sw/bbframe.h")).is_ok_and(|t| t.contains("dvbs2_modcod_parse")))
+}
+
 fn dvbs2_rx() -> Option<PathBuf> {
     static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     EXE.get_or_init(|| build("dvbs2-rx", &["dvbs2_rx.c", "bbdeframe.c", "bbframe.c"])).clone()
@@ -77,6 +82,11 @@ fn rx_dump_coefs_like_dvbs2_rx() {
             cases.push(v);
         }
     }
+    if c_8psk() {
+        for extra in [&["-m", "8psk2/3", "--short", "-p"][..], &["-m", "8psk9/10"], &["-m", "qpsk1/4", "--short"]] {
+            cases.push(["-s", "1000000"].iter().chain(extra).map(|s| s.to_string()).collect());
+        }
+    }
     for args in &cases {
         let mut a: Vec<&str> = vec!["--dump-coefs"];
         a.extend(args.iter().map(|s| s.as_str()));
@@ -100,10 +110,12 @@ fn tx_dump_coefs_like_dvbs2_tx() {
         return;
     };
     let mut n = 0;
+    let codes: &[&[&str]] =
+        if c_8psk() { &[&["-m", "8psk2/3", "-S", "-p"], &["-m", "8psk9/10"], &["-m", "qpsk9/10", "-S"], &["-m", "8psk9/10", "--short"]] } else { &[] };
     for sr in ["33000", "33333", "65934", "66000", "125000", "250000", "333000", "333333", "500000", "1000000", "1500000", "2000000", "7000000", "179104"] {
-        for extra in [&[][..], &["-r", "0.2", "-g", "77", "-o", "-1500000"], &["-F", "30.72e6"], &["-g", "262143"], &["-T", "-o", "1e6"]] {
+        for extra in [&[][..], &["-r", "0.2", "-g", "77", "-o", "-1500000"], &["-F", "30.72e6"], &["-g", "262143"], &["-T", "-o", "1e6"]].iter().chain(codes) {
             let mut a = vec!["--dump-coefs", "-s", sr];
-            a.extend(extra);
+            a.extend(extra.iter());
             let want = run(&c, &a);
             let mut b = vec!["tx"];
             b.extend(&a);

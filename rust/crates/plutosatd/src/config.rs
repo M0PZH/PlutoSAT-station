@@ -174,11 +174,31 @@ impl RadioCfg {
     }
 }
 
-/// MODCOD of a slot: a fixed one or the software scan.
+/// MODCOD of a slot: a fixed one (a normal-frame [`Modcod`]: the frame
+/// size is the configuration's `short`) or the software scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModcodSel {
     Auto,
     Fixed(Modcod),
+}
+
+impl ModcodSel {
+    /// The fixed code with the frame size (None: auto, or a MODCOD without
+    /// a short code).
+    pub fn code(self, short: bool) -> Option<Modcod> {
+        match self {
+            ModcodSel::Fixed(m) => m.with_short(short),
+            ModcodSel::Auto => None,
+        }
+    }
+
+    /// The fixed MODCOD has no code of this frame size (short 9/10).
+    pub fn check_short(self, short: bool) -> Result<(), String> {
+        match self {
+            ModcodSel::Fixed(m) if m.with_short(short).is_none() => Err(format!("modcod {}: no short FECFRAME (short 9/10 does not exist)", m.name())),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Serialize for ModcodSel {
@@ -196,7 +216,11 @@ impl<'de> Deserialize<'de> for ModcodSel {
         if s.eq_ignore_ascii_case("auto") {
             return Ok(ModcodSel::Auto);
         }
-        s.parse::<Modcod>().map(ModcodSel::Fixed).map_err(serde::de::Error::custom)
+        match s.parse::<Modcod>() {
+            Ok(m) if m.short() => Err(serde::de::Error::custom(format!("modcod '{s}': the frame size is the field \"short\""))),
+            Ok(m) => Ok(ModcodSel::Fixed(m)),
+            Err(e) => Err(serde::de::Error::custom(e)),
+        }
     }
 }
 
@@ -208,6 +232,9 @@ pub struct RxConfig {
     pub sym_rate: f64,
     pub modcod: ModcodSel,
     pub pilots: bool,
+    /// Short FECFRAMEs (16200 bits, RX core 2.1; protocol 1.14); ignored
+    /// with MODCOD auto (the scan follows the PLS decoder).
+    pub short: bool,
     pub rolloff: f64,
     pub gold: u32,
     pub iterations: u32,
@@ -225,6 +252,7 @@ impl Default for RxConfig {
             sym_rate: 333e3,
             modcod: ModcodSel::Auto,
             pilots: false,
+            short: false,
             rolloff: 0.35,
             gold: 0,
             iterations: 30,
@@ -277,6 +305,11 @@ pub fn sym_rate_min(adc_rate: f64) -> f64 {
 }
 
 impl RxConfig {
+    /// The fixed code (MODCOD and frame size); None with MODCOD auto.
+    pub fn fixed_code(&self) -> Option<Modcod> {
+        self.modcod.code(self.short)
+    }
+
     /// The receiver parameters for a hypothesis (plutosat-dsp picks the
     /// decimation R x D).
     pub fn rx_params(&self, adc_rate: f64, modcod: Modcod, pilots: bool) -> plutosat_dsp::dvbs2::rx::RxParams {
@@ -326,6 +359,7 @@ impl RxConfig {
         if self.ddc_gain > 8 {
             return Err(format!("ddc_gain {} outside 0..8", self.ddc_gain));
         }
+        self.modcod.check_short(self.short)?;
         self.scan.validate()?;
         self.watchdog.validate()
     }
@@ -910,6 +944,8 @@ pub struct TxConfig {
     pub sym_rate: f64,
     pub modcod: ModcodSel,
     pub pilots: bool,
+    /// Short FECFRAMEs (16200 bits, TX core 1.2; protocol 1.14).
+    pub short: bool,
     pub rolloff: f64,
     pub gold: u32,
     /// AD9363 TX attenuation while on air, dB (0 .. 89.75).
@@ -1019,6 +1055,7 @@ impl Default for TxConfig {
             sym_rate: 333_000.0,
             modcod: ModcodSel::Fixed(Modcod::from_index(5).unwrap()),
             pilots: false,
+            short: false,
             rolloff: 0.35,
             gold: 0,
             atten_db: 30.0,
@@ -1047,9 +1084,11 @@ pub fn occupied_bw(sym_rate: f64, rolloff: f64) -> f64 {
 }
 
 impl TxConfig {
+    /// The code transmitted: the MODCOD with the frame size (`validate`
+    /// refuses short 9/10; the normal frame then).
     pub fn modcod(&self) -> Modcod {
         match self.modcod {
-            ModcodSel::Fixed(m) => m,
+            ModcodSel::Fixed(m) => m.with_short(self.short).unwrap_or(m),
             ModcodSel::Auto => Modcod::from_index(5).unwrap(),
         }
     }
@@ -1062,6 +1101,7 @@ impl TxConfig {
         if self.modcod == ModcodSel::Auto {
             return Err("modcod: the transmitter needs a fixed MODCOD".into());
         }
+        self.modcod.check_short(self.short)?;
         let (_, sr) = tx_sym_rate(self.sym_rate, fs)?;
         if ![0.35, 0.25, 0.20].iter().any(|r| (r - self.rolloff).abs() < 1e-6) {
             return Err(format!("rolloff {} (0.35, 0.25, 0.20)", self.rolloff));
@@ -1204,7 +1244,8 @@ pub struct HwCfg {
     pub mode: String,
     /// sim: TS file played through the simulated receiver ("" = generated test stream).
     pub sim_ts: String,
-    /// sim: the simulated DATV signal.
+    /// sim: the simulated DATV signal (MODCOD, " short" after it for short
+    /// FECFRAMEs, e.g. "8psk2/3 short").
     pub sim_modcod: String,
     pub sim_pilots: bool,
     pub sim_sym_rate: f64,
@@ -1217,9 +1258,11 @@ pub struct HwCfg {
     pub sim2_sym_rate: f64,
     pub sim2_offset_hz: f64,
     pub sim2_esn0_db: f64,
-    /// sim: the RX core's version, "2.0" (two receive slots) or "1.4" (slot
-    /// 0 only).
+    /// sim: the RX core's version, "2.1" (two receive slots, 8PSK and short
+    /// frames), "2.0" (two receive slots) or "1.4" (slot 0 only).
     pub sim_rx_core: String,
+    /// sim: the TX core's version, "1.2" (8PSK and short frames) or "1.1".
+    pub sim_tx_core: String,
     /// sim: the FFT core's version, "1.1" (512..4096 points) or "1.0"
     /// (4096 only).
     pub sim_fft: String,
@@ -1268,7 +1311,8 @@ impl Default for HwCfg {
             sim2_sym_rate: 333e3,
             sim2_offset_hz: 1.25e6,
             sim2_esn0_db: 7.0,
-            sim_rx_core: "2.0".into(),
+            sim_rx_core: "2.1".into(),
+            sim_tx_core: "1.2".into(),
             sim_fft: "1.1".into(),
             sim_nbtx_loss_db: 30.0,
             sim_lnb_offset_hz: 0.0,
@@ -1328,6 +1372,15 @@ mod tests {
         assert!(Config::parse("[rx0]\nsym_rate = 1100000\n").is_err(), "not an integer decimation");
         assert!(Config::parse("[rx0]\nsym_rate = 33333\n").is_ok());
         assert!(Config::parse("[rx0]\nmodcod = \"8psk\"\n").is_err());
+        // 8PSK and short frames (1.14): the frame size is its own field
+        let c = Config::parse("[rx0]\nmodcod = \"8psk2/3\"\nshort = true\npilots = true\n").unwrap();
+        assert_eq!(c.rx0.rx.fixed_code(), Some("8psk2/3 short".parse().unwrap()));
+        assert!(Config::parse("[rx0]\nmodcod = \"8psk2/3 short\"\n").is_err());
+        assert!(Config::parse("[rx0]\nmodcod = \"qpsk9/10\"\nshort = true\n").is_err());
+        assert!(Config::parse("[rx0]\nmodcod = \"auto\"\nshort = true\n").is_ok());
+        assert!(Config::parse("[tx]\nmodcod = \"8psk9/10\"\nshort = true\n").is_err());
+        let c = Config::parse("[tx]\nmodcod = \"8psk5/6\"\nshort = true\n").unwrap();
+        assert_eq!(c.tx.tx.modcod(), "8psk5/6 short".parse().unwrap());
     }
 
     #[test]

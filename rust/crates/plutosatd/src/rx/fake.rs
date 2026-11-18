@@ -4,18 +4,20 @@
 //! ([`super::driver`]: [`RxDevice`], one [`super::driver::SlotRx`] per
 //! slot) runs on it unchanged.
 //!
-//! By default it is an RX core 2.0 (two receive slots, register map v2:
+//! By default it is an RX core 2.1 (two receive slots, register map v2:
 //! slot banks at 0x000 / 0x100, shared registers at 0x200, the LLR queue
 //! (nothing is decoded until LLRQ_BASE is set), packet header bit 55 the
-//! slot, per-slot counters); [`FakeRxDevice::set_version`] pretends a 1.x
-//! core (slot 0 only, an 8-bit register address).
+//! slot, per-slot counters; 8PSK (MODCOD 12..17) and short FECFRAMEs
+//! (MODCOD[9], packet header bit 38)); [`FakeRxDevice::set_version`]
+//! pretends a 2.0 core (QPSK normal frames only: other codes never decode)
+//! or a 1.x one (slot 0 only, an 8-bit register address).
 //!
 //! The model "receives" the [`FakeSignal`]s on the air (one, more with
 //! [`FakeRxDevice::add_signal`]) in real time, each with its own frame
 //! clock: a slot tunes to the signal whose decimation (symbol rate) and
 //! Gold code match its configuration, the nearest one within its passband;
 //! frame sync locks after [`ACQ_FRAMES`] frames (as on the board, whatever
-//! MODCOD / pilots it was told); if the MODCOD, pilots and the frequency
+//! MODCOD / pilots it was told); if the code (MODCOD and frame size), pilots and the frequency
 //! offset match as well, every frame decodes and its BBFRAME (built once
 //! per frame from the signal's transport stream with the real
 //! [`BbFramer`], so two slots on the same signal get the same frames)
@@ -26,7 +28,9 @@
 //! The PLS decoder (core >= 1.2) decodes the signal's PLHEADER on every
 //! frame while frame sync is locked with the right pilot setting (with the
 //! wrong one the board's frame sync predicts the wrong frame length and,
-//! without dummy frames, finds no data headers);
+//! without dummy frames, finds no data headers; with the right pilots and
+//! another modulation or frame size its search still finds the headers and
+//! has them decoded: an 8PSK or short signal names itself to a QPSK probe);
 //! [`FakeRxDevice::set_pls_code`] makes it report another code (e.g. an
 //! 8PSK MODCOD), [`FakeRxDevice::set_pls_quiet`] decode nothing.
 //!
@@ -38,8 +42,8 @@
 use super::driver::{LlrqRegion, RxDev, RxDevice, PKT_BYTES, RING_PKTS, RX_SLOTS};
 use plutosat_dsp::bbframe::BbFramer;
 use plutosat_dsp::dvbs2::gold_init;
-use plutosat_dsp::dvbs2::rx::{VERSION_PLS, VERSION_SLOTS};
-use plutosat_dsp::modcod::{plframe_symbols, ts_bitrate, Modcod};
+use plutosat_dsp::dvbs2::rx::{MODCOD_SHORT, VERSION_8PSK, VERSION_PLS, VERSION_SLOTS};
+use plutosat_dsp::modcod::{ts_bitrate, Modcod};
 use plutosat_dsp::mpegts::{null_packet, Codec, MuxConfig, Muxer};
 use plutosat_dsp::TS_LEN;
 use plutosat_hw::dma::reg as dr;
@@ -292,6 +296,7 @@ pub fn pcr_rate(ts: &[u8]) -> Option<f64> {
 
 /// The simulated signal.
 pub struct FakeSignal {
+    /// The code (MODCOD and frame size).
     pub modcod: Modcod,
     pub pilots: bool,
     pub sym_rate: f64,
@@ -308,7 +313,7 @@ impl FakeSignal {
     }
 
     fn frame_s(&self) -> f64 {
-        plframe_symbols(self.pilots) as f64 / self.sym_rate
+        self.modcod.plframe_symbols(self.pilots) as f64 / self.sym_rate
     }
 }
 
@@ -382,8 +387,10 @@ struct SlotSim {
 }
 
 impl SlotSim {
-    fn cfg_modcod(&self) -> Option<Modcod> {
-        Modcod::from_modcod(self.modcod_reg & 0x1F)
+    /// The configured code, if the core (`version`) receives it.
+    fn cfg_modcod(&self, version: u32) -> Option<Modcod> {
+        let m = Modcod::from_code(self.modcod_reg & 0x1F, self.modcod_reg & MODCOD_SHORT != 0 && version >= VERSION_8PSK)?;
+        plutosat_dsp::dvbs2::rx::core_receives(version, m).then_some(m)
     }
     fn cfg_pilots(&self) -> bool {
         (self.modcod_reg >> 8) & 1 != 0
@@ -522,7 +529,7 @@ impl State {
     /// Frames of signal `j` decode in slot `s`: everything matches.
     fn decode_ok(&self, s: usize, j: usize) -> bool {
         let (x, a) = (&self.slots[s], &self.air[j].sig);
-        x.cfg_modcod() == Some(a.modcod) && x.cfg_pilots() == a.pilots && self.freq_err_hz(s, j).abs() < 0.05 * a.sym_rate
+        x.cfg_modcod(self.version) == Some(a.modcod) && x.cfg_pilots() == a.pilots && self.freq_err_hz(s, j).abs() < 0.05 * a.sym_rate
     }
 
     /// Produce the frames due by now, of every signal, for every slot
@@ -617,7 +624,7 @@ impl State {
             return;
         }
         use plutosat_dsp::dvbs2::rx::{PLS_CARRIER, PLS_CONF, PLS_SHORT, PLS_VALID};
-        let code = self.pls_code.unwrap_or(sig.modcod.modcod() | (sig.pilots as u32) << 8);
+        let code = self.pls_code.unwrap_or(sig.modcod.modcod() | (sig.pilots as u32) << 8 | (sig.modcod.short() as u32) << 9);
         let car = if self.decode_ok(s, j) { PLS_CARRIER } else { 0 };
         let x = &mut self.slots[s];
         x.pls_n = x.pls_n.wrapping_add(1);
@@ -634,7 +641,7 @@ impl State {
     /// A frame demodulated by slot `s`: decoded (`ok`: the BBFRAME in
     /// `self.bb`) or failed, to the DMA.
     fn frame(&mut self, s: usize, j: usize, ok: bool) {
-        let Some(m) = self.slots[s].cfg_modcod() else { return };
+        let Some(m) = self.slots[s].cfg_modcod(self.version) else { return };
         self.slots[s].c.frames += 1;
         // core 2.0 without LLRQ_BASE: the queue is off, nothing is decoded
         if self.v2() && self.llrq_base == 0 {
@@ -665,6 +672,7 @@ impl State {
             | (x.count as u64) << 16
             | (m.modcod() as u64) << 32
             | (pilots as u64) << 37
+            | (m.short() as u64) << 38
             | (if ok { 5 } else { 50 }) << 40
             | (ok as u64) << 48
             | (ok as u64) << 49
@@ -707,9 +715,16 @@ impl State {
         let a = 4096.0;
         let s = self.snap_slot;
         let esn0 = self.slots[s].tuned.map(|t| self.air[t.0].sig.esn0_db).unwrap_or(-3.0);
+        let psk8 = self.slots[s].tuned.is_some_and(|t| self.air[t.0].sig.modcod.psk8());
         let (i, q) = if self.slots[s].locked {
             let n = a / 10f64.powf(esn0 / 20.0);
-            let (si, sq) = (if self.rand() < 0.5 { a } else { -a }, if self.rand() < 0.5 { a } else { -a });
+            let (si, sq) = if psk8 {
+                // radius a sqrt2 (as QPSK's), phases k pi / 4
+                let ph = (self.rand() * 8.0).floor() * std::f64::consts::FRAC_PI_4;
+                (a * std::f64::consts::SQRT_2 * ph.cos(), a * std::f64::consts::SQRT_2 * ph.sin())
+            } else {
+                (if self.rand() < 0.5 { a } else { -a }, if self.rand() < 0.5 { a } else { -a })
+            };
             (si + n * self.gauss(), sq + n * self.gauss())
         } else {
             let ph = self.rand() * std::f64::consts::TAU;
@@ -916,7 +931,7 @@ impl FakeRxDevice {
             base: None,
             present: true,
             slots: Default::default(),
-            version: reg::CORE.version_value,
+            version: VERSION_8PSK,
             llrq_base: 0,
             llrq_cfg: reg::LLRQ_CFG.reset.unwrap_or(0),
             llrq_frames: 0,
@@ -1050,10 +1065,22 @@ impl FakeRxDevice {
 
     /// Change the simulated signal's MODCOD / pilots.
     pub fn set_modcod(&self, m: Modcod, pilots: bool) {
+        self.set_modcod_of(0, m, pilots)
+    }
+
+    /// The same for signal `j` (of [`FakeRxDevice::add_signal`]); a new
+    /// frame length (8PSK, short frames) starts a new frame clock (the
+    /// slots acquire anew).
+    pub fn set_modcod_of(&self, j: usize, m: Modcod, pilots: bool) {
         let mut s = self.state.lock().unwrap();
-        s.air[0].sig.modcod = m;
-        s.air[0].sig.pilots = pilots;
-        s.air[0].framer = None;
+        let a = &mut s.air[j];
+        let new_len = a.sig.modcod.plframe_symbols(a.sig.pilots) != m.plframe_symbols(pilots);
+        a.sig.modcod = m;
+        a.sig.pilots = pilots;
+        a.framer = None;
+        if new_len {
+            a.restart();
+        }
     }
 
     /// Pretend a core of this VERSION (before [`FakeRxDevice::open`]); below

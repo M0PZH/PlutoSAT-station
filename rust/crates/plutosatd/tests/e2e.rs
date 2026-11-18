@@ -117,10 +117,15 @@ async fn daemon_end_to_end() {
     let (c, info, _) = http(addr, "GET", "/api/info", None, None).await;
     assert_eq!(c, 200);
     assert_eq!(info["hardware"], "sim");
-    // RX core 2.0 (the simulated core's default): two receive slots
+    // RX core 2.1 (the simulated core's default): two receive slots, 8PSK
+    // and short frames; TX core 1.2
     assert_eq!(info["rx_slots"][1]["available"], true);
     assert_eq!(info["rx_core"]["slots"], 2);
-    assert_eq!(info["rx_core"]["version"], "2.0.0");
+    assert_eq!(info["rx_core"]["version"], "2.1.0");
+    assert_eq!(info["modcods"].as_array().unwrap().len(), 17);
+    assert_eq!((info["modcods"][11].as_str(), info["short_frames"].as_bool()), (Some("8psk3/5"), Some(true)));
+    assert_eq!((info["tx_core"]["version_reg"].as_str(), info["tx_core"]["short_frames"].as_bool()), (Some("0x00010002"), Some(true)));
+    assert_eq!(info["tx_core"]["modcods"].as_array().unwrap().len(), 17);
     assert_eq!(info["sym_rate"]["total_max"], 2.28e6);
     assert!(info["clock"]["mono_us"].as_i64().unwrap() > 0);
     let (c, s, _) = http(addr, "GET", "/api/session", None, None).await;
@@ -882,6 +887,155 @@ async fn two_receive_slots() {
     assert!(st0["llrq"].is_null(), "no LLR queue on 1.x: {st0}");
     // nothing beyond slot 0's bank was written (a 1.x core aliases 0x1xx / 0x2xx onto it)
     assert!(fake.regs().writes().iter().all(|w| w.0 < 0x100));
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+}
+
+/// RX core 2.1 (1.14): 8PSK and short FECFRAMEs. rx0 a fixed 8PSK short
+/// code, rx1 MODCOD auto on an 8PSK normal-frame signal (found by a PLS
+/// hint from the QPSK probes), then on a short QPSK one; both decode their
+/// TS. A 2.0 core refuses the fixed code (400) and reports the scan's
+/// signal as unsupported.
+#[tokio::test]
+async fn psk8_and_short_frames() {
+    let q = |s: &str| s.parse::<Modcod>().unwrap();
+    let synth = |m: Modcod, pilots: bool, sr: f64| TsSource::Synth(Box::new(Synth::new(ts_bitrate(m, pilots, sr))));
+    let (m0, m1) = (q("8psk2/3 short"), q("8psk3/4"));
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: m0, pilots: true, sym_rate: 1e6, gold: 0, offset_hz: -2e6, esn0_db: 12.0, adc_rate: 12e6, ts: synth(m0, true, 1e6),
+    });
+    fake.add_signal(FakeSignal {
+        modcod: m1, pilots: true, sym_rate: 333e3, gold: 0, offset_hz: 1.25e6, esn0_db: 11.0, adc_rate: 12e6, ts: synth(m1, true, 333e3),
+    });
+    let mut cfg = Config::default();
+    cfg.rx0.rx.sym_rate = 1e6;
+    cfg.rx0.rx.offset_hz = -2e6;
+    cfg.rx0.rx.modcod = plutosatd::config::ModcodSel::Fixed(q("8psk2/3"));
+    cfg.rx0.rx.pilots = true;
+    cfg.rx0.rx.short = true;
+    cfg.rx1.rx.sym_rate = 333000.0;
+    cfg.rx1.rx.offset_hz = 1.25e6;
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status", "rx1.status", "rx0.video", "rx1.video"]})).await;
+    let (c, v, _) = http(addr, "GET", "/api/rx/0/config", None, None).await;
+    assert_eq!((c, v["modcod"].as_str(), v["short"].as_bool()), (200, Some("8psk2/3"), Some(true)), "{v}");
+    // short 9/10 does not exist; the frame size is its own field
+    let (c, v, _) = http(addr, "PUT", "/api/rx/0/config", None, Some(json!({"modcod": "8psk9/10"}))).await;
+    assert_eq!(c, 400, "{v}");
+    let (c, _, _) = http(addr, "PUT", "/api/rx/0/config", None, Some(json!({"modcod": "8psk2/3 short", "short": false}))).await;
+    assert_eq!(c, 400);
+    for n in 0..2 {
+        let (c, v, _) = http(addr, "POST", &format!("/api/rx/{n}/start"), None, None).await;
+        assert_eq!(c, 200, "rx{n}: {v}");
+    }
+    let t0 = Instant::now();
+    let mut st: [Value; 2] = [Value::Null, Value::Null];
+    let mut video = [0u32; 2];
+    let mut events = Vec::new();
+    let ok = until(&mut ws, 30.0, |m| {
+        match m {
+            WsMsg::Binary(b) => {
+                let h = Header::parse(b).unwrap();
+                if h.kind == KIND_VIDEO {
+                    video[h.source as usize] += 1;
+                }
+            }
+            m => {
+                if let Some(v) = json_of(m) {
+                    if v["type"] == "event" {
+                        events.push(v["message"].as_str().unwrap_or("").to_string());
+                    }
+                    if v["type"] == "rx.status" {
+                        let k = v["slot"].as_u64().unwrap() as usize;
+                        st[k] = v;
+                    }
+                }
+            }
+        }
+        st.iter().all(|s| s["locked"] == true) && video.iter().all(|&n| n >= 20)
+    })
+    .await;
+    assert!(ok, "both slots: {} | {} video {video:?} {events:?}", st[0], st[1]);
+    let code = |s: &Value| (s["modcod"].as_str().map(String::from), s["pilots"].as_bool(), s["short"].as_bool());
+    assert_eq!(code(&st[0]), (Some("8psk2/3".into()), Some(true), Some(true)));
+    assert_eq!(code(&st[1]), (Some("8psk3/4".into()), Some(true), Some(false)));
+    assert!(events.iter().any(|e| e.contains("PLS hint: trying 8psk3/4 pilots")), "{events:?}");
+    assert!(st[0]["pls"]["seen_short"].as_array().unwrap().iter().any(|x| x == "8psk2/3"), "{}", st[0]["pls"]);
+    assert_eq!((st[0]["pls"]["data"]["supported"].as_bool(), st[0]["pls"]["data"]["matches"].as_bool()), (Some(true), Some(true)));
+    for (n, s) in st.iter().enumerate() {
+        assert_eq!((s["counters"]["crc_errors"].as_u64(), s["counters"]["lost"].as_u64()), (Some(0), Some(0)), "rx{n}: {s}");
+    }
+    // (rx1's probes failed frames before the hint; rx0 none)
+    assert_eq!(st[0]["counters"]["bad"], 0, "{}", st[0]);
+    eprintln!("8PSK short fixed, 8PSK auto: both locked after {:.2} s", t0.elapsed().as_secs_f64());
+
+    // the transmitter of rx1 switches to short QPSK 1/4 without pilots:
+    // a hint again
+    fake.set_modcod_of(1, q("qpsk1/4 short"), false);
+    let t1 = Instant::now();
+    let mut s1 = Value::Null;
+    let ok = until(&mut ws, 25.0, |m| {
+        if let Some(v) = json_of(m) {
+            if v["type"] == "rx.status" && v["slot"] == 1 && v["locked"] == true && v["modcod"] == "qpsk1/4" && v["short"] == true {
+                s1 = v;
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(ok, "qpsk1/4 short not found");
+    assert_eq!(s1["pilots"], false);
+    eprintln!("rx1: qpsk1/4 short found {:.2} s after the switch", t1.elapsed().as_secs_f64());
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+
+    // RX core 2.0: the fixed code is refused, the scan reports the 8PSK
+    // signal and does not lock
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: m1, pilots: true, sym_rate: 1e6, gold: 0, offset_hz: 0.0, esn0_db: 11.0, adc_rate: 12e6, ts: synth(m1, true, 1e6),
+    });
+    fake.set_version(0x0002_0000);
+    let mut cfg = Config::default();
+    cfg.rx0.rx.sym_rate = 1e6;
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (c, info, _) = http(addr, "GET", "/api/info", None, None).await;
+    assert_eq!((c, info["modcods"].as_array().unwrap().len(), info["short_frames"].as_bool()), (200, 11, Some(false)));
+    let (c, v, _) = http(addr, "PUT", "/api/rx/0/config", None, Some(json!({"modcod": "8psk3/4", "pilots": true}))).await;
+    assert_eq!(c, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("need RX core 2.1"), "{v}");
+    let (c, _, _) = http(addr, "PUT", "/api/rx/0/config", None, Some(json!({"modcod": "qpsk1/2", "short": true}))).await;
+    assert_eq!(c, 400);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status"]})).await;
+    let (c, _, _) = http(addr, "POST", "/api/rx/0/start", None, None).await;
+    assert_eq!(c, 200);
+    let (mut unsup, mut locked, mut warned) = (Value::Null, false, false);
+    until(&mut ws, 6.0, |m| {
+        if let Some(v) = json_of(m) {
+            warned |= v["type"] == "event" && v["message"].as_str().unwrap_or("").contains("8psk3/4 detected: not supported by this receiver (QPSK, normal frames)");
+            if v["type"] == "rx.status" {
+                locked |= v["locked"] == true;
+                if v["scan"]["unsupported"].is_string() {
+                    unsup = v["scan"]["unsupported"].clone();
+                }
+            }
+        }
+        false
+    })
+    .await;
+    assert!(!locked);
+    assert_eq!(unsup, "8psk3/4");
+    assert!(warned);
     let a = app.clone();
     tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
 }

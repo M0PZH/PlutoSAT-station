@@ -19,7 +19,8 @@ const FS: f64 = 32767.0;
 
 /// The mean power of the core's output relative to a full-scale complex
 /// tone, dB: the modulated signal (random QPSK symbols through the
-/// interpolator), or the carrier-only tone (constant symbols: the DC gain
+/// interpolator; 8PSK the same: independent zero-mean symbols of the same
+/// radius, 32767 on one axis or 23170 on both), or the carrier-only tone (constant symbols: the DC gain
 /// of the taps). The CIC's gain (R^2 / 2^shift, divided out in the taps)
 /// is put back; its droop compensation leaves the passband level as is.
 pub fn level_dbfs(s: &TxSetup, carrier_only: bool) -> f64 {

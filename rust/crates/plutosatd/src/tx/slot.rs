@@ -728,7 +728,7 @@ impl Thread {
             "slot": self.sh.slot, "nonce": nonce, "expires_in": cfgall.arm_timeout_s,
             "summary": {
                 "freq_hz": c.freq_hz, "tx_lo_hz": c.tx_lo_hz(), "offset_hz": c.offset_hz,
-                "sym_rate": round(plan.sym_rate, 3), "modcod": c.modcod().name(), "pilots": c.pilots,
+                "sym_rate": round(plan.sym_rate, 3), "modcod": c.modcod().name(), "pilots": c.pilots, "short": c.modcod().short(),
                 "rolloff": c.rolloff, "atten_db": c.atten_db, "carrier_only": c.carrier_only,
                 "callsign": c.callsign, "timeout_s": c.timeout_s, "heartbeat_s": c.heartbeat_s,
                 "occupied_hz": crate::config::occupied_bw(plan.sym_rate, c.rolloff),
@@ -1048,7 +1048,7 @@ impl Thread {
             "freq_hz": c.freq_hz, "tx_lo_hz": c.tx_lo_hz(), "offset_hz": c.offset_hz,
             "sym_rate": plan.as_ref().map(|p| round(p.sym_rate, 3)), "sym_rate_config": c.sym_rate,
             "sps": {"total": sps, "rrc": rrc, "cic": cic, "text": format!("{rrc} x {cic}")},
-            "modcod": c.modcod().name(), "pilots": c.pilots, "rolloff": c.rolloff, "gold": c.gold,
+            "modcod": c.modcod().name(), "pilots": c.pilots, "short": c.modcod().short(), "rolloff": c.rolloff, "gold": c.gold,
             "atten_db": atten,
             "power": super::power::power_json(&c, self.sh.fs, atten, carrier),
             "loopback": radio.get("loopback").cloned().unwrap_or(Value::Null),

@@ -1,5 +1,6 @@
-//! MODCOD "auto": the software scan over the QPSK MODCOD x pilots
-//! hypotheses (the PL frame sync must be told the PLHEADER to correlate).
+//! MODCOD "auto": the software scan over the MODCOD x pilots hypotheses
+//! (the PL frame sync must be told the PLHEADER to correlate and the frame
+//! length).
 //!
 //! With the RX core's PLS decoder (VERSION >= 1.2, [`Scanner::new`] `pls`)
 //! the hardware reads MODCOD, frame size and pilots from the PLHEADERs that
@@ -7,9 +8,10 @@
 //! frame length), and with the wrong ones it may tag symbols that are not
 //! headers. The slot feeds the decodes through the rule of `dvbs2-rx
 //! --detect` ([`PlsDetector`], without its pilots flip: the scan steps
-//! itself): a confident decode of a QPSK normal-frame code other than the
-//! loaded one (the first since the load, or the same one twice in a row)
-//! is a hint ([`Obs::pls`]), tried at once; it counts only when frames
+//! itself): a confident decode of a code the core receives (QPSK normal
+//! frames; from RX core 2.1, [`Scanner::with_8psk`], also 8PSK and short
+//! frames) other than the loaded one (the first since the load, or the same
+//! one twice in a row) is a hint ([`Obs::pls`]), tried at once; it counts only when frames
 //! decode, as any hypothesis. A decode of the loaded code confirms it
 //! ([`Obs::pls_confirm`]). Hints and confirmed hypotheses are not ended
 //! early by failed frames (after a restart the first frames often fail
@@ -23,8 +25,8 @@
 //! may be tried again, up to [`HINT_TRIES`] times per
 //! round; confirmed but not decoding (a misread code) not in this round.
 //! A hint that ends with that false lock's signature (frame sync locked,
-//! at least `fail_frames` failed frames, no PLS decode of a QPSK code with
-//! its pilots since it was loaded) is restarted in place, up to [`RESTARTS`] times in a row (each a
+//! at least `fail_frames` failed frames, no PLS decode of a receivable code
+//! with its pilots since it was loaded) is restarted in place, up to [`RESTARTS`] times in a row (each a
 //! try), instead of going back: the decoder named its code with these
 //! pilots a moment ago, so the restart is the likelier way to its headers
 //! (the interrupted hypothesis, with the same pilots, tends to lock falsely
@@ -45,9 +47,24 @@
 //! PLS decoder (or `sweep_after` 0) the sweep runs alone. Hints that did
 //! not lock count per round (the header search passes and the sweep that
 //! ends them).
-//! A code this receiver cannot decode (8PSK and up, short frames; `2 x
-//! pls_count` equal decodes) is reported ([`ScanStatus::unsupported`]), not
-//! tried. After a loss of lock the found code is kept for `relock_s`; with
+//! A code this receiver cannot decode (16APSK and up; 8PSK and short
+//! frames before core 2.1; `2 x pls_count` equal decodes) is reported
+//! ([`ScanStatus::unsupported`]), not tried.
+//!
+//! 8PSK and short frames (core 2.1) are found by hints: the probes stay the
+//! QPSK normal-frame ones (the first of `order`), whose frame sync finds
+//! the headers of any code with the right pilots in its search (the
+//! header correlation keeps the SOF and pilot differentials; a short
+//! frame's header differs from the normal one in one differential) and
+//! has them decoded, although it cannot track a frame length other than
+//! the loaded one. 8PSK needs Es/N0 >= ~5.5 dB, far above the PLS
+//! decoder's limit (no errors from 0 dB, a few 1e-4 at -2 dB), so a signal
+//! the receiver can decode always names itself. The sweep (no usable
+//! header for `sweep_after` passes, or no PLS decoder) tries the codes of
+//! `order` only: by default the 11 QPSK normal-frame ones, as before, so
+//! QPSK takes no longer to find; 8PSK and short codes listed in `order`
+//! (e.g. `"8psk2/3"`, `"qpsk1/2 short"`) are swept as well on a 2.1 core
+//! (with `scan.pls` false the sweep is the only way to them). After a loss of lock the found code is kept for `relock_s`; with
 //! the PLS decoder its pilots are flipped after each [`PlsDetector::dwell_s`]
 //! without a confirming decode (the transmitter switched its pilots: the
 //! frame sync needs them to find the headers of the new code); a false
@@ -59,7 +76,7 @@
 //!
 //! While not locked, each hypothesis gets
 //! `clamp(dwell_frames * T_frame, min_dwell_s, max_dwell_s)` (`T_frame`
-//! from `plframe_symbols(pilots) / sym_rate`), or less when frame sync is
+//! from the code's `plframe_symbols(pilots) / sym_rate`), or less when frame sync is
 //! locked but `fail_frames` frames in a row fail. (The PL frame sync locks
 //! on any QPSK frame of the right symbol rate and Gold code, whatever
 //! MODCOD and pilot setting it was told: its coherent frame-type decision
@@ -71,7 +88,7 @@
 //! observations, it answers with the hypothesis to load.
 
 use plutosat_dsp::dvbs2::rx::{PlsDecode, PlsDetector};
-use plutosat_dsp::modcod::{plframe_symbols, Modcod};
+use plutosat_dsp::modcod::Modcod;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -85,7 +102,10 @@ pub struct ScanCfg {
     pub fail_frames: u32,
     /// After a loss of lock: keep the found MODCOD this long before scanning.
     pub relock_s: f64,
-    /// Order of the MODCODs (all 11 if empty; missing ones are appended).
+    /// Order of the MODCODs (the 11 QPSK normal-frame ones if empty;
+    /// missing ones are appended). 8PSK and short codes (`"8psk2/3"`,
+    /// `"qpsk1/2 short"`) are swept when listed here and the core has them
+    /// (2.1); otherwise hints find them.
     pub order: Vec<String>,
     /// Use the core's PLS decoder when it has one (core >= 1.2).
     pub pls: bool,
@@ -143,15 +163,17 @@ impl ScanCfg {
         Ok(())
     }
 
-    /// The MODCODs in scan order.
-    pub fn modcods(&self) -> Vec<Modcod> {
+    /// The codes in scan order: `order`, then the QPSK normal-frame codes
+    /// missing from it; with `psk8` false (a core before 2.1) without the
+    /// 8PSK and short ones.
+    pub fn modcods(&self, psk8: bool) -> Vec<Modcod> {
         let mut v: Vec<Modcod> = Vec::new();
         for m in self.order.iter().filter_map(|s| s.parse::<Modcod>().ok()) {
-            if !v.contains(&m) {
+            if !v.contains(&m) && (psk8 || m.basic()) {
                 v.push(m);
             }
         }
-        for m in Modcod::all() {
+        for m in Modcod::all().filter(|m| m.basic()) {
             if !v.contains(&m) {
                 v.push(m);
             }
@@ -160,16 +182,30 @@ impl ScanCfg {
     }
 }
 
-/// A MODCOD + pilots hypothesis.
+/// A code (MODCOD and frame size) + pilots hypothesis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hyp {
     pub modcod: Modcod,
     pub pilots: bool,
 }
 
-/// Frame duration in seconds.
-pub fn frame_s(pilots: bool, sym_rate: f64) -> f64 {
-    plframe_symbols(pilots) as f64 / sym_rate
+impl std::fmt::Display for Hyp {
+    /// As dvbs2-rx names a configuration: `qpsk3/4`, `8psk2/3 pilots short`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}{}", self.modcod.name(), if self.pilots { " pilots" } else { "" }, if self.modcod.short() { " short" } else { "" })
+    }
+}
+
+impl Hyp {
+    /// Its PLFRAME duration in seconds.
+    pub fn frame_s(self, sym_rate: f64) -> f64 {
+        frame_s(self.modcod, self.pilots, sym_rate)
+    }
+}
+
+/// PLFRAME duration of a code in seconds.
+pub fn frame_s(modcod: Modcod, pilots: bool, sym_rate: f64) -> f64 {
+    modcod.plframe_symbols(pilots) as f64 / sym_rate
 }
 
 /// What the receiver saw since the previous [`Scanner::update`].
@@ -187,9 +223,9 @@ pub struct Obs {
     pub pls: Option<PlsDecode>,
     /// A PLS decode of the loaded code since the previous update.
     pub pls_confirm: bool,
-    /// A confident PLS decode of a QPSK normal-frame data header with the
-    /// loaded pilots (any code rate) since the previous update: the frame
-    /// sync is on headers. (A false lock on nearly identical frames may
+    /// A confident PLS decode of a data header of a code the core receives
+    /// with the loaded pilots (any code rate) since the previous update:
+    /// the frame sync is on headers. (A false lock on nearly identical frames may
     /// decode its wrong symbols consistently, but as other codes.)
     pub pls_decode: bool,
     /// The latest confident data header decode since the previous update
@@ -235,7 +271,8 @@ pub struct LastDecode {
     pub modcod: String,
     pub pilots: bool,
     pub short: bool,
-    /// This receiver decodes it (QPSK, normal frames).
+    /// This receiver decodes it (QPSK normal frames; RX core 2.1: QPSK and
+    /// 8PSK, normal and short frames).
     pub supported: bool,
     pub confident: bool,
     /// Equal decodes in a row.
@@ -261,6 +298,8 @@ pub struct ScanStatus {
     pub pass: u32,
     pub modcod: String,
     pub pilots: bool,
+    /// Short FECFRAMEs (1.14).
+    pub short: bool,
     pub dwell_s: f64,
     pub elapsed_s: f64,
     /// The scan takes hints from the PLS decoder.
@@ -316,6 +355,8 @@ pub struct Scanner {
     failed_hints: Vec<(Hyp, u32)>,
     /// The last PLS detection was a code this receiver cannot decode.
     pub unsupported: Option<String>,
+    /// The core receives 8PSK and short frames (2.1).
+    psk8: bool,
     /// The PLS decoder confirmed the loaded hypothesis: last such decode.
     confirmed: Option<f64>,
     /// The hypothesis found (Locked, Lost: `current` may have flipped pilots).
@@ -344,8 +385,7 @@ impl Scanner {
     /// core has the PLS decoder (used if `cfg.pls`).
     pub fn new(cfg: ScanCfg, sym_rate: f64, t: f64, pls: bool) -> Scanner {
         let pls = pls && cfg.pls;
-        let list: Vec<Hyp> =
-            cfg.modcods().into_iter().flat_map(|m| [Hyp { modcod: m, pilots: false }, Hyp { modcod: m, pilots: true }]).collect();
+        let list = Self::sweep_list(&cfg, false);
         let mode = if pls && cfg.sweep_after > 0 { Mode::Headers } else { Mode::Sweep };
         Scanner {
             cfg,
@@ -368,6 +408,7 @@ impl Scanner {
             hint: None,
             failed_hints: Vec::new(),
             unsupported: None,
+            psk8: false,
             confirmed: None,
             lost_ref: t,
             load_fs: false,
@@ -376,6 +417,33 @@ impl Scanner {
             in_place: 0,
             restarts: 0,
         }
+    }
+
+    /// MODCOD x pilots of the sweep (pilots off first for QPSK, on first for
+    /// 8PSK: use pilots with 8PSK, docs/8psk_short_design.md 3.2).
+    fn sweep_list(cfg: &ScanCfg, psk8: bool) -> Vec<Hyp> {
+        cfg.modcods(psk8)
+            .into_iter()
+            .flat_map(|m| {
+                let p = m.psk8();
+                [Hyp { modcod: m, pilots: p }, Hyp { modcod: m, pilots: !p }]
+            })
+            .collect()
+    }
+
+    /// The core receives 8PSK and short frames (RX core 2.1): their PLS
+    /// decodes are hints, and the 8PSK / short codes of `order` are swept.
+    /// Call it right after [`Scanner::new`].
+    pub fn with_8psk(mut self, psk8: bool) -> Scanner {
+        self.psk8 = psk8;
+        self.list = Self::sweep_list(&self.cfg, psk8);
+        (self.current, self.found, self.probes) = (self.list[0], self.list[0], probes_for(self.list[0]));
+        self
+    }
+
+    /// Whether the scan takes 8PSK and short frames.
+    pub fn psk8(&self) -> bool {
+        self.psk8
     }
 
     /// The loaded hypothesis shows the RX core's false lock: frame sync
@@ -397,7 +465,7 @@ impl Scanner {
     /// A PLS detection: Some(hypothesis) to try now when it is a decodable
     /// code other than the current one that has not failed in this round.
     fn pls_detection(&mut self, d: PlsDecode, t: f64) -> Option<Hyp> {
-        let Some(m) = d.qpsk() else {
+        let Some(m) = d.receivable(self.psk8) else {
             self.unsupported = Some(format!("{}{}", d.name(), if d.short { " short" } else { "" }));
             return None;
         };
@@ -427,12 +495,12 @@ impl Scanner {
     /// (the detection's decodes come after the acquisition).
     pub fn dwell(&self, h: Hyp) -> f64 {
         let n = self.cfg.dwell_frames + if self.pls { self.cfg.pls_count as f64 } else { 0.0 };
-        (n * frame_s(h.pilots, self.sym_rate)).clamp(self.cfg.min_dwell_s, self.cfg.max_dwell_s)
+        (n * h.frame_s(self.sym_rate)).clamp(self.cfg.min_dwell_s, self.cfg.max_dwell_s)
     }
 
     /// Time without decoded frames after which a lock counts as lost.
     fn loss_s(&self) -> f64 {
-        (4.0 * frame_s(self.current.pilots, self.sym_rate)).max(1.0)
+        (4.0 * self.current.frame_s(self.sym_rate)).max(1.0)
     }
 
     /// Hypotheses per pass of the current mode.
@@ -602,7 +670,7 @@ impl Scanner {
                 None
             }
             Phase::Locked => {
-                if !o.fs_locked && t - self.last_ok >= frame_s(self.current.pilots, self.sym_rate)
+                if !o.fs_locked && t - self.last_ok >= self.current.frame_s(self.sym_rate)
                     || t - self.last_ok >= self.loss_s()
                 {
                     self.phase = Phase::Lost { since: t };
@@ -655,6 +723,7 @@ impl Scanner {
                 pass: self.pass,
                 modcod: self.current.modcod.name().to_string(),
                 pilots: self.current.pilots,
+                short: self.current.modcod.short(),
                 dwell_s: self.dwell(self.current),
                 elapsed_s: t - since,
                 pls: self.pls,
@@ -667,7 +736,7 @@ impl Scanner {
                     modcod: d.name().to_string(),
                     pilots: d.pilots,
                     short: d.short,
-                    supported: d.qpsk().is_some(),
+                    supported: d.receivable(self.psk8).is_some(),
                     confident: d.confident,
                     run,
                     age_s: (t - at).max(0.0),
@@ -693,7 +762,7 @@ mod tests {
         let dt = 0.05;
         let mut s = Scanner::new(cfg, sym_rate, t, false);
         let mut loaded_at = 0.0;
-        let tf = frame_s(truth.pilots, sym_rate);
+        let tf = truth.frame_s(sym_rate);
         let acq = 3.0 * tf;
         while t < limit {
             t += dt;
@@ -717,7 +786,7 @@ mod tests {
 
     #[test]
     fn finds_every_hypothesis() {
-        for mc in Modcod::all() {
+        for mc in Modcod::all().filter(|m| m.basic()) {
             for pilots in [false, true] {
                 let truth = Hyp { modcod: mc, pilots };
                 let (t, s) = run(truth, 1e6, ScanCfg::default(), 60.0);
@@ -794,11 +863,17 @@ mod tests {
     /// every hypothesis; with the right pilots every frame's header is
     /// decoded (`code`), a detection after `pls_count` frames.
     fn run_pls(truth: Hyp, code: PlsDecode, sym_rate: f64, cfg: ScanCfg, limit: f64) -> (f64, Scanner, u32) {
+        run_pls_with(truth, code, sym_rate, cfg, limit, false)
+    }
+
+    /// [`run_pls`] on a core with (`psk8`: 2.1) or without 8PSK and short
+    /// frames.
+    fn run_pls_with(truth: Hyp, code: PlsDecode, sym_rate: f64, cfg: ScanCfg, limit: f64, psk8: bool) -> (f64, Scanner, u32) {
         let mut t = 0.0;
         let dt = 0.05;
-        let mut s = Scanner::new(cfg, sym_rate, t, true);
+        let mut s = Scanner::new(cfg, sym_rate, t, true).with_8psk(psk8);
         let mut loaded_at = 0.0;
-        let tf = frame_s(truth.pilots, sym_rate);
+        let tf = truth.frame_s(sym_rate);
         let acq = 3.0 * tf;
         let mut loads = 0;
         while t < limit {
@@ -834,13 +909,13 @@ mod tests {
     }
 
     fn code_of(h: Hyp) -> PlsDecode {
-        PlsDecode { modcod: h.modcod.modcod(), pilots: h.pilots, confident: true, valid: true, ..Default::default() }
+        PlsDecode { modcod: h.modcod.modcod(), pilots: h.pilots, short: h.modcod.short(), confident: true, valid: true, ..Default::default() }
     }
 
     #[test]
     fn pls_finds_every_hypothesis_in_two_steps() {
         let cfg = ScanCfg::default();
-        for mc in Modcod::all() {
+        for mc in Modcod::all().filter(|m| m.basic()) {
             for pilots in [false, true] {
                 let truth = Hyp { modcod: mc, pilots };
                 let (t, s, loads) = run_pls(truth, code_of(truth), 1e6, cfg.clone(), 60.0);
@@ -849,7 +924,7 @@ mod tests {
                 assert_eq!(s.count(), 2);
                 // at most: pilots toggled once (the scan's second step), then the hint
                 assert!(loads <= 2, "{mc} {pilots}: {loads} loads");
-                let tf = frame_s(pilots, 1e6);
+                let tf = frame_s(Modcod::DEFAULT, pilots, 1e6);
                 assert!(t < s.dwell(truth) + 2.0 * (3.0 * tf + 3.0 * tf) + 0.3, "{mc} {pilots}: {t}");
             }
         }
@@ -884,7 +959,7 @@ mod tests {
         // the next hypothesis with the right pilots and is tried again
         let truth = Hyp { modcod: m("qpsk1/4"), pilots: true };
         let mut s = Scanner::new(ScanCfg::default(), 1e6, 0.0, true);
-        let tf = frame_s(true, 1e6);
+        let tf = frame_s(Modcod::DEFAULT, true, 1e6);
         let (mut t, mut loaded_at, mut bad_left, mut loads) = (0.0, 0.0, 4, 0);
         let mut bad = false;
         while s.phase != Phase::Locked && t < 30.0 {
@@ -1222,7 +1297,7 @@ mod tests {
         /// Seconds to the lock (f64::INFINITY: none by `limit`), loads.
         fn run(&mut self, cfg: ScanCfg, sr: f64, pls: bool, limit: f64) -> (f64, u32, Scanner) {
             let mut s = Scanner::new(cfg, sr, 0.0, pls);
-            let tf = frame_s(self.truth.pilots, sr);
+            let tf = self.truth.frame_s(sr);
             let (mut t, dt) = (0.0, 0.01);
             let (mut loaded_at, mut seen, mut loads) = (0.0, 0u64, 0u32);
             let mut bad = s.current.pilots == self.truth.pilots && self.rand() < self.p_false;
@@ -1244,11 +1319,11 @@ mod tests {
                         let d = self.code;
                         run += k;
                         o.last = Some((d, run));
-                        o.pls_decode = d.qpsk().is_some();
+                        o.pls_decode = d.receivable(false).is_some();
                         o.pls_confirm = !d.differs(s.current.modcod, s.current.pilots);
                         // the --detect rule: another decodable code is a hint
                         // at once, an undecodable one after 2 x pls_count
-                        o.pls = match d.qpsk() {
+                        o.pls = match d.receivable(false) {
                             Some(_) if o.pls_confirm => None,
                             Some(_) => Some(d),
                             None => (run >= 2 * s.pls_count()).then_some(d),
@@ -1281,7 +1356,7 @@ mod tests {
         let mut out = [(0.0, 0.0, 0.0); 2];
         for (i, sweep_after) in [3, 0].into_iter().enumerate() {
             let mut v = Vec::new();
-            for mc in Modcod::all() {
+            for mc in Modcod::all().filter(|m| m.basic()) {
                 for pilots in [false, true] {
                     let truth = Hyp { modcod: mc, pilots };
                     for seed in 0..seeds {
@@ -1382,7 +1457,7 @@ mod tests {
                 "{sr:.0} S/s, no header decoded: header search median / mean / max {:.2} / {:.2} / {:.2} s, sweep {:.2} / {:.2} / {:.2} s",
                 new.0, new.1, new.2, old.0, old.1, old.2
             );
-            let step = ScanCfg::default().max_dwell_s.min(11.0 * frame_s(true, sr)).max(0.3);
+            let step = ScanCfg::default().max_dwell_s.min(11.0 * frame_s(Modcod::DEFAULT, true, sr)).max(0.3);
             assert!(new.2 <= old.2 + 6.0 * step + 0.1, "{new:?} {old:?}");
         }
     }
@@ -1440,10 +1515,61 @@ mod tests {
     #[test]
     fn order() {
         let c = ScanCfg { order: vec!["qpsk9/10".into(), "1/4".into()], ..Default::default() };
-        let v = c.modcods();
+        let v = c.modcods(true);
         assert_eq!(v.len(), 11);
         assert_eq!(v[0], m("qpsk9/10"));
         assert_eq!(v[1], m("qpsk1/4"));
         assert!(ScanCfg { order: vec!["x".into()], ..Default::default() }.validate().is_err());
+        // 8PSK and short codes: swept when listed and the core has them
+        let c = ScanCfg { order: vec!["8psk2/3".into(), "qpsk1/2 short".into(), "qpsk2/3".into()], ..Default::default() };
+        assert!(c.validate().is_ok());
+        assert_eq!(c.modcods(true)[..3], [m("8psk2/3"), m("qpsk1/2 short"), m("qpsk2/3")]);
+        assert_eq!(c.modcods(true).len(), 13);
+        assert_eq!(c.modcods(false)[0], m("qpsk2/3"));
+        assert_eq!(c.modcods(false).len(), 11);
+        let s = Scanner::new(c.clone(), 1e6, 0.0, false).with_8psk(true);
+        assert_eq!((s.count(), s.current), (26, Hyp { modcod: m("8psk2/3"), pilots: true }), "8PSK: pilots on first");
+        assert_eq!(Scanner::new(c, 1e6, 0.0, false).count(), 22);
+        assert!(ScanCfg { order: vec!["qpsk9/10 short".into()], ..Default::default() }.validate().is_err());
+    }
+
+    #[test]
+    fn psk8_and_short_by_hints() {
+        // RX core 2.1: an 8PSK or short-frame signal names itself to the
+        // QPSK probes (the decoder decodes its headers with the right
+        // pilots) and is tried at once: found in the probes' steps
+        let codes = ["8psk2/3", "8psk9/10", "8psk3/5 short", "8psk8/9 short", "qpsk1/4 short", "qpsk8/9 short"];
+        for (c, pilots) in codes.iter().flat_map(|c| [(*c, false), (*c, true)]) {
+            let truth = Hyp { modcod: m(c), pilots };
+            let (t, s, loads) = run_pls_with(truth, code_of(truth), 1e6, ScanCfg::default(), 30.0, true);
+            assert!(t.is_finite() && s.current == truth, "{truth}: {t}");
+            assert!(loads <= 2 && t < 1.5, "{truth}: {loads} loads, {t} s");
+            assert_eq!(s.status(t), None);
+            // an older core: reported, never tried
+            let (t, s, _) = run_pls_with(truth, code_of(truth), 1e6, ScanCfg::default(), 20.0, false);
+            assert!(t.is_infinite(), "{truth}");
+            assert_eq!(s.unsupported, Some(format!("{}{}", truth.modcod.name(), if truth.modcod.short() { " short" } else { "" })));
+        }
+        // ... while QPSK takes the same steps and time on either core
+        for mc in Modcod::all().filter(|m| m.basic()) {
+            for pilots in [false, true] {
+                let truth = Hyp { modcod: mc, pilots };
+                let a = run_pls_with(truth, code_of(truth), 333e3, ScanCfg::default(), 60.0, false);
+                let b = run_pls_with(truth, code_of(truth), 333e3, ScanCfg::default(), 60.0, true);
+                assert_eq!((a.0, a.2, a.1.current), (b.0, b.2, b.1.current), "{truth}");
+            }
+        }
+        // a hint's status names the frame size; the last decode is supported
+        let mut s = Scanner::new(ScanCfg::default(), 1e6, 0.0, true).with_8psk(true);
+        let h = Hyp { modcod: m("8psk2/3 short"), pilots: true };
+        let d = code_of(h);
+        assert_eq!(s.update(0.1, Obs { pls: Some(d), last: Some((d, 1)), ..Default::default() }), Some(h));
+        let st = s.status(0.2).unwrap();
+        assert_eq!((st.modcod.as_str(), st.short, st.pilots, st.detected), ("8psk2/3", true, true, true));
+        assert!(st.last_decode.unwrap().supported);
+        assert_eq!(h.to_string(), "8psk2/3 pilots short");
+        // the dwell follows the code's (shorter) frame
+        let s = Scanner::new(ScanCfg { min_dwell_s: 0.0, ..Default::default() }, 333e3, 0.0, false);
+        assert!((s.dwell(h) - 8.0 * 5598.0 / 333e3).abs() < 1e-12);
     }
 }

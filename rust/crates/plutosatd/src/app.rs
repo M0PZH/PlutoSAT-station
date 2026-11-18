@@ -40,6 +40,9 @@ pub struct Hardware {
     pub fake_nbiq: Option<FakeNbiq>,
     /// The DVB-S2 transmitter (None: not in the bitstream).
     pub tx: Option<TxFactory>,
+    /// The DVB-S2 transmitter core's VERSION when known (8PSK and short
+    /// frames from 1.2).
+    pub tx_version: Option<u32>,
     /// The simulated transmitter (sim mode, tests): loops its signal into
     /// the simulated receiver.
     pub fake_tx: Option<FakeTxDevice>,
@@ -112,11 +115,15 @@ impl Hardware {
             tracing::warn!("no nbiq UIO device: narrowband receive not available");
             None
         };
-        let tx: Option<TxFactory> = if plutosat_hw::Uio::find(&root, "dvbs2-tx").is_some() {
-            Some(Arc::new(|| BoardTx::open().map(|r| Box::new(r) as Box<dyn TxHw>)))
+        let (tx, tx_version): (Option<TxFactory>, _) = if plutosat_hw::Uio::find(&root, "dvbs2-tx").is_some() {
+            let v = crate::tx::driver::probe_board_version();
+            if let Some(v) = v {
+                tracing::info!("dvbs2-tx core version {v:08x}");
+            }
+            (Some(Arc::new(|| BoardTx::open().map(|r| Box::new(r) as Box<dyn TxHw>))), v)
         } else {
             tracing::warn!("no dvbs2-tx UIO device: no transmit slot");
-            None
+            (None, None)
         };
         Hardware {
             kind: "board",
@@ -128,6 +135,7 @@ impl Hardware {
             nbiq,
             fake_nbiq: None,
             tx,
+            tx_version,
             fake_tx: None,
             nbtx: crate::nbtx::hw::board_factory(),
             fake_iqtx: None,
@@ -165,10 +173,16 @@ impl Hardware {
         };
         let fake = FakeRxDevice::new(sig);
         match h.sim_rx_core.as_str() {
-            "2.0" => {}
+            "2.1" => {}
+            "2.0" => fake.set_version(0x0002_0000),
             "1.4" => fake.set_version(0x0001_0402),
-            v => return Err(format!("hardware.sim_rx_core '{v}' (\"2.0\" or \"1.4\")")),
+            v => return Err(format!("hardware.sim_rx_core '{v}' (\"2.1\", \"2.0\" or \"1.4\")")),
         }
+        let tx_version = match h.sim_tx_core.as_str() {
+            "1.2" => plutosat_dsp::dvbs2::tx::VERSION_8PSK,
+            "1.1" => plutosat_dsp::dvbs2::tx::VERSION_CIC,
+            v => return Err(format!("hardware.sim_tx_core '{v}' (\"1.2\" or \"1.1\")")),
+        };
         if h.sim2_enabled {
             // a second signal on the air (for rx1)
             let modcod: Modcod = h.sim2_modcod.parse().map_err(|e| format!("hardware.sim2_modcod: {e}"))?;
@@ -191,6 +205,10 @@ impl Hardware {
         }
         let nb = FakeNbiq::new(band, cfg.radio.rx_lo_hz, cfg.radio.adc_rate_hz);
         let mut hw = Self::with_fakes(fake, nb.clone());
+        if let Some(t) = &hw.fake_tx {
+            t.set_version(tx_version);
+            hw.tx_version = Some(tx_version);
+        }
         if let Some(f) = hw.fake_iqtx.as_ref() {
             *f.params.lock().unwrap() = LoopParams { if_shift_hz: cfg.nbtx.xpdr_offset_hz - cfg.radio.lnb_lo_hz, loss_db: h.sim_nbtx_loss_db };
         }
@@ -251,6 +269,7 @@ impl Hardware {
             nbtx: Some(nbtx),
             fake_iqtx: Some(iq),
             tx: Some(tx),
+            tx_version: Some(ftx.version()),
             fake_tx: Some(ftx),
             kind: "sim",
             rx,
@@ -341,6 +360,8 @@ pub struct App {
     pub hardware: &'static str,
     /// The DVB-S2 receiver core's VERSION when known.
     pub rx_version: Option<u32>,
+    /// The DVB-S2 transmitter core's VERSION when known.
+    pub tx_version: Option<u32>,
     pub fake: Option<FakeRxDevice>,
     pub fake_nbiq: Option<FakeNbiq>,
     /// The simulated LNB's drift (sim).
@@ -366,6 +387,36 @@ pub struct App {
 }
 
 impl App {
+    /// The receiver core decodes this code (unknown core: QPSK normal
+    /// frames only).
+    pub fn rx_receives(&self, m: plutosat_dsp::modcod::Modcod) -> bool {
+        self.rx_version.map_or(m.basic(), |v| plutosat_dsp::dvbs2::rx::core_receives(v, m))
+    }
+
+    /// A slot configuration's fixed code against the receiver core (400:
+    /// 8PSK / short frames on a core before 2.1).
+    pub fn check_rx_code(&self, c: &crate::config::RxConfig) -> Result<(), String> {
+        match (c.fixed_code(), self.rx_version) {
+            (Some(m), Some(v)) if !plutosat_dsp::dvbs2::rx::core_receives(v, m) => Err(format!(
+                "{m}: 8PSK and short FECFRAMEs need RX core 2.1 (VERSION >= 0x{:08x}; this one 0x{v:08x})",
+                plutosat_dsp::dvbs2::rx::VERSION_8PSK
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The same for the transmitter (TX core 1.2).
+    pub fn check_tx_code(&self, c: &crate::config::TxConfig) -> Result<(), String> {
+        let m = c.modcod();
+        match self.tx_version {
+            Some(v) if !plutosat_dsp::dvbs2::tx::core_transmits(v, m) => Err(format!(
+                "{m}: 8PSK and short FECFRAMEs need TX core 1.2 (VERSION >= 0x{:08x}; this one 0x{v:08x})",
+                plutosat_dsp::dvbs2::tx::VERSION_8PSK
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub fn new(cfg: Config, hw: Hardware) -> Arc<App> {
         let hub = Arc::new(Hub::new(Limits::from(&cfg.ws)));
         if let Err(e) = hw.radio.apply(&cfg.radio, None) {
@@ -406,6 +457,7 @@ impl App {
             spectrum,
             hardware: hw.kind,
             rx_version: hw.rx_version,
+            tx_version: hw.tx_version,
             fake: hw.fake,
             fake_nbiq: hw.fake_nbiq,
             sim_lnb: hw.sim_lnb,

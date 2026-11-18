@@ -62,6 +62,15 @@ impl BoardTx {
     }
 }
 
+/// The board's transmitter core VERSION, read without taking the lock
+/// (None: no `dvbs2-tx` device or no core answering).
+pub fn probe_board_version() -> Option<u32> {
+    let root = plutosat_hw::SysRoot::default();
+    let uio = Uio::open_in(&root, reg::CORE.uio, plutosat_hw::LockMode::None).ok()?;
+    let regs = uio.map(0).ok()?;
+    (regs.read32(reg::CORE.id_offset) == reg::CORE.id_value).then(|| regs.read32(reg::CORE.version_offset))
+}
+
 impl<R: RegIo, D: RegIo, B: RegIo> PlTx<R, D, B> {
     pub fn new(regs: R, dmac: D, buf: B, buf_phys: u64, uio: Option<Uio>) -> Result<Self, String> {
         if buf.size() < NSLOTS * SLOT_BYTES {

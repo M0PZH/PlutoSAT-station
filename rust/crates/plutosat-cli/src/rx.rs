@@ -11,7 +11,7 @@
 use crate::common::*;
 use plutosat_dsp::dvbs2::rx::{
     core_slots, llrq_cfg, status_line, AdcRate, BerMeter, FrameTracker, LlrqRegs, PacketHeader, PlsAction, PlsDetector, PlsRegs, PlsStatus,
-    RxParams, RxSetup, RxStatus, StatusRegs, FS_STATES, VERSION_PLS, VERSION_SLOTS,
+    RxParams, RxSetup, RxStatus, StatusRegs, FS_STATES, VERSION_8PSK, VERSION_PLS, VERSION_SLOTS,
 };
 use plutosat_dsp::modcod::Modcod;
 use plutosat_dsp::TS_LEN;
@@ -40,12 +40,15 @@ pub struct RxArgs {
     /// ADC samples per 2 symbols instead (ADC rate 2 x sym-rate x N)
     #[arg(short = 'd', long)]
     pub decim: Option<u32>,
-    /// qpsk1/4 .. qpsk9/10
+    /// qpsk1/4 .. qpsk9/10, 8psk3/5 .. 8psk9/10 (8PSK: core >= 1.2 / 2.1)
     #[arg(short = 'm', long, default_value = "qpsk1/2")]
     pub modcod: Modcod,
     /// frames have pilots
     #[arg(short = 'p', long)]
     pub pilots: bool,
+    /// short FECFRAMEs (16200 bits; no 9/10; core >= 2.1)
+    #[arg(long)]
+    pub short: bool,
     /// roll-off 0.35, 0.25 or 0.20
     #[arg(short = 'r', long, default_value = "0.35")]
     pub rolloff: f64,
@@ -121,12 +124,17 @@ fn parse_adc_rate(s: &str) -> Result<AdcRate, String> {
 }
 
 impl RxArgs {
-    pub fn params(&self) -> RxParams {
-        RxParams {
+    /// The parameters (exit code 2: a MODCOD without a short code).
+    pub fn params(&self) -> Res<RxParams> {
+        let modcod = self.modcod.with_short(self.short || self.modcod.short()).ok_or_else(|| CliError {
+            code: 2,
+            msg: format!("slot {}: {} has no short FECFRAME", self.slot, self.modcod.name()),
+        })?;
+        Ok(RxParams {
             sym_rate: self.sym_rate,
             adc_rate: self.adc_rate.unwrap_or(AdcRate::System),
             decim: self.decim,
-            modcod: self.modcod,
+            modcod,
             pilots: self.pilots,
             rolloff: self.rolloff,
             gold: self.gold,
@@ -135,7 +143,7 @@ impl RxArgs {
             iterations: self.iterations,
             requested_rate: None,
             pls_grid: self.pls_grid,
-        }
+        })
     }
 }
 
@@ -335,12 +343,12 @@ impl Rx {
         }
     }
 
-    /// Configure the slot to another MODCOD / pilots (MODCOD register, the
+    /// Configure the slot to another code / pilots (MODCOD register, the
     /// slot's soft reset; dvbs2-rx's configure()).
     fn configure(&self, modcod: Modcod, pilots: bool) {
         self.swr(sl::CTRL, sl::ctrl::RESET.val(1));
         sleep_s(10e-6);
-        self.swr(sl::MODCOD, modcod.modcod() | (pilots as u32) << 8);
+        self.swr(sl::MODCOD, modcod.modcod() | (pilots as u32) << 8 | (modcod.short() as u32) << 9);
         self.swr(sl::CTRL, sl::ctrl::RESET.val(1));
         sleep_s(10e-6);
         self.swr(sl::CTRL, sl::ctrl::ENABLE.val(1));
@@ -354,9 +362,11 @@ impl Rx {
     pub fn detect(&self, count: u32, timeout: f64) -> Res<()> {
         let (m0, p0) = (self.params.modcod, self.params.pilots);
         let t0 = now();
-        let mut det = PlsDetector::new(count, self.setup.sym_rate, timeout, m0, p0, self.srd(sl::PLS_DATA), 0.0);
+        let psk8 = self.version >= VERSION_8PSK;
+        let mut det = PlsDetector::new(count, self.setup.sym_rate, timeout, m0, p0, self.srd(sl::PLS_DATA), 0.0).with_8psk(psk8);
         let pil = |p: bool| if p { " pilots" } else { "" };
-        eprintln!("plutosat rx: detecting ({count} equal PLS decodes, {timeout:.0} s), {m0}{}", pil(p0));
+        let sht = |m: Modcod| if m.short() { " short" } else { "" };
+        eprintln!("plutosat rx: detecting ({count} equal PLS decodes, {timeout:.0} s), {}{}{}", m0.name(), pil(p0), sht(m0));
         let mut found = None;
         while !stop::stopped() {
             let s = det.update(self.srd(sl::PLS_DATA), now() - t0);
@@ -370,7 +380,7 @@ impl Rx {
                 }
                 Some(PlsAction::Timeout) => break,
                 Some(PlsAction::Configure { modcod, pilots }) => {
-                    eprintln!("plutosat rx: trying {modcod}{}", pil(pilots));
+                    eprintln!("plutosat rx: trying {}{}{}", modcod.name(), pil(pilots), sht(modcod));
                     self.configure(modcod, pilots);
                     if det.configured(self.srd(sl::PLS_DATA), now() - t0).is_some() {
                         break;
@@ -384,10 +394,11 @@ impl Rx {
             return Err(CliError {
                 code: 1,
                 msg: format!(
-                    "no MODCOD detected ({} configurations, now {}{}: fs {}, {} PLS decodes, {} confident data decodes)",
+                    "no MODCOD detected ({} configurations, now {}{}{}: fs {}, {} PLS decodes, {} confident data decodes)",
                     det.configurations(),
-                    det.modcod(),
+                    det.modcod().name(),
                     pil(det.pilots()),
+                    sht(det.modcod()),
                     FS_STATES[(self.srd(sl::FS_STATE) & 3) as usize],
                     self.srd(sl::PLS_LAST) >> 16,
                     self.srd(sl::PLS_DATA) >> 16
@@ -404,7 +415,11 @@ impl Rx {
             "plutosat rx: detected {}{}{}, signal at {:+.0} Hz from the LO ({:.1} s)",
             code.name(),
             pil(code.pilots),
-            if code.short { " short frames (not supported)" } else { "" },
+            match (code.short, psk8) {
+                (false, _) => "",
+                (true, true) => " short",
+                (true, false) => " short frames (not supported)",
+            },
             off,
             now() - t0
         );
@@ -514,9 +529,10 @@ impl Drop for Rx {
 
 pub fn banner(p: &RxParams, s: &RxSetup) -> String {
     format!(
-        "{}{}, {:.0} S/s, ADC {:.0} S/s (decimation {} = CIC {} x FIR {}, {} taps), roll-off {:.2}, Gold {}, offset {:.0} Hz",
-        p.modcod,
+        "{}{}{}, {:.0} S/s, ADC {:.0} S/s (decimation {} = CIC {} x FIR {}, {} taps), roll-off {:.2}, Gold {}, offset {:.0} Hz",
+        p.modcod.name(),
         if p.pilots { " pilots" } else { "" },
+        if p.modcod.short() { " short" } else { "" },
         s.sym_rate,
         s.fs,
         s.decim,
@@ -530,7 +546,7 @@ pub fn banner(p: &RxParams, s: &RxSetup) -> String {
 }
 
 pub fn main(a: RxArgs) -> Res<()> {
-    let p = a.params();
+    let p = a.params()?;
     let s = p.setup().map_err(|e| CliError { code: 2, msg: e.0 })?;
     if a.dump_coefs {
         print!("{}", s.dump_coefs());

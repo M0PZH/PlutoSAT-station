@@ -264,6 +264,23 @@ fn rx_c_two_slots(sw: &Path) -> bool {
     std::fs::read_to_string(sw.join("dvbs2_rx.c")).is_ok_and(|t| t.contains("struct rxslot {"))
 }
 
+/// Whether the repository's C tools know 8PSK and short FECFRAMEs (RX core
+/// 2.1, TX 1.2: `dvbs2_modcod_parse`, `struct rxslot` with `modcod` /
+/// `short_fr`).
+fn c_8psk(sw: &Path) -> bool {
+    std::fs::read_to_string(sw.join("bbframe.h")).is_ok_and(|t| t.contains("dvbs2_modcod_parse"))
+}
+
+/// The codes to test against this C tree: every code with 8PSK / short
+/// frames, else the QPSK normal-frame ones.
+fn c_codes(sw: &Path) -> Vec<Modcod> {
+    if c_8psk(sw) {
+        Modcod::all_codes().collect()
+    } else {
+        Modcod::all().filter(|m| m.basic()).collect()
+    }
+}
+
 fn rx_tool() -> Option<PathBuf> {
     let r = fw_root()?;
     let sw = r.join("dvbs2/sw");
@@ -520,6 +537,9 @@ fn rx_status_line_vs_dvbs2_rx_c() {
     // the 2.0 tool: status_str() of slot 0 (the one-slot line), with the LLR
     // queue's part on a two-slot core; 1.x: status(), 28 registers
     let two = rx_c_two_slots(&sw);
+    // 2.1: the slot's MODCOD and frame size instead of the rate index
+    let x8 = c_8psk(&sw);
+    let codes = c_codes(&sw);
     let nregs = if two { STATUS_REGS.len() } else { 28 };
     let body = if two {
         r#"	static struct rxslot x;
@@ -531,7 +551,7 @@ fn rx_status_line_vs_dvbs2_rx_c() {
 		READ_REGS
 		has_pls = hp;
 		v2 = llrq = lq;
-		x.rate_idx = rate_idx;
+		SET_CODE
 		x.pilots = pil;
 		x.sr = sr;
 		x.d.crc_errors = crc;
@@ -558,13 +578,15 @@ fn rx_status_line_vs_dvbs2_rx_c() {
     let read_regs = format!(
         "for (int i = 0; i < {nregs}; i++) {{\n\t\t\tunsigned off, v;\n\t\t\tif (scanf(\"%x %u\", &off, &v) != 2)\n\t\t\t\treturn 1;\n\t\t\tfake[off / 4] = v;\n\t\t}}"
     );
+    // (2.1: the first number is MODCOD | short << 8)
+    let set_code = if x8 { "x.modcod = rate_idx & 0xFF;\n\t\tx.short_fr = rate_idx >> 8;" } else { "x.rate_idx = rate_idx;" };
     let src = write_tmp(
         "rx_status_harness.c",
         &format!(
             r#"#define main dvbs2_rx_main
 #include "{}/dvbs2_rx.c"
 #undef main
-/* stdin lines: rate_idx pilots has_pls llrq sym_rate ts_pkts crc bad, then {nregs}
+/* stdin lines: rate_idx (2.1: MODCOD | short << 8) pilots has_pls llrq sym_rate ts_pkts crc bad, then {nregs}
  * "offset value" pairs */
 static uint32_t fake[0x300 / 4];
 int main(void)
@@ -574,7 +596,7 @@ int main(void)
 }}
 "#,
             sw.display(),
-            body.replace("READ_REGS", &read_regs)
+            body.replace("READ_REGS", &read_regs).replace("SET_CODE", set_code)
         ),
     );
     let Some(exe) = build("rx_status_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[]) else {
@@ -587,7 +609,7 @@ int main(void)
     let mut prev_bits = 0u32;
     let (mut n_pls, mut n_pls_none, mut n_bang, mut n_llrq) = (0, 0, 0, 0);
     for k in 0..600 {
-        let m = Modcod::from_index(rng.below(11) as usize).unwrap();
+        let m = codes[rng.below(codes.len() as u64) as usize];
         let pilots = rng.below(2) == 1;
         let has_pls = k % 5 != 0;
         let llrq = two && k % 3 != 0;
@@ -602,7 +624,7 @@ int main(void)
                 (16, 0) => 0,                                         // raw_bits unchanged -> nan
                 (20 | 21, 0) => rng.next() as u32 & !rx::PLS_VALID,   // no decode yet
                 // the configured code, or a random one
-                (20 | 21, 1) => (m.modcod() | (pilots as u32) << 8 | rx::PLS_VALID | rx::PLS_CONF) | (rng.next() as u32) << 16,
+                (20 | 21, 1) => (m.modcod() | (pilots as u32) << 8 | (m.short() as u32) << 9 | rx::PLS_VALID | rx::PLS_CONF) | (rng.next() as u32) << 16,
                 (20 | 21, _) => rng.next() as u32 | rx::PLS_VALID,
                 (_, 0) => rng.next() as u32,
                 _ => rng.below(100_000) as u32,
@@ -612,7 +634,8 @@ int main(void)
             v[16] = prev_bits; // no new bits since the last line
         }
         prev_bits = v[16];
-        input += &format!("{} {} {} {} {} {} {} {}", m.index(), pilots as u32, has_pls as u32, llrq as u32, sr, ts, crc, bad);
+        let code = if x8 { m.modcod() | (m.short() as u32) << 8 } else { m.rate_index() as u32 };
+        input += &format!("{} {} {} {} {} {} {} {}", code, pilots as u32, has_pls as u32, llrq as u32, sr, ts, crc, bad);
         for (i, (_, off)) in STATUS_REGS.iter().take(nregs).enumerate() {
             input += &format!(" {off:x} {}", v[i]);
         }
@@ -634,7 +657,7 @@ int main(void)
     for (g, e) in got.iter().zip(&expect) {
         assert_eq!(g, e);
     }
-    eprintln!("dvbs2-rx status line: {} lines identical ({n_pls} with PLS, {n_llrq} with the LLR queue)", expect.len());
+    eprintln!("dvbs2-rx status line: {} lines identical ({n_pls} with PLS, {n_llrq} with the LLR queue, {} codes)", expect.len(), codes.len());
 }
 
 /// dvbs2-rx's LDPC iteration budget of the two-slot receiver (it_budget(),
@@ -649,25 +672,32 @@ fn rx_iteration_budget_vs_dvbs2_rx_c() {
         eprintln!("dvbs2_rx.c is the 1.x tool: no iteration budget");
         return;
     }
+    let x8 = c_8psk(&sw);
+    let codes = c_codes(&sw);
     let src = write_tmp(
         "rx_budget_harness.c",
         &format!(
             r#"#define main dvbs2_rx_main
 #include "{}/dvbs2_rx.c"
 #undef main
-/* stdin lines: used0 rate_idx0 pilots0 sr0 used1 rate_idx1 pilots1 sr1 */
+/* stdin lines: used0 code0 pilots0 sr0 used1 code1 pilots1 sr1 (code: the
+ * rate index; 2.1: MODCOD | short << 8) */
 int main(void)
 {{
 	static struct rxslot sl[2];
 	for (;;) {{
-		for (int s = 0; s < 2; s++)
-			if (scanf("%d %d %d %lf", &sl[s].used, &sl[s].rate_idx, &sl[s].pilots, &sl[s].sr) != 4)
+		int code;
+		for (int s = 0; s < 2; s++) {{
+			if (scanf("%d %d %d %lf", &sl[s].used, &code, &sl[s].pilots, &sl[s].sr) != 4)
 				return 0;
+			{}
+		}}
 		printf("%d\n", it_budget(sl));
 	}}
 }}
 "#,
-            sw.display()
+            sw.display(),
+            if x8 { "sl[s].modcod = code & 0xFF;\n\t\t\tsl[s].short_fr = code >> 8;" } else { "sl[s].rate_idx = code;" }
         ),
     );
     let Some(exe) = build("rx_budget_harness", &[src, sw.join("bbdeframe.c"), sw.join("bbframe.c")], &[]) else {
@@ -679,10 +709,11 @@ int main(void)
         let mut slots = Vec::new();
         for s in 0..2 {
             let used = s == 0 || k % 4 != 0;
-            let m = Modcod::from_index(rng.below(11) as usize).unwrap();
+            let m = codes[rng.below(codes.len() as u64) as usize];
             let pilots = rng.below(2) == 1;
             let sr = 20e3 + rng.below(2_260_000) as f64;
-            input += &format!("{} {} {} {sr:?} ", used as u32, m.index(), pilots as u32);
+            let code = if x8 { m.modcod() | (m.short() as u32) << 8 } else { m.rate_index() as u32 };
+            input += &format!("{} {code} {} {sr:?} ", used as u32, pilots as u32);
             if used {
                 slots.push((m, pilots, sr));
             }
@@ -697,7 +728,7 @@ int main(void)
         assert_eq!(g, e, "case {i}");
     }
     let capped = expect.iter().filter(|e| *e != "63").count();
-    eprintln!("dvbs2-rx it_budget: {} pairs identical ({capped} below 63)", expect.len());
+    eprintln!("dvbs2-rx it_budget: {} pairs identical ({capped} below 63, {} codes)", expect.len(), codes.len());
 }
 
 /// dvbs2-rx's detect() against [`rx::PlsDetector`]: the C function runs on
@@ -715,12 +746,15 @@ fn pls_detect_vs_dvbs2_rx_c() {
     let Some(root) = fw_root() else { return skip("repo") };
     let sw = root.join("dvbs2/sw");
     let text = std::fs::read_to_string(sw.join("dvbs2_rx.c")).unwrap();
-    // 2.0: configure() / detect() take the slot first (slot 0 here)
-    let two = text.contains("static void configure(int s, int modcod, int pilots)");
+    // 2.0: configure() / detect() take the slot first (slot 0 here); 2.1:
+    // and the frame size after the pilots, has_8psk the core's 8PSK
+    let x8 = text.contains("static void configure(int s, int modcod, int pilots, int short_fr)");
+    let two = x8 || text.contains("static void configure(int s, int modcod, int pilots)");
     if !two && !text.contains("static void configure(int modcod, int pilots)") {
         return skip("dvbs2_rx.c without the reconfiguring --detect (9af0ee8)");
     }
     let slot_arg = if two { "0, " } else { "" };
+    let (short_arg, set_8psk) = if x8 { ("short_fr, ", "has_8psk = atoi(argv[8]);") } else { ("", "") };
     let src = write_tmp(
         "rx_detect_harness.c",
         &format!(
@@ -763,17 +797,19 @@ static int fake_usleep(unsigned us)
 	fake[R_PLS_DATA / 4] = v;
 	return 0;
 }}
-/* argv: sym_rate modcod pilots count timeout pls_data start_ns */
+/* argv: sym_rate modcod (| short << 8) pilots count timeout pls_data start_ns has_8psk */
 int main(int argc, char **argv)
 {{
-	if (argc != 8)
+	if (argc != 9)
 		return 2;
 	regs = fake;
-	int modcod = atoi(argv[2]), pilots = atoi(argv[3]);
-	fake[R_MODCOD / 4] = (uint32_t)modcod | (uint32_t)pilots << 8;
+	int modcod = atoi(argv[2]) & 0xFF, short_fr = atoi(argv[2]) >> 8, pilots = atoi(argv[3]);
+	(void)short_fr;
+	{set_8psk}
+	fake[R_MODCOD / 4] = (uint32_t)modcod | (uint32_t)pilots << 8 | (uint32_t)short_fr << 9;
 	fake[R_PLS_DATA / 4] = (uint32_t)strtoul(argv[6], NULL, 0);
 	sim_ns += atoll(argv[7]);
-	return detect({slot_arg}atof(argv[1]), 0.0, modcod, pilots, atoi(argv[4]), atof(argv[5]));
+	return detect({slot_arg}atof(argv[1]), 0.0, modcod, pilots, {short_arg}atoi(argv[4]), atof(argv[5]));
 }}
 "#,
             sw.display()
@@ -826,36 +862,43 @@ int main(int argc, char **argv)
     }
 
     let mut rng = Rng(0x0DE7_EC70_5EED_0001);
-    let (mut n_qpsk, mut n_unsup, mut n_timeout, mut n_cfg, mut n_wrong) = (0, 0, 0, 0u32, 0);
-    for case in 0..600 {
+    let (mut n_qpsk, mut n_unsup, mut n_timeout, mut n_cfg, mut n_wrong, mut n_ext) = (0, 0, 0, 0u32, 0, 0);
+    let codes = c_codes(&sw);
+    let reg_of = |m: Modcod, p: bool| m.modcod() | (p as u32) << 8 | (m.short() as u32) << 9;
+    for case in 0..800 {
+        // a 2.1 tool: with or without has_8psk (a 2.1 or an older core)
+        let psk8 = x8 && rng.below(3) != 0;
         let sr: f64 = [33e3, 125e3, 333333.0, 1e6, 2e6][rng.below(5) as usize];
         let tf = 33282.0 / sr;
         let count = 1 + rng.below(4) as u32;
         let timeout = [0.2, 0.6, 1.5, 3.0, 6.0, 12.0][rng.below(6) as usize] * PlsDetector::dwell_s(sr);
-        let m0 = Modcod::from_index(rng.below(11) as usize).unwrap();
+        let m0 = if psk8 { codes[rng.below(codes.len() as u64) as usize] } else { Modcod::from_index(rng.below(11) as usize).unwrap() };
         let p0 = rng.below(2) == 1;
-        let truth = match rng.below(10) {
+        let truth = match rng.below(12) {
             0 => None,                                                   // no signal
             1 => Some(13 | (rng.below(2) as u32) << 8),                  // 8psk2/3
             2 => Some((1 + rng.below(11) as u32) | PLS_SHORT),           // short frames
+            3 => Some((12 + rng.below(6) as u32) | PLS_SHORT | (rng.below(2) as u32) << 8), // 8PSK short
+            4 => Some(19 | (rng.below(2) as u32) << 8),                  // 16apsk3/4
             _ => Some((1 + rng.below(11) as u32) | (rng.below(2) as u32) << 8),
         };
         let ghost = (1 + rng.below(31) as u32) | (rng.below(2) as u32) << 8;
         let mut ch = Chan { truth, ghost, tf, reg: 0, since: 0.0, next: 0.0, count: rng.next() as u16, value: 0 };
         ch.value = (rng.next() as u32 & 0x31F) | (ch.count as u32) << 16;
-        ch.reset(m0.modcod() | (p0 as u32) << 8, 0.0);
+        ch.reset(reg_of(m0, p0), 0.0);
         let start_ns = rng.below(1_000_000_000);
         let cur0 = ch.value;
         let errf = tmpdir().join("rx_detect_harness.err");
         let mut child = Command::new(&exe)
             .args([
                 format!("{sr}"),
-                m0.modcod().to_string(),
+                (m0.modcod() | (m0.short() as u32) << 8).to_string(),
                 (p0 as u32).to_string(),
                 count.to_string(),
                 format!("{timeout}"),
                 cur0.to_string(),
                 start_ns.to_string(),
+                (psk8 as u32).to_string(),
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -873,9 +916,9 @@ int main(int argc, char **argv)
         let sec = |ns: i64| ns as f64 * 1e-9;
         let mut t_ns: i64 = 0;
         let mut cur = cur0;
-        let mut det = PlsDetector::new(count, sr, timeout, m0, p0, cur, 0.0);
+        let mut det = PlsDetector::new(count, sr, timeout, m0, p0, cur, 0.0).with_8psk(psk8);
         let mut log = Vec::new();
-        let ctx = format!("case {case}: sr {sr} count {count} timeout {timeout} start {m0} {p0} truth {truth:?}");
+        let ctx = format!("case {case}: sr {sr} count {count} timeout {timeout} start {m0} {p0} truth {truth:?} 8psk {psk8}");
         let found = loop {
             let s = det.update(cur, sec(t_ns));
             if let Some((d, n)) = s.decode {
@@ -885,9 +928,10 @@ int main(int argc, char **argv)
                 Some(PlsAction::Detected(d)) => break Some(d),
                 Some(PlsAction::Timeout) => break None,
                 Some(PlsAction::Configure { modcod, pilots }) => {
-                    log.push(format!("dvbs2-rx: trying {}{}", modcod.name(), if pilots { " pilots" } else { "" }));
+                    log.push(format!("dvbs2-rx: trying {}{}{}", modcod.name(), if pilots { " pilots" } else { "" }, if modcod.short() { " short" } else { "" }));
                     n_cfg += 1;
-                    for reg in [ch.reg, modcod.modcod() | (pilots as u32) << 8] {
+                    n_ext += !modcod.basic() as u32;
+                    for reg in [ch.reg, reg_of(modcod, pilots)] {
                         assert_eq!(next_line(&mut line), format!("R {reg}"), "{ctx}");
                         t_ns += 10_000;
                         ch.reset(reg, sec(t_ns));
@@ -917,7 +961,7 @@ int main(int argc, char **argv)
             Some(d) => {
                 assert_eq!(status.code(), Some(0), "{ctx}");
                 assert_eq!(result, format!("{} {} {} {} 0", d.modcod, d.name(), d.pilots as u32, d.short as u32), "{ctx}");
-                if d.qpsk().is_some() {
+                if d.receivable(psk8).is_some() {
                     n_qpsk += 1;
                     n_wrong += (Some(d.code()) != truth) as u32;
                 } else {
@@ -932,9 +976,10 @@ int main(int argc, char **argv)
         }
     }
     assert!(n_qpsk > 100 && n_unsup > 20 && n_timeout > 20 && n_cfg > 300, "{n_qpsk} {n_unsup} {n_timeout} {n_cfg}");
+    assert!(!x8 || n_ext > 50, "{n_ext}");
     eprintln!(
-        "dvbs2-rx --detect: 600 runs identical ({n_qpsk} QPSK detections, {n_wrong} of them not the transmitted code, \
-         {n_unsup} unsupported, {n_timeout} timeouts, {n_cfg} reconfigurations)"
+        "dvbs2-rx --detect: 800 runs identical ({n_qpsk} detections of receivable codes, {n_wrong} of them not the \
+         transmitted code, {n_unsup} unsupported, {n_timeout} timeouts, {n_cfg} reconfigurations, {n_ext} to 8PSK / short)"
     );
 }
 
@@ -951,11 +996,13 @@ fn bb_tools() -> Option<(PathBuf, PathBuf)> {
 #[test]
 fn bbframe_vs_bbframe_cli() {
     let Some((frame, _)) = bb_tools() else { return skip("bbframe-cli") };
+    let sw = fw_root().unwrap().join("dvbs2/sw");
     let mut rng = Rng(77);
-    for m in Modcod::all() {
+    // every code rate and frame size (8PSK has the codes of its rates)
+    for m in c_codes(&sw).into_iter().filter(|m| !m.psk8()) {
         for ro in ["0.35", "0.25", "0.20"] {
             let ts = random_ts(&mut rng, 4 * m.kbch() as usize / 1504 + 3);
-            let c = run(&frame, &[&m.index().to_string(), ro], &ts).stdout;
+            let c = run(&frame, &[&m.rate_index().to_string(), ro, if m.short() { "1" } else { "0" }], &ts).stdout;
             let ours = BbFramer::new(m, ro.parse().unwrap()).frame_all(&ts);
             assert!(c.len() >= 3 * m.kbch_bytes());
             assert_eq!(c, ours, "{m} rolloff {ro}");
@@ -969,9 +1016,16 @@ fn bbframe_partial_frames_vs_c() {
     // most counts[i] packets to build call i.
     let Some(root) = fw_root() else { return skip("repo") };
     let sw = root.join("dvbs2/sw");
+    // 2.1: RATE = rate index | short << 8
+    let x8 = c_8psk(&sw);
+    let init = if x8 {
+        "bbframer_init_x(&b, atoi(argv[1]) & 0xFF, atoi(argv[1]) >> 8, atof(argv[2]));"
+    } else {
+        "bbframer_init(&b, atoi(argv[1]), atof(argv[2]));"
+    };
     let src = write_tmp(
         "bbframe_harness.c",
-        r#"#include <stdio.h>
+        &r#"#include <stdio.h>
 #include <stdlib.h>
 #include "bbframe.h"
 static int budget;
@@ -988,7 +1042,7 @@ int main(int argc, char **argv)
 {
 	struct bbframer b;
 	uint8_t out[BBFRAME_MAX_BYTES];
-	bbframer_init(&b, atoi(argv[1]), atof(argv[2]));
+	INIT
 	for (int a = 3; a < argc; a++) {
 		budget = atoi(argv[a]);
 		unsigned dfl = bbframer_build(&b, src, NULL, out);
@@ -998,17 +1052,23 @@ int main(int argc, char **argv)
 	}
 	return 0;
 }
-"#,
+"#
+        .replace("INIT", init),
     );
     let Some(exe) = build("bbframe_harness", &[src, sw.join("bbframe.c")], &[&format!("-I{}", sw.display())]) else {
         return skip("bbframe harness");
     };
     let mut rng = Rng(4242);
-    for m in [Modcod::from_index(0).unwrap(), Modcod::DEFAULT, Modcod::from_index(10).unwrap()] {
+    let mut codes = vec![Modcod::from_index(0).unwrap(), Modcod::DEFAULT, Modcod::from_index(10).unwrap()];
+    if x8 {
+        codes.extend(["qpsk1/4 short", "8psk8/9 short"].map(|c| c.parse::<Modcod>().unwrap()));
+    }
+    for m in codes {
         let counts: Vec<usize> = (0..40).map(|_| [0, 1, 2, 5, 30, 100][rng.below(6) as usize]).collect();
         let total: usize = counts.iter().sum();
         let ts = random_ts(&mut rng, total);
-        let args: Vec<String> = [m.index().to_string(), "0.25".into()].into_iter().chain(counts.iter().map(|c| c.to_string())).collect();
+        let code = if x8 { m.rate_index() | (m.short() as usize) << 8 } else { m.rate_index() };
+        let args: Vec<String> = [code.to_string(), "0.25".into()].into_iter().chain(counts.iter().map(|c| c.to_string())).collect();
         let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let c = run(&exe, &a, &ts).stdout;
         let mut ours = Vec::new();
@@ -1040,7 +1100,8 @@ int main(int argc, char **argv)
 fn bbdeframe_vs_bbdeframe_cli() {
     let Some((_, deframe)) = bb_tools() else { return skip("bbdeframe-cli") };
     let mut rng = Rng(99);
-    for m in Modcod::all() {
+    // (bbdeframe_cli takes a normal-frame rate index)
+    for m in Modcod::all().filter(|m| m.basic()) {
         for trial in 0..4 {
             let ts = random_ts(&mut rng, 12 * m.kbch() as usize / 1504 + 5);
             let mut frames = BbFramer::new(m, 0.35).frame_all(&ts);
@@ -1062,7 +1123,7 @@ fn bbdeframe_vs_bbdeframe_cli() {
                 f[9] = plutosat_dsp::bbframe::crc8(&f[..9]);
             }
             let lost: Vec<usize> = (0..trial).map(|_| rng.below(nf as u64) as usize).collect();
-            let mut args = vec![m.index().to_string()];
+            let mut args = vec![m.rate_index().to_string()];
             args.extend(lost.iter().map(|l| l.to_string()));
             let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             let c = run(&deframe, &a, &frames);

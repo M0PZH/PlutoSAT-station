@@ -14,7 +14,7 @@ pub const VERSION: u8 = 1;
 /// (`/ws/nbtx`, `/api/nbtx`, binary kind 18); 12 = the beacon lock
 /// (`/api/beacon`, stream `beacon`); 13 = the background recorder
 /// (`/api/recorder`, stream `recorder`).
-pub const PROTOCOL_MINOR: u32 = 13;
+pub const PROTOCOL_MINOR: u32 = 14;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

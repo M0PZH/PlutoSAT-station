@@ -5,7 +5,7 @@
 
 use crate::config::{tx_sym_rate, TxConfig};
 use crate::util::round;
-use plutosat_dsp::modcod::{plframe_symbols, ts_bitrate, Modcod, DUMMY_PLFRAME_SYMBOLS};
+use plutosat_dsp::modcod::{ts_bitrate, Modcod, DUMMY_PLFRAME_SYMBOLS};
 use plutosat_dsp::mpegts::{psi_period, Codec};
 use plutosat_dsp::TS_LEN;
 use serde_json::{json, Value};
@@ -82,11 +82,12 @@ pub fn table_modcod() -> Modcod {
     Modcod::from_index(5).unwrap()
 }
 
-/// The table's "TS capacity" figure: Kbch x Rs / 32490 (QPSK 2/3: 43040 /
-/// 32490 = 1.3247 bit per symbol); the exact TS rate ([`capacity`]) is
-/// 0.19 % lower (the 80 BBHEADER bits per frame).
+/// The table's "TS capacity" figure: Kbch x Rs / PLFRAME symbols (QPSK
+/// 2/3: 43040 / 32490 = 1.3247 bit per symbol); the exact TS rate
+/// ([`capacity`]) is 0.19 % lower (the 80 BBHEADER bits per frame; short
+/// frames: 0.75 % for QPSK 2/3).
 pub fn table_capacity(modcod: Modcod, pilots: bool, sym_rate: f64) -> f64 {
-    sym_rate * modcod.kbch() as f64 / plframe_symbols(pilots) as f64
+    sym_rate * modcod.kbch() as f64 / modcod.plframe_symbols(pilots) as f64
 }
 
 /// The TS bit rate the channel carries: (Kbch - 80) x Rs / PLFRAME symbols.
@@ -236,7 +237,7 @@ impl Plan {
         let (sps, sr) = tx_sym_rate(c.sym_rate, fs)?;
         let m = c.modcod();
         let cap = capacity(m, c.pilots, sr);
-        let frame_s = plframe_symbols(c.pilots) as f64 / sr;
+        let frame_s = m.plframe_symbols(c.pilots) as f64 / sr;
         let row = row_for(cap, fs);
         // the tables together at 5 % of the capacity, between 100 ms and
         // the limits: PAT / PMT at most every 0.5 s, the SDT then with
@@ -356,6 +357,7 @@ impl Plan {
             "sps": self.sps,
             "modcod": self.modcod.name(),
             "pilots": self.pilots,
+            "short": self.modcod.short(),
             "frame_ms": round(self.frame_s * 1e3, 3),
             "ts_capacity_bps": self.capacity_bps.round(),
             "table_capacity_bps": self.table_capacity_bps.round(),

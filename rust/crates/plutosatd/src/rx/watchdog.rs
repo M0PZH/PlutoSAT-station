@@ -216,6 +216,7 @@ impl Watchdog {
 mod tests {
     use super::*;
     use crate::rx::scan::frame_s;
+    use plutosat_dsp::modcod::Modcod;
 
     /// The board's false acquisitions as a channel: after each restart the
     /// frame sync locks after `acq` frames; a false acquisition fails every
@@ -246,7 +247,7 @@ mod tests {
 
     /// Time to the first decoded frame with `bad` false acquisitions first.
     fn time_to_lock(sym_rate: f64, pilots: bool, bad: u32, hdr: f64, ok: f64) -> (f64, Watchdog) {
-        let tf = frame_s(pilots, sym_rate);
+        let tf = frame_s(Modcod::DEFAULT, pilots, sym_rate);
         let mut w = Watchdog::new(WatchdogCfg::default(), tf, true);
         let mut c = Chan { tf, acq: 2.5, hdr, ok, loaded: 0.0, bad: bad > 0 };
         let mut left = bad;
@@ -271,13 +272,13 @@ mod tests {
 
     #[test]
     fn timeout_follows_the_frame_time() {
-        let w = |sr: f64, p: bool| Watchdog::new(WatchdogCfg::default(), frame_s(p, sr), true);
+        let w = |sr: f64, p: bool| Watchdog::new(WatchdogCfg::default(), frame_s(Modcod::DEFAULT, p, sr), true);
         assert_eq!(w(1e6, true).timeout_s(), 0.5, "12 x 33.3 ms < 0.5 s");
         assert!((w(333_333.3, true).timeout_s() - 12.0 * 33282.0 / 333_333.3).abs() < 1e-9);
         assert!((w(33_333.3, false).timeout_s() - 12.0 * 32490.0 / 33_333.3).abs() < 1e-9);
         assert_eq!(w(2e6, false).timeout_s(), 0.5);
         // without the PLS decoder: twice as long, twice the failed frames
-        let n = Watchdog::new(WatchdogCfg::default(), frame_s(true, 333_333.3), false);
+        let n = Watchdog::new(WatchdogCfg::default(), frame_s(Modcod::DEFAULT, true, 333_333.3), false);
         assert!((n.timeout_s() - 2.0 * w(333_333.3, true).timeout_s()).abs() < 1e-9);
         assert_eq!((w(1e6, true).min_failed(), n.min_failed()), (6, 12));
         assert!(WatchdogCfg { frames: 1.0, ..Default::default() }.validate().is_err());
@@ -288,7 +289,7 @@ mod tests {
     #[test]
     fn restarts_false_acquisitions() {
         for (sr, pilots) in [(1e6, true), (1e6, false), (333_333.3, true), (33_333.3, true)] {
-            let tf = frame_s(pilots, sr);
+            let tf = frame_s(Modcod::DEFAULT, pilots, sr);
             let (good, w) = time_to_lock(sr, pilots, 0, 3.0, 5.0);
             assert_eq!(w.fires, 0, "{sr} {pilots}");
             for bad in 1..=6 {
@@ -318,7 +319,7 @@ mod tests {
 
     #[test]
     fn fades_of_a_locked_signal() {
-        let tf = frame_s(true, 1e6);
+        let tf = frame_s(Modcod::DEFAULT, true, 1e6);
         let mut w = Watchdog::new(WatchdogCfg::default(), tf, true);
         let mut t = 0.0;
         let step = |w: &mut Watchdog, t: &mut f64, o: WdObs| {
@@ -383,7 +384,7 @@ mod tests {
 
     #[test]
     fn needs_failed_frames_and_the_lock() {
-        let tf = frame_s(true, 333_333.3);
+        let tf = frame_s(Modcod::DEFAULT, true, 333_333.3);
         let mut w = Watchdog::new(WatchdogCfg::default(), tf, true);
         // locked but no frames come out: not a false acquisition of the kind
         for k in 1..100 {
@@ -430,7 +431,7 @@ mod tests {
         // the board's false acquisitions decode their wrong symbols
         // consistently now and then; even as the loaded code they defer
         // the restart HEADER_DEFER timeouts at most
-        let tf = frame_s(true, 333_333.3);
+        let tf = frame_s(Modcod::DEFAULT, true, 333_333.3);
         let mut w = Watchdog::new(WatchdogCfg::default(), tf, true);
         let mut fired = None;
         for k in 1..200 {
@@ -448,7 +449,7 @@ mod tests {
     fn without_the_pls_decoder() {
         // only decoded frames count (a header flag is ignored), the timeout
         // is twice as long
-        let tf = frame_s(true, 1e6);
+        let tf = frame_s(Modcod::DEFAULT, true, 1e6);
         let mut w = Watchdog::new(WatchdogCfg::default(), tf, false);
         let mut fired = None;
         for k in 1..100 {

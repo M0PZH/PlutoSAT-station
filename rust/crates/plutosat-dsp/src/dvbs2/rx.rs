@@ -7,7 +7,7 @@
 //!
 //! | register | value |
 //! |---|---|
-//! | MODCOD | `modcod | pilots << 8` |
+//! | MODCOD | `modcod | pilots << 8 | short << 9` (short: VERSION >= 0x0002_0100) |
 //! | GOLD_XA / GOLD_XB | Gold code x states |
 //! | DDC_FINC | `llround(-offset / fs * 2^32)` |
 //! | DDC_CFG | `D | ntaps << 8 | shift << 24` (FIR decimation, taps, output shift) |
@@ -88,6 +88,9 @@ pub const VERSION_PLS: u32 = 0x0001_0200;
 /// shared registers are at 0x200; packet header bit 55 = slot; the DDR LLR
 /// queue always in the path, off until LLRQ_BASE is set).
 pub const VERSION_SLOTS: u32 = 0x0002_0000;
+/// First core version with 8PSK (MODCOD 12..17) and short FECFRAMEs
+/// (MODCOD.SHORT, packet header bit 38 SHORT; VERSION 0x0002_0100).
+pub const VERSION_8PSK: u32 = 0x0002_0100;
 /// The first major version after the two-slot map this code knows.
 pub const VERSION_UNKNOWN: u32 = 0x0003_0000;
 /// The symbol rates of the slots together at most (dvbs2-rx
@@ -108,20 +111,39 @@ pub fn core_slots(version: u32) -> usize {
     }
 }
 
+/// Whether a core of this VERSION receives the code: QPSK normal frames
+/// always, 8PSK and short frames from [`VERSION_8PSK`].
+pub fn core_receives(version: u32, m: Modcod) -> bool {
+    m.basic() || version >= VERSION_8PSK
+}
+
 /// LDPC decoder clocks per iteration per code rate (q x S sub-steps of
-/// 2 deg + 14, dvbs2_ldpc_dec.sv; dvbs2_rx.c `ldpc_clk_it`).
+/// 2 deg + 14, dvbs2_ldpc_dec.sv; dvbs2_rx.c `ldpc_clk_it[0]`).
 pub const LDPC_CLK_IT: [u32; 11] = [59400, 57600, 56160, 50400, 51840, 40800, 37800, 36000, 34800, 27200, 26640];
+/// The same for the short codes (the padded check degree; `ldpc_clk_it[1]`).
+pub const LDPC_CLK_IT_SHORT: [u32; 10] = [15840, 14400, 14040, 14000, 12960, 10200, 9600, 8000, 8320, 6800];
+
+/// LDPC decoder clocks per iteration of a code.
+pub fn ldpc_clk_it(m: Modcod) -> u32 {
+    if m.short() {
+        LDPC_CLK_IT_SHORT[m.rate_index()]
+    } else {
+        LDPC_CLK_IT[m.rate_index()]
+    }
+}
 
 /// docs/rx2_design.md 6.2 (dvbs2_rx.c `it_budget`): the LDPC iterations the
-/// shared decoder can give every frame of the slots in use, each `(MODCOD,
+/// shared decoder can give every frame of the slots in use, each `(code,
 /// pilots, symbol rate)` (95 % of the 100 MHz clock, per-frame overhead
-/// Kldpc/8 + Kbch/4 + 500 clocks), 1..63.
+/// Kldpc/8 + Kbch/4 + 500 clocks, short frames Kldpc + Kbch/4 + 500: the
+/// BCH decoder's Chien search does 8 positions a clock, 1 for short
+/// frames), 1..63.
 pub fn iteration_budget(slots: &[(Modcod, bool, f64)]) -> u32 {
     let (mut ovh, mut clk) = (0.0, 0.0);
     for &(m, pilots, sr) in slots {
-        let fps = sr / if pilots { 33282.0 } else { 32490.0 };
-        ovh += fps * (m.kldpc() as f64 / 8.0 + m.kbch_bytes() as f64 * 2.0 + 500.0);
-        clk += fps * LDPC_CLK_IT[m.index()] as f64;
+        let fps = sr / m.plframe_symbols(pilots) as f64;
+        ovh += fps * (m.kldpc() as f64 / if m.short() { 1.0 } else { 8.0 } + m.kbch_bytes() as f64 * 2.0 + 500.0);
+        clk += fps * ldpc_clk_it(m) as f64;
     }
     let it = (0.95 * CORE_CLK - ovh) / clk;
     if it >= 63.0 {
@@ -555,7 +577,7 @@ impl RxParams {
             ddc_shift: cfg.shift,
             fs,
             rf_bandwidth: ((fs - FS_SYSTEM).abs() > 1.0).then(|| (sr * (1.0 + self.rolloff) * 1.2).max(200e3)),
-            modcod_reg: self.modcod.modcod() | (self.pilots as u32) << 8,
+            modcod_reg: self.modcod.modcod() | (self.pilots as u32) << 8 | (self.modcod.short() as u32) << 9,
             gold_xa: xa,
             gold_xb: xb,
             ddc_finc: llround_u32(-self.offset_hz / fs * 4294967296.0),
@@ -583,8 +605,19 @@ impl RxSetup {
         self.cic_r > 1
     }
 
-    /// Check against the core's VERSION register (dvbs2-rx's message).
+    /// The code needs a core with 8PSK and short frames ([`VERSION_8PSK`]):
+    /// MODCOD 12..17 or MODCOD.SHORT.
+    pub fn needs_8psk(&self) -> bool {
+        self.modcod_reg & 0x1F >= 12 || self.modcod_reg & MODCOD_SHORT != 0
+    }
+
+    /// Check against the core's VERSION register (dvbs2-rx's messages).
     pub fn check_version(&self, version: u32) -> Result<(), ConfigError> {
+        if self.needs_8psk() && version < VERSION_8PSK {
+            return Err(ConfigError(format!(
+                "8PSK and short FECFRAMEs need core version >= {VERSION_8PSK:08x} (this one {version:08x})"
+            )));
+        }
         if self.needs_cic() && version < VERSION_CIC {
             return Err(ConfigError(format!(
                 "decimation {} needs the DDC's CIC (core version {version:08x} < {VERSION_CIC:08x}: old bitstream)",
@@ -641,6 +674,8 @@ pub struct PacketHeader {
     pub modcod: u8,
     /// Pilots (bit 37).
     pub pilots: bool,
+    /// Short FECFRAME (bit 38; 0 before core 2.1).
+    pub short: bool,
     /// LDPC iterations (bits 45:40).
     pub iterations: u8,
     /// LDPC converged (bit 48).
@@ -660,6 +695,7 @@ impl PacketHeader {
             count: (h >> 16) as u16,
             modcod: ((h >> 32) & 0x1F) as u8,
             pilots: (h >> 37) & 1 != 0,
+            short: (h >> 38) & 1 != 0,
             iterations: ((h >> 40) & 0x3F) as u8,
             ldpc_ok: (h >> 48) & 1 != 0,
             bch_ok: (h >> 49) & 1 != 0,
@@ -668,9 +704,10 @@ impl PacketHeader {
         }
     }
 
-    /// The frame's QPSK MODCOD, if the header names one (1..11).
-    pub fn qpsk(&self) -> Option<Modcod> {
-        Modcod::from_modcod(self.modcod as u32)
+    /// The frame's code, if the header names one the cores implement
+    /// (MODCOD 1..17 and the frame size; `dvbs2_modcod_valid`).
+    pub fn code(&self) -> Option<Modcod> {
+        Modcod::from_code(self.modcod as u32, self.short)
     }
 
     /// From the first 8 bytes of a packet.
@@ -704,8 +741,8 @@ pub enum PacketResult {
 }
 
 /// The main loop of dvbs2-rx on DMA packets of one receive slot: header
-/// checks (the length must be the Kbch of the header's own MODCOD, as
-/// dvbs2-rx checks it), frame counter gaps, BBFRAME de-adaptation.
+/// checks (the length must be the Kbch of the header's own MODCOD and
+/// frame size, as dvbs2-rx checks it), frame counter gaps, BBFRAME de-adaptation.
 /// Statistics as the tool prints them.
 #[derive(Clone, Default)]
 pub struct FrameTracker {
@@ -728,7 +765,7 @@ impl FrameTracker {
     /// Process one DMA packet (at least [`PacketHeader::copy_bytes`] long).
     pub fn packet<S: FnMut(&[u8; TS_LEN])>(&mut self, pkt: &[u8], mut sink: S) -> PacketResult {
         let h = PacketHeader::parse(pkt);
-        let kbch_bytes = h.qpsk().map(|m| m.kbch_bytes());
+        let kbch_bytes = h.code().map(|m| m.kbch_bytes());
         let Some(kbch_bytes) = kbch_bytes.filter(|&k| h.magic == 0xB5 && h.len as usize == k && pkt.len() >= 8 + k) else {
             self.bad += 1;
             self.deframer.gap();
@@ -851,6 +888,9 @@ pub const PLS_NAMES: [&str; 32] = [
     "32apsk8/9", "32apsk9/10", "reserved29", "reserved30", "reserved31",
 ];
 
+/// MODCOD register: short FECFRAMEs (core >= [`VERSION_8PSK`]).
+pub const MODCOD_SHORT: u32 = 1 << 9;
+
 /// PLS_LAST / PLS_DATA bits.
 pub const PLS_PILOTS: u32 = 1 << 8;
 pub const PLS_SHORT: u32 = 1 << 9;
@@ -905,17 +945,22 @@ impl PlsDecode {
         PLS_NAMES[self.modcod as usize & 31]
     }
 
-    /// The MODCOD if this receiver decodes it: QPSK, normal frames.
-    pub fn qpsk(&self) -> Option<Modcod> {
-        if self.short {
-            return None;
-        }
-        Modcod::from_modcod(self.modcod)
+    /// The code, if it is one the cores implement (QPSK, 8PSK; normal or
+    /// short frames).
+    pub fn to_modcod(&self) -> Option<Modcod> {
+        Modcod::from_code(self.modcod, self.short)
     }
 
-    /// Differs from the configured MODCOD / pilots (the status line's `!`).
+    /// The code, if a receiver core receives it: with `psk8` (core >=
+    /// [`VERSION_8PSK`]) QPSK and 8PSK, normal and short frames; else QPSK
+    /// normal frames.
+    pub fn receivable(&self, psk8: bool) -> Option<Modcod> {
+        self.to_modcod().filter(|m| psk8 || m.basic())
+    }
+
+    /// Differs from the configured code / pilots (the status line's `!`).
     pub fn differs(&self, modcod: Modcod, pilots: bool) -> bool {
-        self.modcod != modcod.modcod() || self.pilots != pilots || self.short
+        self.modcod != modcod.modcod() || self.pilots != pilots || self.short != modcod.short()
     }
 }
 
@@ -968,7 +1013,7 @@ impl PlsStatus {
 /// What [`PlsDetector`] asks its caller to do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlsAction {
-    /// Configure the core to this MODCOD / pilots (MODCOD register, soft
+    /// Configure the core to this code / pilots (MODCOD register, soft
     /// reset), then call [`PlsDetector::configured`].
     Configure { modcod: Modcod, pilots: bool },
     /// Detected: [`PlsDetector::run`] equal decodes of this code (the
@@ -991,17 +1036,20 @@ pub struct PlsStep {
 /// PLS decoder decodes every header the frame sync tags, but the frame sync
 /// needs the right pilots (they set the frame length, and its correlation
 /// with the other pilots' headers is weak); with them it finds the headers
-/// of any QPSK MODCOD, with the wrong ones it tags symbols that are not
+/// of any MODCOD, with the wrong ones it tags symbols that are not
 /// headers, whose decodes can look confident. So the core is configured to
 /// a hypothesis and then to what the decodes say:
-///  - a confident decode of a QPSK normal-frame code other than the
-///    configured MODCOD / pilots (the first one since the core was
-///    configured, or the same one twice in a row): configure the core to it;
+///  - a confident decode of a data header the core can receive (QPSK
+///    normal frames; with [`PlsDetector::with_8psk`] (core 2.1) 8PSK and
+///    short frames too) other than the configured code / pilots (the first
+///    one since the core was configured, or the same one twice in a row):
+///    configure the core to it;
 ///  - `count` equal decodes of the configured code in a row: detected;
 ///  - no decode of the configured code for the dwell (10 frames, at least
 ///    0.5 s): the other pilots;
-///  - a code the receiver cannot demodulate (8PSK.., short frames): detected
-///    after 2 x `count` equal decodes in a row.
+///  - a code the receiver cannot demodulate (16APSK.., or 8PSK and short
+///    frames on an older core): detected after 2 x `count` equal decodes in
+///    a row.
 ///
 /// Feed it PLS_DATA readings with the time (seconds, any origin); it counts
 /// new decodes only (by the COUNT field).
@@ -1012,6 +1060,8 @@ pub struct PlsDetector {
     timeout_s: f64,
     modcod: Modcod,
     pilots: bool,
+    /// The core receives 8PSK and short frames (dvbs2-rx `has_8psk`).
+    psk8: bool,
     n0: u16,
     /// The previous decode's code bits (0xFFFF: none since configured).
     last: u32,
@@ -1047,6 +1097,7 @@ impl PlsDetector {
             timeout_s,
             modcod,
             pilots,
+            psk8: false,
             n0: (pls_data >> 16) as u16,
             last: 0xFFFF,
             n: 0,
@@ -1067,6 +1118,13 @@ impl PlsDetector {
 
     pub fn pilots(&self) -> bool {
         self.pilots
+    }
+
+    /// The core receives 8PSK and short frames (VERSION >= [`VERSION_8PSK`]):
+    /// their decodes reconfigure it too.
+    pub fn with_8psk(mut self, psk8: bool) -> PlsDetector {
+        self.psk8 = psk8;
+        self
     }
 
     /// Another dwell (f64::INFINITY: never flip the pilots, for a caller
@@ -1120,7 +1178,7 @@ impl PlsDetector {
             let (mc, pc, sh) = (c & 31, c & PLS_PILOTS != 0, c & PLS_SHORT != 0);
             self.rep = if c == self.last { self.rep + 1 } else { 1 };
             self.last = c;
-            let cfg = mc == self.modcod.modcod() && pc == self.pilots && !sh;
+            let cfg = mc == self.modcod.modcod() && pc == self.pilots && sh == self.modcod.short();
             self.n = if cfg { self.n + 1 } else { 0 };
             let d = PlsDecode::from_reg(c | PLS_VALID | PLS_CONF | (nd as u32) << 16);
             step.decode = Some((d, if cfg { self.n } else { self.rep }));
@@ -1131,7 +1189,7 @@ impl PlsDetector {
                     step.action = Some(PlsAction::Detected(d));
                     return step;
                 }
-            } else if let (Some(m), false) = (Modcod::from_modcod(mc), sh) {
+            } else if let Some(m) = Modcod::from_code(mc, sh).filter(|m| self.psk8 || m.basic()) {
                 if !self.matched || self.rep >= 2 {
                     step.action = Some(self.configure(m, pc, true));
                     return step;
@@ -1213,7 +1271,8 @@ impl RxStatus {
 /// character: `ber` from [`BerMeter::update`], `ts_packets`, `crc_errors`
 /// and `bad` from the [`FrameTracker`]. With the PLS decoder it ends with
 /// the last confident decode of a data header (`, PLS qpsk3/4 pilots`, `!`
-/// when it is not the configured `modcod` / `pilots`, `, PLS -` before one),
+/// when it is not the configured `modcod` (code and frame size) / `pilots`,
+/// `, PLS -` before one),
 /// with the LLR queue (core 2.0) then `, LLRQ frames/waiting(most)/dropped/AXI
 /// errors`.
 pub fn status_line(
@@ -1244,7 +1303,7 @@ pub fn status_line(
     format!(
         "{} {}, {} Hz, Es/N0 {} dB, BER {} (after LDPC {}), AGC {}, frames {} (LDPC failed {}, BCH corrected {} failed {}, dropped {}), \
          TS {} (CRC {}, bad {}), fs {}/{}/{}, acq {} fa {} retype {}, ovf {}{}{}   ",
-        modcod.name(),
+        modcod,
         s.fs_state,
         f(s.freq_hz, 0, true),
         f(s.esn0_db, 1, false),
@@ -1333,7 +1392,7 @@ mod tests {
         }
         let s = d.update(w(7 | PLS_PILOTS, 12), 0.6);
         let Some(PlsAction::Detected(c)) = s.action else { panic!("{s:?}") };
-        assert_eq!((c.name(), c.pilots, c.short, c.qpsk()), ("qpsk3/4", true, false, Some(q("qpsk3/4"))));
+        assert_eq!((c.name(), c.pilots, c.short, c.receivable(false)), ("qpsk3/4", true, false, Some(q("qpsk3/4"))));
         assert_eq!(d.run(), 3);
 
         // after a match, the same other code twice in a row: configure
@@ -1362,14 +1421,33 @@ mod tests {
             assert_eq!(d.update(w(7 | PLS_SHORT, 0xFFFF_u32.wrapping_add(k) & 0xFFFF), 0.01 * k as f64).action, None, "{k}");
         }
         let Some(PlsAction::Detected(c)) = d.update(w(7 | PLS_SHORT, 2), 0.04).action else { panic!() };
-        assert_eq!((c.name(), c.short, c.qpsk(), d.run()), ("qpsk3/4", true, None, 4));
+        assert_eq!((c.name(), c.short, c.receivable(false), d.run()), ("qpsk3/4", true, None, 4));
         let mut d = PlsDetector::new(1, 1e6, 30.0, q("qpsk1/2"), false, w(0, 0), 0.0);
         assert_eq!(d.update(w(13, 1), 0.01).action, None);
         let Some(PlsAction::Detected(c)) = d.update(w(13, 2), 0.02).action else { panic!() };
-        assert_eq!((c.name(), c.qpsk()), ("8psk2/3", None));
+        assert_eq!((c.name(), c.receivable(false), c.receivable(true)), ("8psk2/3", None, Some(q("8psk2/3"))));
         for k in 3..10 {
             assert_eq!(d.update(w(30, k), 0.01 * k as f64).action, None, "reserved30");
         }
+
+        // a 2.1 core (with_8psk): 8PSK and short codes are hints too, the
+        // configured code includes the frame size; 16APSK is reported
+        let mut d = PlsDetector::new(2, 1e6, 30.0, q("qpsk1/2"), false, w(0, 0), 0.0).with_8psk(true);
+        assert_eq!(d.update(w(13 | PLS_PILOTS, 1), 0.01).action, cfg("8psk2/3", true));
+        d.configured(w(13 | PLS_PILOTS, 1), 0.02);
+        assert_eq!(d.update(w(13 | PLS_PILOTS | PLS_SHORT, 2), 0.03).action, cfg("8psk2/3 short", true));
+        d.configured(w(13 | PLS_PILOTS | PLS_SHORT, 2), 0.04);
+        assert_eq!(d.update(w(13 | PLS_PILOTS | PLS_SHORT, 3), 0.05).action, None);
+        let Some(PlsAction::Detected(c)) = d.update(w(13 | PLS_PILOTS | PLS_SHORT, 4), 0.06).action else { panic!() };
+        assert_eq!((c.to_modcod(), c.differs(q("8psk2/3 short"), true), c.differs(q("8psk2/3"), true)), (Some(q("8psk2/3 short")), false, true));
+        // short 9/10 does not exist: an unsupported code
+        let mut d = PlsDetector::new(1, 1e6, 30.0, q("qpsk1/2"), false, w(0, 0), 0.0).with_8psk(true);
+        assert_eq!(d.update(w(11 | PLS_SHORT, 1), 0.01).action, None);
+        let Some(PlsAction::Detected(c)) = d.update(w(11 | PLS_SHORT, 2), 0.02).action else { panic!() };
+        assert_eq!((c.name(), c.short, c.to_modcod()), ("qpsk9/10", true, None));
+        let mut d = PlsDetector::new(1, 1e6, 30.0, q("qpsk1/2"), false, w(0, 0), 0.0).with_8psk(true);
+        assert_eq!(d.update(w(19, 1), 0.01).action, None);
+        assert!(matches!(d.update(w(19, 2), 0.02).action, Some(PlsAction::Detected(_))), "16apsk3/4");
 
         // the timeout; also right after a configuration a decode asked for
         let mut d = PlsDetector::new(3, 33e3, 2.0, q("qpsk1/2"), false, w(0, 0), 0.0);
@@ -1398,6 +1476,15 @@ mod tests {
         assert_eq!(iteration_budget(&[(q("qpsk1/2"), true, 333e3), (q("qpsk1/2"), true, 333e3)]), 63);
         let c = llrq_cfg(&[(q("qpsk1/2"), true, 1e6), (q("qpsk3/4"), true, 1e6)]);
         assert_eq!((c & 0x1F, (c >> 8) & 0x3F, (c >> 16) & 0x3F), (16, 3, 35));
+        // 8PSK: 1.5 x the frames per symbol; short frames: 4 x, a quarter of
+        // the clocks per iteration and the Chien search a position a clock
+        assert_eq!(iteration_budget(&[(q("8psk2/3"), true, 2e6)]), 25);
+        assert_eq!(iteration_budget(&[(q("qpsk1/2 short"), true, 2e6)]), 27);
+        assert_eq!(iteration_budget(&[(q("8psk8/9 short"), false, 2.27e6)]), 31);
+        assert_eq!(ldpc_clk_it(q("8psk9/10")), 26640);
+        assert_eq!(ldpc_clk_it(q("qpsk8/9 short")), 6800);
+        assert!(core_receives(VERSION_SLOTS, q("qpsk9/10")) && !core_receives(VERSION_SLOTS, q("qpsk1/2 short")));
+        assert!(core_receives(VERSION_8PSK, q("8psk3/5 short")));
     }
 
     #[test]
@@ -1480,7 +1567,7 @@ mod tests {
             let cnt = if k >= 3 { k + 2 } else { k } as u64; // two frames lost after the 3rd
             let h = hdr(m.kbch_bytes(), cnt, m.modcod());
             assert_eq!(PacketHeader::from_u64(h).slot, 1);
-            assert_eq!(PacketHeader::from_u64(h).qpsk(), Some(m));
+            assert_eq!(PacketHeader::from_u64(h).code(), Some(m));
             let mut pkt = h.to_le_bytes().to_vec();
             pkt.extend_from_slice(f);
             t.packet(&pkt, |_| out += 1);
@@ -1498,6 +1585,15 @@ mod tests {
         pkt[..8].copy_from_slice(&hdr(m.kbch_bytes(), 0, 0).to_le_bytes());
         assert_eq!(t.packet(&pkt, |_| ()), PacketResult::BadPacket);
         assert_eq!(t.bad, 2);
+        // short frames (header bit 38): the short Kbch; no short 9/10
+        let sh = m.with_short(true).unwrap();
+        let h = PacketHeader::from_u64(hdr(sh.kbch_bytes(), 0, sh.modcod()) | 1 << 38);
+        assert_eq!((h.short, h.code(), h.copy_bytes()), (true, Some(sh), 888));
+        pkt[..8].copy_from_slice(&(hdr(m.kbch_bytes(), 0, m.modcod()) | 1 << 38).to_le_bytes());
+        assert_eq!(t.packet(&pkt, |_| ()), PacketResult::BadPacket);
+        pkt[..8].copy_from_slice(&(hdr(58192 / 8, 0, 11) | 1 << 38).to_le_bytes());
+        assert_eq!(t.packet(&pkt, |_| ()), PacketResult::BadPacket);
+        assert_eq!(t.bad, 4);
     }
 
     #[test]

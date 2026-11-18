@@ -8,7 +8,7 @@
 //!
 //! | module | what | reference it is bit-identical to |
 //! |---|---|---|
-//! | [`modcod`] | DVB-S2 QPSK normal-frame MODCOD tables, name parsing | `dvbs2/sw/bbframe.c`, `dvbs2/model/tables.json` |
+//! | [`modcod`] | DVB-S2 MODCOD tables (QPSK, 8PSK; normal and short FECFRAMEs), name parsing | `dvbs2/sw/bbframe.c`, `dvbs2/model/tables.json` |
 //! | [`dvbs2::tx`] | TX core set-up: RRC x CIC split, RRC interpolator (CIC droop compensated), Gold code, NCO step, DMA frame header | `dvbs2/sw/dvbs2_tx.c` |
 //! | [`dvbs2::rx`] | RX core set-up: DDC lowpass, 32-phase RRC bank, loop constants, DMA packet parsing, status decoding | `dvbs2/sw/dvbs2_rx.c`, `dvbs2/model/rxfixed.py` |
 //! | [`bbframe`] | TS -> BBFRAME (mode adaptation) and back, CRC-8 | `dvbs2/sw/bbframe.c`, `dvbs2/sw/bbdeframe.c` |

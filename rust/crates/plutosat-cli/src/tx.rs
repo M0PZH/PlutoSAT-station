@@ -23,7 +23,7 @@ pub const QUEUE_S: f64 = 0.5;
 
 /// PLFRAME duration, s.
 pub fn frame_s(p: &TxParams, s: &TxSetup) -> f64 {
-    plutosat_dsp::modcod::plframe_symbols(p.pilots) as f64 / s.sym_rate
+    p.modcod.plframe_symbols(p.pilots) as f64 / s.sym_rate
 }
 
 /// BBFRAMEs queued ahead of the one on air (dvbs2-tx's max_queued).
@@ -48,12 +48,15 @@ pub struct TxArgs {
     /// AD9363 sample rate
     #[arg(short = 'F', long = "fs", default_value = "12000000", value_parser = parse_hz)]
     pub fs: f64,
-    /// qpsk1/4 .. qpsk9/10
+    /// qpsk1/4 .. qpsk9/10, 8psk3/5 .. 8psk9/10 (8PSK: core >= 1.2 / 2.1)
     #[arg(short = 'm', long, default_value = "qpsk1/2")]
     pub modcod: Modcod,
     /// pilots on
     #[arg(short = 'p', long)]
     pub pilots: bool,
+    /// short FECFRAMEs (16200 bits; no 9/10; core >= 1.2)
+    #[arg(short = 'S', long)]
+    pub short: bool,
     /// roll-off 0.35, 0.25 or 0.20
     #[arg(short = 'r', long, default_value = "0.35")]
     pub rolloff: f64,
@@ -226,10 +229,14 @@ pub fn params(a: &TxArgs) -> Res<(TxParams, TxSetup)> {
     if let Some(Some(t)) = a.tone {
         offset = t;
     }
+    let modcod = a
+        .modcod
+        .with_short(a.short || a.modcod.short())
+        .ok_or_else(|| CliError { code: 2, msg: format!("{} has no short FECFRAME", a.modcod.name()) })?;
     let p = TxParams {
         sym_rate: a.sym_rate,
         fs: a.fs,
-        modcod: a.modcod,
+        modcod,
         pilots: a.pilots,
         rolloff: a.rolloff,
         gold: a.gold,
@@ -386,9 +393,10 @@ impl Drop for Tx {
 
 pub fn banner(p: &TxParams, s: &TxSetup) -> String {
     format!(
-        "{}{}, {:.2} S/s (sps {} = RRC {} x CIC {}), roll-off {:.2}, Gold {}, offset {:.0} Hz",
-        p.modcod,
+        "{}{}{}, {:.2} S/s (sps {} = RRC {} x CIC {}), roll-off {:.2}, Gold {}, offset {:.0} Hz",
+        p.modcod.name(),
         if p.pilots { " pilots" } else { "" },
+        if p.modcod.short() { " short" } else { "" },
         s.sym_rate,
         s.sps,
         s.rrc_p,
@@ -507,6 +515,7 @@ mod tests {
             fs: 12e6,
             modcod: Modcod::DEFAULT,
             pilots: false,
+            short: false,
             rolloff: 0.35,
             gold: 0,
             offset: 0.0,
@@ -552,6 +561,14 @@ mod tests {
         assert_eq!(max_queued(&p2, &p2.setup().unwrap()), 31);
         assert_eq!(udp_rcvbuf(&p, &s), 8192);
         assert!(params(&TxArgs { sym_rate: 12e6 / 67.0, ..args() }).is_err());
+        // 8PSK, short frames: the frame time and the queue follow the code
+        let q = |m: &str| m.parse::<Modcod>().unwrap();
+        let (p, s) = params(&TxArgs { modcod: q("8psk2/3"), short: true, pilots: true, ..args() }).unwrap();
+        assert_eq!((p.modcod, s.frame_header), (q("8psk2/3 short"), 0xB500_0075));
+        assert!((frame_s(&p, &s) - 5598.0 / 500e3).abs() < 1e-12);
+        assert!(banner(&p, &s).starts_with("8psk2/3 pilots short, 500000.00 S/s"), "{}", banner(&p, &s));
+        let e = params(&TxArgs { modcod: q("qpsk9/10"), short: true, ..args() }).err().unwrap();
+        assert_eq!((e.code, e.msg.as_str()), (2, "qpsk9/10 has no short FECFRAME"));
     }
 
     fn args() -> TxArgs {
@@ -560,6 +577,7 @@ mod tests {
             fs: 12e6,
             modcod: Modcod::DEFAULT,
             pilots: false,
+            short: false,
             rolloff: 0.35,
             gold: 0,
             offset: 0.0,

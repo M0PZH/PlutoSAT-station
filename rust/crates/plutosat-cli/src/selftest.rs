@@ -33,11 +33,16 @@ pub struct SelftestArgs {
     /// support, down to 33.33 kS/s (33333 = 12e6 / 360)
     #[arg(short = 's', default_value = "1000000", value_parser = parse_hz)]
     pub sym_rate: f64,
+    /// qpsk1/4 .. qpsk9/10, 8psk3/5 .. 8psk9/10 (8PSK: TX core >= 1.2, RX
+    /// >= 2.1; set -e to its thresholds, e.g. "off 8 7 6" for 8psk3/5)
     #[arg(short = 'm', default_value = "qpsk1/4")]
     pub modcod: Modcod,
     /// pilots
     #[arg(short = 'p')]
     pub pilots: bool,
+    /// short FECFRAMEs (16200 bits; no 9/10)
+    #[arg(short = 'S')]
+    pub short: bool,
     /// Es/N0 points in dB, "off" for no added noise
     #[arg(short = 'e', default_value = "off 1 0 -1 -2", allow_hyphen_values = true)]
     pub points: String,
@@ -73,6 +78,9 @@ const FS: f64 = 12e6;
 static TX_QUIT: AtomicBool = AtomicBool::new(false);
 
 pub fn main(a: SelftestArgs) -> Res<i32> {
+    let Some(modcod) = a.modcod.with_short(a.short || a.modcod.short()) else {
+        return Err(CliError { code: 2, msg: format!("plutosat selftest: {} has no short FECFRAME", a.modcod.name()) });
+    };
     // the symbol rate must be FS / an integer (to 100 ppm) that the
     // transmitter (RRC x CIC) and the receiver (DDC decimation FS / (2 SR))
     // both support (dvbs2-selftest asks both tools' --dump-coefs)
@@ -131,9 +139,10 @@ pub fn main(a: SelftestArgs) -> Res<i32> {
         println!("digital loopback (AD9363 data port TX1 -> RX1)");
     }
     println!(
-        "{}{}, {:.2} S/s, roll-off {}, fs {FS:.0}, TX NCO offset {:.0} Hz, {} s per point",
-        a.modcod,
+        "{}{}{}, {:.2} S/s, roll-off {}, fs {FS:.0}, TX NCO offset {:.0} Hz, {} s per point",
+        modcod.name(),
         if a.pilots { " pilots" } else { "" },
+        if modcod.short() { " short" } else { "" },
         a.sym_rate,
         a.rolloff,
         a.nco,
@@ -143,7 +152,7 @@ pub fn main(a: SelftestArgs) -> Res<i32> {
     let rxp = RxParams {
         sym_rate: a.sym_rate,
         decim: Some(dec),
-        modcod: a.modcod,
+        modcod,
         pilots: a.pilots,
         rolloff: a.rolloff,
         ..Default::default()
@@ -154,7 +163,7 @@ pub fn main(a: SelftestArgs) -> Res<i32> {
     let txp = TxParams {
         sym_rate: a.sym_rate,
         fs: FS,
-        modcod: a.modcod,
+        modcod,
         pilots: a.pilots,
         rolloff: a.rolloff,
         gold: 0,

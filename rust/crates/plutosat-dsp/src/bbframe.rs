@@ -315,8 +315,8 @@ mod tests {
 
     #[test]
     fn roundtrip_all_rates() {
-        for m in Modcod::all() {
-            let input = ts(5 * m.kbch() as usize / 1504 + 3, m.index() as u32 + 7);
+        for m in Modcod::all_codes() {
+            let input = ts(5 * m.kbch() as usize / 1504 + 3, m.modcod() + 7 + 20 * m.short() as u32);
             let mut fr = BbFramer::new(m, 0.35);
             let frames = fr.frame_all(&input);
             assert!(frames.len() / m.kbch_bytes() >= 4);

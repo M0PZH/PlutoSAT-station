@@ -23,7 +23,7 @@
 //! and the combined symbol-rate limit for the slots running.
 
 use plutosat_dsp::dvbs2::rx::{
-    core_slots, llrq_cfg, snap_point, LlrqRegs, PacketHeader, PlsRegs, RxSetup, StatusRegs, SYM_RATE_TOTAL_MAX, VERSION_SLOTS,
+    core_slots, llrq_cfg, snap_point, LlrqRegs, MODCOD_SHORT, PacketHeader, PlsRegs, RxSetup, StatusRegs, SYM_RATE_TOTAL_MAX, VERSION_SLOTS,
 };
 use plutosat_dsp::modcod::Modcod;
 use plutosat_hw::{AxiDmac, CoreDev, DmaBuf, RegIo, RegIoExt, RxRing, Uio, UioMap};
@@ -251,7 +251,8 @@ impl<R: RegIo, D: RegIo, B: RegIo> RxDev<R, D, B> {
     fn start_slot(&mut self, s: usize, x: &RxSetup) -> Result<(), String> {
         let version = self.version;
         x.check_version(version).map_err(|e| e.0)?;
-        let modcod = Modcod::from_modcod(x.modcod_reg & 0x1F).ok_or_else(|| format!("MODCOD register {:#x}", x.modcod_reg))?;
+        let modcod = Modcod::from_code(x.modcod_reg & 0x1F, x.modcod_reg & MODCOD_SHORT != 0)
+            .ok_or_else(|| format!("MODCOD register {:#x}", x.modcod_reg))?;
         let pilots = x.modcod_reg & 0x100 != 0;
         // the shared timing engine: both slots' symbol rates together
         let other: f64 = (0..RX_SLOTS).filter(|&o| o != s).filter_map(|o| self.run[o].map(|r| r.2)).sum();
@@ -535,8 +536,9 @@ pub struct SlotRx<R: RegIo, D: RegIo, B: RegIo> {
     dev: Arc<Mutex<RxDev<R, D, B>>>,
     s: usize,
     running: bool,
-    /// The MODCOD and pilots loaded (packets tagged otherwise are stale).
-    loaded: Option<(u8, bool)>,
+    /// The MODCOD, pilots and frame size loaded (packets tagged otherwise
+    /// are stale).
+    loaded: Option<(u8, bool, bool)>,
     stale: u64,
     version: u32,
 }
@@ -561,7 +563,7 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for SlotRx<R, D, B>
         let s = self.s;
         let r = self.dev().start_slot(s, x);
         self.running = r.is_ok();
-        self.loaded = r.is_ok().then_some(((x.modcod_reg & 0x1F) as u8, x.modcod_reg & 0x100 != 0));
+        self.loaded = r.is_ok().then_some(((x.modcod_reg & 0x1F) as u8, x.modcod_reg & 0x100 != 0, x.modcod_reg & MODCOD_SHORT != 0));
         r
     }
 
@@ -602,7 +604,7 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for SlotRx<R, D, B>
             // configured ones): one of the configuration before the last
             // start is stale (completed into the ring before the restart)
             let h = PacketHeader::parse(&out[..8]);
-            if h.magic == reg::HDR_MAGIC as u8 && self.loaded.is_some_and(|l| l != (h.modcod, h.pilots)) {
+            if h.magic == reg::HDR_MAGIC as u8 && self.loaded.is_some_and(|l| l != (h.modcod, h.pilots, h.short)) {
                 self.stale += 1;
                 continue;
             }
@@ -636,6 +638,39 @@ impl<R: RegIo, D: RegIo, B: RegIo> Drop for SlotRx<R, D, B> {
     }
 }
 
+/// Modulation error ratio of a snapshot (decision directed), dB: QPSK, or
+/// 8PSK ([`psk8_mer_db`]).
+pub fn mer_db(pts: &[(i16, i16)], psk8: bool) -> Option<f64> {
+    if psk8 {
+        psk8_mer_db(pts)
+    } else {
+        qpsk_mer_db(pts)
+    }
+}
+
+/// Modulation error ratio of an 8PSK snapshot (decision directed: the
+/// nearest of the 8 points k pi / 4 on the mean radius; header and pilot
+/// symbols, pi/2-BPSK at odd multiples of pi / 4, are 8PSK points too), dB.
+pub fn psk8_mer_db(pts: &[(i16, i16)]) -> Option<f64> {
+    if pts.len() < 16 {
+        return None;
+    }
+    let r = pts.iter().map(|&(i, q)| (i as f64).hypot(q as f64)).sum::<f64>() / pts.len() as f64;
+    if r <= 0.0 {
+        return None;
+    }
+    let step = std::f64::consts::FRAC_PI_4;
+    let (mut sig, mut err) = (0.0, 0.0);
+    for &(i, q) in pts {
+        let (i, q) = (i as f64, q as f64);
+        let ph = (q.atan2(i) / step).round() * step;
+        let (ri, rq) = (r * ph.cos(), r * ph.sin());
+        sig += r * r;
+        err += (i - ri).powi(2) + (q - rq).powi(2);
+    }
+    (err > 0.0).then(|| 10.0 * (sig / err).log10()).or(Some(99.0))
+}
+
 /// Modulation error ratio of a QPSK snapshot (decision directed), dB.
 pub fn qpsk_mer_db(pts: &[(i16, i16)]) -> Option<f64> {
     if pts.len() < 16 {
@@ -658,6 +693,25 @@ pub fn qpsk_mer_db(pts: &[(i16, i16)]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mer_of_8psk_and_qpsk() {
+        // noise-free points, then a known error: MER = signal / error power
+        let r = 5000.0f64;
+        let p8: Vec<(i16, i16)> = (0..1024).map(|k| {
+            let ph = (k % 8) as f64 * std::f64::consts::FRAC_PI_4 + if k % 2 == 0 { 0.0 } else { 0.05 };
+            ((r * ph.cos()).round() as i16, (r * ph.sin()).round() as i16)
+        }).collect();
+        let m = psk8_mer_db(&p8).unwrap();
+        // half the points 0.05 rad off: error power 0.5 x (2 sin(0.025))^2 r^2
+        let want = -10.0 * (0.5 * (2.0 * 0.025f64.sin()).powi(2)).log10();
+        assert!((m - want).abs() < 0.2, "{m} {want}");
+        // the QPSK estimate of 8PSK points is far off; 8PSK of QPSK points is fine
+        assert!(qpsk_mer_db(&p8).unwrap() < 10.0);
+        let p4: Vec<(i16, i16)> = (0..1024).map(|k| ([3000, -3000][k % 2], [3000, -3000][(k / 2) % 2])).collect();
+        assert!(mer_db(&p4, true).unwrap() > 60.0);
+        assert_eq!(mer_db(&p4, false), Some(99.0));
+    }
     use crate::rx::fake::{FakeRxDevice, FakeSignal, TsSource};
 
     fn sig(sym_rate: f64, offset_hz: f64, modcod: &str) -> FakeSignal {

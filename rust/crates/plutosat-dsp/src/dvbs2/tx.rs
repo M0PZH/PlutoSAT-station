@@ -36,6 +36,13 @@ pub const CIC_N: u32 = 3;
 pub const CIC_RMAX: u32 = 32;
 /// First core version with the CIC register (1.1).
 pub const VERSION_CIC: u32 = 0x0001_0001;
+/// First core version with 8PSK and short FECFRAMEs (1.2: frame header
+/// bits PSK8 / SHORT).
+pub const VERSION_8PSK: u32 = 0x0001_0002;
+/// Frame header bits (dvbs2_bb_adapter.sv): short FECFRAME, 8PSK (core >=
+/// [`VERSION_8PSK`]).
+pub const HDR_SHORT: u32 = 1 << 5;
+pub const HDR_PSK8: u32 = 1 << 6;
 /// Coefficient width in the core (words are masked to 18 bits).
 pub const COEF_BITS: u32 = 18;
 /// Core ID register value ("DVS2").
@@ -130,9 +137,20 @@ pub fn nco_finc(offset_hz: f64, fs: f64) -> u32 {
     llround_u32(offset_hz / fs * 4294967296.0)
 }
 
-/// DMA frame header word: `0xB5000000 | pilots << 4 | rate index`.
+/// DMA frame header word: `0xB5000000 | psk8 << 6 | short << 5 | pilots
+/// << 4 | rate index`.
 pub fn frame_header(modcod: Modcod, pilots: bool) -> u32 {
-    0xB500_0000 | ((pilots as u32) << 4) | modcod.index() as u32
+    0xB500_0000
+        | if modcod.psk8() { HDR_PSK8 } else { 0 }
+        | if modcod.short() { HDR_SHORT } else { 0 }
+        | ((pilots as u32) << 4)
+        | modcod.rate_index() as u32
+}
+
+/// Whether a core of this VERSION transmits the code: QPSK normal frames
+/// always, 8PSK and short frames from [`VERSION_8PSK`].
+pub fn core_transmits(version: u32, m: Modcod) -> bool {
+    m.basic() || version >= VERSION_8PSK
 }
 
 /// One DMA transfer: header (little endian) + BBFRAME, padded with zeros
@@ -221,9 +239,21 @@ impl TxSetup {
         version >= VERSION_CIC
     }
 
-    /// Refuse a set-up that needs the CIC on a core without it (the message
-    /// of dvbs2-tx).
+    /// The code needs a core with 8PSK and short FECFRAMEs ([`VERSION_8PSK`]).
+    pub fn needs_8psk(&self) -> bool {
+        self.frame_header & (HDR_PSK8 | HDR_SHORT) != 0
+    }
+
+    /// Refuse a set-up that needs 8PSK / short frames or the CIC on a core
+    /// without them (the messages of dvbs2-tx).
     pub fn check_version(&self, version: u32, fs: f64) -> Result<(), ConfigError> {
+        if self.needs_8psk() && version < VERSION_8PSK {
+            return Err(ConfigError(format!(
+                "core version {}.{} has no 8PSK or short FECFRAMEs",
+                version >> 16,
+                version & 0xFFFF
+            )));
+        }
         if self.cic_r >= 2 && !Self::has_cic_register(version) {
             return Err(ConfigError(format!(
                 "core version {}.{} has no CIC: at most {MAX_SPS} samples per symbol (symbol rate >= {:.0} S/s)",
@@ -403,5 +433,18 @@ mod tests {
         assert_eq!(d.len() % 8, 0);
         assert_eq!(&d[..4], &[0x13, 0, 0, 0xB5]);
         assert_eq!(d[4], 0x5A);
+        // dvbs2_tx.c: {psk8, short, pilots, rate_idx}
+        let h = |s: &str, p: bool| frame_header(s.parse().unwrap(), p);
+        assert_eq!(h("8psk3/5", false), 0xB500_0044);
+        assert_eq!(h("8psk9/10", true), 0xB500_005A);
+        assert_eq!(h("qpsk1/4 short", false), 0xB500_0020);
+        assert_eq!(h("8psk8/9 short", true), 0xB500_0079);
+        let p = TxParams { modcod: "8psk2/3".parse().unwrap(), ..Default::default() };
+        let s = p.setup().unwrap();
+        assert!(s.needs_8psk());
+        assert_eq!(s.check_version(VERSION_CIC, 12e6).unwrap_err().0, "core version 1.1 has no 8PSK or short FECFRAMEs");
+        assert!(s.check_version(VERSION_8PSK, 12e6).is_ok());
+        assert!(!TxParams::default().setup().unwrap().needs_8psk());
+        assert!(core_transmits(VERSION_CIC, Modcod::DEFAULT) && !core_transmits(VERSION_CIC, p.modcod));
     }
 }

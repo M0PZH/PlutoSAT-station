@@ -126,7 +126,9 @@ async fn info(State(app): State<Arc<App>>) -> ApiResult {
         "adc_rate_hz": fs,
         "hardware": app.hardware,
         "rx_slots": app.slots.iter().map(|s| json!({"slot": s.shared.slot, "available": s.shared.available})).collect::<Vec<_>>(),
-        "modcods": Modcod::all().map(|m| m.name()).collect::<Vec<_>>(),
+        // what the receiver core decodes (1.14: 8PSK and short frames from RX core 2.1)
+        "modcods": Modcod::all().filter(|&m| app.rx_receives(m)).map(|m| m.name()).collect::<Vec<_>>(),
+        "short_frames": app.rx_receives(Modcod::DEFAULT.with_short(true).unwrap()),
         "rolloffs": [0.35, 0.25, 0.20],
         "sym_rate": {"min": round(sym_rate_min(fs), 3), "max": SYM_RATE_MAX,
                      "rule": "adc_rate / (2 x sym_rate) within 100 ppm of an integer decimation R x D (1..1024) the DDC supports",
@@ -138,6 +140,13 @@ async fn info(State(app): State<Arc<App>>) -> ApiResult {
         })),
         "spectrum": {"source": spec.kind, "bins": spec.bins, "fps_max": 60},
         "tx_slots": app.tx.iter().map(|t| json!({"slot": t.shared.slot, "available": t.shared.available})).collect::<Vec<_>>(),
+        // 1.14: the transmitter core (null: not read)
+        "tx_core": app.tx_version.map(|v| json!({
+            "version": format!("{}.{}.{}", v >> 16, (v >> 8) & 0xFF, v & 0xFF),
+            "version_reg": format!("0x{v:08x}"),
+            "modcods": Modcod::all().filter(|&m| plutosat_dsp::dvbs2::tx::core_transmits(v, m)).map(|m| m.name()).collect::<Vec<_>>(),
+            "short_frames": plutosat_dsp::dvbs2::tx::core_transmits(v, Modcod::DEFAULT.with_short(true).unwrap()),
+        })),
         "tx_sym_rates": crate::config::TX_SYM_RATES,
         "nbtx": {"available": app.nbtx.shared.available},
         "clock": {"mono_us": mono_us(), "wall_us": unix_us()},
@@ -278,6 +287,7 @@ async fn rx_config_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(n):
     let cur = slot.shared.cfg.lock().unwrap().clone();
     let new: RxConfig = patched(&cur, &body).map_err(bad)?;
     new.validate(slot.shared.adc_rate).map_err(bad)?;
+    app.check_rx_code(&new).map_err(bad)?;
     // the two slots share the receiver's front end (RX core 2.0)
     app.check_sym_rate_total(n, &new).map_err(bad)?;
     slot.configure(new.clone()).await.map_err(conflict)?;
@@ -633,6 +643,7 @@ async fn tx_config_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(n):
     let new: crate::config::TxConfig = patched(&cur, &body).map_err(bad)?;
     let band = t.shared.cfg.lock().unwrap().band();
     new.validate(t.shared.fs, band).map_err(bad)?;
+    app.check_tx_code(&new).map_err(bad)?;
     t.configure(new).await.map_err(tx_err)?;
     let mut v = t.shared.json();
     let m = json!({"type": "tx.config", "slot": t.shared.slot, "config": v["config"], "plan": v["plan"]});
@@ -656,7 +667,7 @@ async fn tx_off(State(app): State<Arc<App>>, headers: HeaderMap, Path(n): Path<u
 }
 
 /// A TX configuration from the query (`sym_rate`, `modcod`, `pilots`,
-/// `audio_bps`, `audio_codec`, `rolloff` over the current one).
+/// `short`, `audio_bps`, `audio_codec`, `rolloff` over the current one).
 fn plan_cfg(app: &App, q: &std::collections::HashMap<String, String>) -> Result<crate::config::TxConfig, ApiError> {
     let mut c = app.tx.first().map(|t| t.shared.config()).unwrap_or_default();
     let num = |k: &str| q.get(k).map(|v| v.parse::<f64>().map_err(|_| bad(format!("{k}: not a number"))));
@@ -675,6 +686,10 @@ fn plan_cfg(app: &App, q: &std::collections::HashMap<String, String>) -> Result<
     if let Some(p) = q.get("pilots") {
         c.pilots = matches!(p.as_str(), "1" | "true" | "on");
     }
+    if let Some(p) = q.get("short") {
+        c.short = matches!(p.as_str(), "1" | "true" | "on");
+    }
+    c.modcod.check_short(c.short).map_err(bad)?;
     if let Some(a) = q.get("audio_codec") {
         c.audio_codec = a.clone();
     }

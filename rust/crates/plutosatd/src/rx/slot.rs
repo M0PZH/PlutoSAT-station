@@ -8,8 +8,8 @@
 //! on every poll for the scan's detections and the false-lock watchdog
 //! (fixed MODCOD: `watchdog.rs`; the scan restarts in place itself).
 
-use super::driver::{qpsk_mer_db, RxHw, PKT_BYTES};
-use super::scan::{frame_s, Hyp, Mode, Obs, Phase, Scanner};
+use super::driver::{mer_db, RxHw, PKT_BYTES};
+use super::scan::{Hyp, Mode, Obs, Phase, Scanner};
 use super::tspath::{TsPath, UdpOut};
 use super::watchdog::{Watchdog, WdObs};
 use crate::config::{ModcodSel, RxConfig, UdpCfg};
@@ -19,7 +19,7 @@ use crate::util::{num, round, unix_time, unix_us};
 use axum::body::Bytes;
 use axum::extract::ws::Message;
 use plutosat_dsp::dvbs2::rx::{
-    BerMeter, FrameTracker, PacketHeader, PacketResult, PlsAction, PlsDecode, PlsDetector, PlsStatus, RxSetup, RxStatus, StatusRegs,
+    BerMeter, FrameTracker, PacketHeader, PacketResult, PlsAction, PlsDecode, PlsDetector, PlsStatus, RxSetup, RxStatus, StatusRegs, VERSION_8PSK,
     PLS_NAMES,
 };
 use plutosat_dsp::modcod::Modcod;
@@ -372,9 +372,14 @@ struct Run {
     pls_unsupported: Option<String>,
     /// What happened under the loaded hypothesis (the debug log of the scan).
     hyp_dbg: HypDbg,
-    /// A confident PLS decode of a QPSK normal-frame code with the loaded
+    /// A confident PLS decode of a code the core receives with the loaded
     /// pilots (any code rate) since the last scan update.
     pls_decode: bool,
+    /// Short-frame MODCODs (bit m) confidently decoded since the load (the
+    /// core's PLS_SEEN has normal frames only).
+    pls_seen_short: u32,
+    /// The core receives 8PSK and short frames (RX core 2.1).
+    psk8: bool,
     /// The latest confident data header decode (any code, any pilots) since
     /// the last scan update, with its equal decodes in a row (the scan's
     /// status shows it).
@@ -416,14 +421,18 @@ impl Run {
         let decim = (cr, fd);
         let now = Instant::now();
         let t = 0.0;
+        let psk8 = hw.version() >= VERSION_8PSK;
         let (hyp, scanner) = match cfg.modcod {
-            ModcodSel::Fixed(m) => (Hyp { modcod: m, pilots: cfg.pilots }, None),
+            ModcodSel::Fixed(m) => {
+                let code = cfg.fixed_code().ok_or_else(|| format!("{}: no short FECFRAME", m.name()))?;
+                (Hyp { modcod: code, pilots: cfg.pilots }, None)
+            }
             ModcodSel::Auto => {
-                let s = Scanner::new(cfg.scan.clone(), sr, t, RxSetup::has_pls(hw.version()));
+                let s = Scanner::new(cfg.scan.clone(), sr, t, RxSetup::has_pls(hw.version())).with_8psk(psk8);
                 (s.current, Some(s))
             }
         };
-        let wd = scanner.is_none().then(|| Watchdog::new(cfg.watchdog.clone(), frame_s(hyp.pilots, sr), RxSetup::has_pls(hw.version())));
+        let wd = scanner.is_none().then(|| Watchdog::new(cfg.watchdog.clone(), hyp.frame_s(sr), RxSetup::has_pls(hw.version())));
         let udp_out = if udp.enabled { Some(UdpOut::new(udp)?) } else { None };
         let ts = TsPath::new(sh.slot, hub.clone(), udp_out, sh.media.clone()).with_epoch(sh.epoch.clone());
         // a slot that starts takes the beacon lock's correction at once
@@ -477,6 +486,8 @@ impl Run {
             pls_unsupported: None,
             hyp_dbg: HypDbg::default(),
             pls_decode: false,
+            pls_seen_short: 0,
+            psk8,
             pls_last: None,
             pls_run: (u32::MAX, 0),
             wd,
@@ -492,16 +503,15 @@ impl Run {
 
     fn describe(&self) -> String {
         format!(
-            "{:.1} S/s (decimation {} x {}), offset {:.0} Hz, MODCOD {}{}",
+            "{:.1} S/s (decimation {} x {}), offset {:.0} Hz, MODCOD {}",
             self.sr,
             self.decim.0,
             self.decim.1,
             self.cfg.offset_hz,
-            match self.cfg.modcod {
-                ModcodSel::Auto => "auto".to_string(),
-                ModcodSel::Fixed(m) => m.name().to_string(),
+            match self.cfg.fixed_code() {
+                None => "auto".to_string(),
+                Some(m) => Hyp { modcod: m, pilots: self.cfg.pilots }.to_string(),
             },
-            if self.cfg.modcod != ModcodSel::Auto && self.cfg.pilots { " pilots" } else { "" }
         )
     }
 
@@ -524,18 +534,16 @@ impl Run {
         let d = std::mem::take(&mut self.hyp_dbg);
         if d.t.is_some() && tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(
-                "{}: {}{} for {:.3} s: {} ok, {} failed frames, frame sync locked at {:?} s, first ok at {:?} s, PLS [{}]; now {}{}",
+                "{}: {} for {:.3} s: {} ok, {} failed frames, frame sync locked at {:?} s, first ok at {:?} s, PLS [{}]; now {}",
                 if self.scanner.is_some() { "scan" } else { "fixed" },
-                self.hyp.modcod.name(),
-                if self.hyp.pilots { " pilots" } else { "" },
+                self.hyp,
                 d.el(),
                 d.ok,
                 d.failed,
                 d.fs_at.map(|x| (x * 1e3).round() / 1e3),
                 d.ok_at.map(|x| (x * 1e3).round() / 1e3),
                 d.decodes.join(", "),
-                h.modcod.name(),
-                if h.pilots { " pilots" } else { "" },
+                h,
             );
         }
         self.hw.stop();
@@ -545,6 +553,7 @@ impl Run {
         self.pls_found = None;
         self.pls_confirm = false;
         self.pls_decode = false;
+        self.pls_seen_short = 0;
         self.pls_prev = self.hw.pls_data().map(|v| (v >> 16) as u16);
         if let Some(w) = self.wd.as_mut() {
             w.restarted();
@@ -553,7 +562,7 @@ impl Run {
         let t = self.now_s();
         self.pls_det = match (&self.scanner, self.hw.pls_data()) {
             (Some(sc), Some(v)) if sc.uses_pls() => {
-                Some(PlsDetector::new(sc.pls_count(), self.sr, f64::INFINITY, h.modcod, h.pilots, v, t).with_dwell_s(f64::INFINITY))
+                Some(PlsDetector::new(sc.pls_count(), self.sr, f64::INFINITY, h.modcod, h.pilots, v, t).with_dwell_s(f64::INFINITY).with_8psk(self.psk8))
             }
             _ => None,
         };
@@ -568,7 +577,7 @@ impl Run {
     fn poll_interval(&self) -> Duration {
         // half a frame, 2..5 ms: the DMA queue (4 transfers) never runs dry
         // and a frame waits at most 5 ms in memory (latency)
-        Duration::from_secs_f64((frame_s(self.hyp.pilots, self.sr) / 2.0).clamp(0.002, 0.005))
+        Duration::from_secs_f64((self.hyp.frame_s(self.sr) / 2.0).clamp(0.002, 0.005))
     }
 
     fn set_udp(&mut self, u: &UdpCfg) {
@@ -586,7 +595,7 @@ impl Run {
     }
 
     fn locked(&self) -> bool {
-        let loss = (4.0 * frame_s(self.hyp.pilots, self.sr)).max(1.0);
+        let loss = (4.0 * self.hyp.frame_s(self.sr)).max(1.0);
         self.last_ok.is_some_and(|t| t.elapsed().as_secs_f64() < loss)
     }
 
@@ -627,10 +636,9 @@ impl Run {
                     if self.hyp_dbg.ok_at.is_none() {
                         self.hyp_dbg.ok_at = Some(self.hyp_dbg.el());
                         tracing::debug!(
-                            "{}: {}{}: first frame ok after {:.3} s, {} failed before, frame sync locked at {:?} s, PLS [{}]{}",
+                            "{}: {}: first frame ok after {:.3} s, {} failed before, frame sync locked at {:?} s, PLS [{}]{}",
                             if self.scanner.is_some() { "scan" } else { "fixed" },
-                            self.hyp.modcod.name(),
-                            if self.hyp.pilots { " pilots" } else { "" },
+                            self.hyp,
                             self.hyp_dbg.el(),
                             self.hyp_dbg.failed,
                             self.hyp_dbg.fs_at.map(|x| (x * 1e3).round() / 1e3),
@@ -685,7 +693,7 @@ impl Run {
         }
         // (a detection of another code than the loaded one acts at once)
         let detection = match (&self.pls_found, &self.scanner) {
-            (Some(d), Some(sc)) => d.qpsk() != Some(sc.current.modcod) || d.pilots != sc.current.pilots,
+            (Some(d), Some(sc)) => d.to_modcod() != Some(sc.current.modcod) || d.pilots != sc.current.pilots,
             _ => false,
         };
         // while scanning, judge a hypothesis as soon as frames (or a new
@@ -706,7 +714,7 @@ impl Run {
             let want = self.hub.subscribed(Stream::Constellation(self.sh.slot));
             self.next_snap = now + if want { STATUS_PERIOD } else { Duration::from_secs(1) };
             if self.hw.snapshot(false, &mut self.snap) {
-                self.mer = if self.locked() { qpsk_mer_db(&self.snap) } else { None };
+                self.mer = if self.locked() { mer_db(&self.snap, self.hyp.modcod.psk8()) } else { None };
                 if want {
                     let m = proto::constellation(self.sh.slot, self.const_seq, unix_us(), false, &self.snap);
                     self.const_seq = self.const_seq.wrapping_add(1);
@@ -721,9 +729,9 @@ impl Run {
         Ok(())
     }
 
-    /// A PLS_DATA reading: a new confident decode of a QPSK normal-frame
-    /// code with the loaded pilots (the frame sync tracks their frame
-    /// length, the same for every QPSK code rate) is a header for the scan's
+    /// A PLS_DATA reading: a new confident decode of a code the core
+    /// receives with the loaded pilots (the frame sync finds their headers;
+    /// it tracks those of the loaded frame length) is a header for the scan's
     /// false-lock signature; one of the loaded code is the watchdog's header
     /// evidence (`watchdog.rs`: it defers the restart; a false lock on
     /// nearly identical frames may decode its wrong symbols consistently,
@@ -738,10 +746,13 @@ impl Run {
         if d.valid && d.confident && d.modcod != 0 {
             self.pls_run = if self.pls_run.0 == d.code() { (d.code(), self.pls_run.1 + 1) } else { (d.code(), 1) };
             self.pls_last = Some((d, self.pls_run.1));
+            if d.short {
+                self.pls_seen_short |= 1 << d.modcod;
+            }
         }
-        let header = d.valid && d.confident && d.qpsk().is_some() && d.pilots == self.hyp.pilots;
+        let header = d.valid && d.confident && d.receivable(self.psk8).is_some() && d.pilots == self.hyp.pilots;
         self.pls_decode |= header;
-        if header && d.qpsk() == Some(self.hyp.modcod) {
+        if header && d.receivable(self.psk8) == Some(self.hyp.modcod) {
             self.wd_header = true;
             if self.hyp_dbg.hdr_at.is_none() {
                 self.hyp_dbg.hdr_at = Some(self.hyp_dbg.el());
@@ -804,10 +815,10 @@ impl Run {
         let slot = format!("rx{}", self.sh.slot);
         if let Some((was, restarts, was_mode, load)) = self.scanner.as_mut().map(|sc| (sc.phase, sc.restarts, sc.mode, sc.update(t, obs))) {
             if let Some(h) = load {
-                let det = pls.is_some_and(|d| d.qpsk() == Some(h.modcod) && d.pilots == h.pilots);
+                let det = pls.is_some_and(|d| d.to_modcod() == Some(h.modcod) && d.pilots == h.pilots);
                 let restart = self.scanner.as_ref().is_some_and(|sc| sc.restarts != restarts);
                 self.load(h)?;
-                let name = format!("{}{}", h.modcod.name(), if h.pilots { " pilots" } else { "" });
+                let name = h.to_string();
                 if restart {
                     let msg = format!("false lock suspected: frame sync locked without a decoded frame or PLS header: restarting {name}");
                     self.hub.event("info", &slot, &msg);
@@ -831,26 +842,17 @@ impl Run {
             if sc.unsupported != self.pls_unsupported {
                 self.pls_unsupported = sc.unsupported.clone();
                 if let Some(u) = &self.pls_unsupported {
-                    self.hub.event("warn", &slot, &format!("PLS: {u} detected: not supported by this receiver (QPSK, normal frames)"));
+                    let what = if self.psk8 { "QPSK and 8PSK" } else { "QPSK, normal frames" };
+                    self.hub.event("warn", &slot, &format!("PLS: {u} detected: not supported by this receiver ({what})"));
                 }
             }
             match (was, sc.phase) {
                 (Phase::Scanning { .. }, Phase::Locked) => {
-                    let msg = format!(
-                        "found {}{} after {:.1} s",
-                        sc.current.modcod.name(),
-                        if sc.current.pilots { " pilots" } else { "" },
-                        self.scan_started.elapsed().as_secs_f64()
-                    );
+                    let msg = format!("found {} after {:.1} s", sc.current, self.scan_started.elapsed().as_secs_f64());
                     self.hub.event("info", &slot, &msg);
                 }
                 (Phase::Lost { since }, Phase::Locked) => {
-                    let msg = format!(
-                        "locked again: {}{} ({:.1} s after the loss)",
-                        sc.current.modcod.name(),
-                        if sc.current.pilots { " pilots" } else { "" },
-                        t - since
-                    );
+                    let msg = format!("locked again: {} ({:.1} s after the loss)", sc.current, t - since);
                     self.hub.event("info", &slot, &msg);
                 }
                 // a hint while locked or lost (the transmitter changed), or the
@@ -897,7 +899,7 @@ impl Run {
             if locked {
                 self.locked_at = Some(Instant::now());
                 if self.scanner.is_none() {
-                    self.hub.event("info", &slot, &format!("locked {}", self.hyp.modcod.name()));
+                    self.hub.event("info", &slot, &format!("locked {}", self.hyp.modcod));
                 }
             } else {
                 self.hub.event("warn", &slot, "lock lost");
@@ -941,10 +943,11 @@ impl Run {
             "locked": locked,
             "modcod": self.hyp.modcod.name(),
             "pilots": self.hyp.pilots,
+            "short": self.hyp.modcod.short(),
             "modcod_auto": self.scanner.is_some(),
             "scan": self.scanner.as_ref().and_then(|s| s.status(t)).map(|s| json!({
                 "index": s.index, "count": s.count, "pass": s.pass, "modcod": s.modcod,
-                "pilots": s.pilots, "dwell_s": round(s.dwell_s, 3), "elapsed_s": round(s.elapsed_s, 3),
+                "pilots": s.pilots, "short": s.short, "dwell_s": round(s.dwell_s, 3), "elapsed_s": round(s.elapsed_s, 3),
                 "pls": s.pls, "detected": s.detected, "unsupported": s.unsupported,
                 "mode": s.mode, "quiet_passes": s.quiet_passes, "sweep_after": s.sweep_after,
                 "last_decode": s.last_decode.map(|d| json!({
@@ -1003,7 +1006,7 @@ impl Run {
     fn pls_json(&self, p: &PlsStatus, carrier_freq_hz: f64, fs_locked: bool) -> Value {
         let dec = |d: &PlsDecode| {
             json!({
-                "modcod": d.name(), "pilots": d.pilots, "short": d.short, "supported": d.qpsk().is_some(),
+                "modcod": d.name(), "pilots": d.pilots, "short": d.short, "supported": d.receivable(self.psk8).is_some(),
                 "confident": d.confident, "carrier": d.carrier, "grid": d.grid,
             })
         };
@@ -1013,6 +1016,7 @@ impl Run {
             v
         });
         let seen: Vec<&str> = (0..32).filter(|m| p.seen >> m & 1 != 0).map(|m| PLS_NAMES[m]).collect();
+        let seen_short: Vec<&str> = (0..32).filter(|m| self.pls_seen_short >> m & 1 != 0).map(|m| PLS_NAMES[m]).collect();
         // the signal's frequency from the DDC by the last confident decode
         // (the carrier's estimate if it used it: valid only while frame sync is locked)
         let freq = p.signal_freq_hz(carrier_freq_hz).filter(|_| !p.last.carrier || fs_locked);
@@ -1028,6 +1032,7 @@ impl Run {
             "diff_pilots": p.diff_pilots,
             "skipped": p.skipped,
             "seen": seen,
+            "seen_short": seen_short,
         })
     }
 
@@ -1046,7 +1051,8 @@ pub fn ddc_finc(offset_hz: f64, adc_rate: f64) -> u32 {
     ((-offset_hz / adc_rate * 4294967296.0).round() as i64) as u32
 }
 
-/// The MODCOD a slot reports (for tests).
+/// The code (MODCOD and frame size) and pilots a slot reports (for tests).
 pub fn status_modcod(v: &Value) -> Option<(Modcod, bool)> {
-    Some((v["modcod"].as_str()?.parse().ok()?, v["pilots"].as_bool()?))
+    let m: Modcod = v["modcod"].as_str()?.parse().ok()?;
+    Some((m.with_short(v["short"].as_bool().unwrap_or(false))?, v["pilots"].as_bool()?))
 }
