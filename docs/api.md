@@ -1735,7 +1735,7 @@ ends; `{"type": "recorder.deleted", "id": ..., "reason": "too_short" |
 `wav/brian_g8sez.wav` from `crates/plutosat-rade/fetch-sources.sh`) adds a
 RADE V1 station to the simulated band: the speech encoded once at start,
 sent in USB at `sim_rade_downlink_hz` (10489.640 MHz, the default
-recorder channel's dial) at `sim_rade_level_dbfs` (-86 dBFS: about 7 dB
+recorder channel's dial) at `sim_rade_level_dbfs` (-86 dBFS: RADE estimates about 5 dB
 SNR in 3 kHz) every `sim_rade_period_s` (20 s; the first over begins when
 the narrowband core opens).
 

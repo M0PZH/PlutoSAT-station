@@ -91,10 +91,17 @@ The crate is `rust/crates/plutosat-rade`:
 | `csrc/libc/`, `csrc/libc_shim.c`, `src/lib.rs` | the libc the C code needs, instead of wasi-libc: <ul><li>headers;</li><li>stdio that drops its output;</li><li>`strcmp` & co.;</li><li>`malloc` on Rust's allocator;</li><li>the maths from Rust's compiler-builtins (musl's libm).</li></ul> |
 | `csrc/rade_wasm.c` / `.h` | the API: rade_c's `rade_tx_wav.c` / `rade_rx_wav.c` as push-style streams, with rational polyphase resamplers so the caller uses its own rates (TX 48 kHz → 12 kHz; RX 12 kHz → 16 kHz) |
 | `csrc/include/rade_vec_wasm.h`, `csrc/opus-vec-wasm.diff` | wasm SIMD128 versions of opus's two int8 matrix products. They took 68 % of RX time; RX is now 3.8× faster. The sums are exact, so the results match the generic C. |
-| `build.rs` | for `wasm32` only: compiles the C files with clang (`-O3 -msimd128`), archives them, links them into the cdylib and exports the `radew_*` functions; the crate is empty on other targets |
+| `build.rs` | for `wasm32`: compiles the C files with clang (`-O3 -msimd128`), archives them, links them into the cdylib and exports the `radew_*` functions. With the `native` feature (plutosatd's `rade` feature, on by default): the same sources plus `rade_rec.c` and rade_c's `kiss_fft.c` for the host or the board (`armv7`: `-mcpu=cortex-a9 -mfpu=neon`, opus's NEON kernels), against the crate's libc headers (`PLUTOSAT_RADE_NATIVE`: stdio dropped inline) and the target's own libc and libm. Otherwise the crate is empty. |
+| `csrc/rade_rec.c` / `.h`, `src/native.rs` | the recorder's receiver split (section "Recorder"): front end, start re-demodulation, decoder + FARGAN, an IQ encoder for tests and `--sim` |
+| `examples/rade_bench.rs` | the recorder parts' real-time factors (run on the board) |
 | `js/rade.js`, `js/rade-worker.js` | the loader and wrapper, the Worker |
 | `js/node-test.mjs` | round trips (below) |
 | `csrc/build-native.sh`, `csrc/rade_native_test.c` | a host build of the same sources and the same round trip, as a reference |
+
+A plutosatd build with RADE (the default) needs the sources too:
+`crates/plutosat-rade/fetch-sources.sh` once, and clang (`RADE_CC`) with
+the ARM target for the board build. `--no-default-features` builds
+plutosatd without RADE (the recorder's SSB / CW modes remain).
 
 To build:
 
@@ -222,7 +229,152 @@ the microphone audio:
   small numerator and denominator (8–48 kHz). 44.1 kHz is not supported:
   open the AudioContext at 48 kHz.
 
+## Recorder
+
+plutosatd's background recorder (api.md 6.6) records RADE traffic on a
+narrowband channel unattended: the modem front end runs in real time on
+the board, the neural networks later in batch.
+
+### Where rade_c's receiver splits
+
+`rade_rx_process` (`rade_c/src/rade_rx.c`) does, per 120 ms modem frame
+(960 samples at 8 kHz):
+
+1. the input band-pass filter (101 taps, complex);
+2. search / candidate: pilot correlation over +-50 Hz in 2.5 Hz steps and
+   one frame of timing (`rade_acq_detect_pilots`); in sync: timing and
+   frequency refinement, the pilot check, timing slips;
+3. in sync: frequency correction and OFDM demodulation with pilot
+   equalisation (`rade_ofdm_demod_frame`): **3 latent vectors of 80
+   floats** and an SNR estimate;
+4. in sync, not EOO: the RADE decoder network (`rade_core_decoder`) on
+   each latent vector, 4 feature frames each; its 21st output is an aux
+   "unique word" symbol;
+5. at an EOO frame: `rade_ofdm_demod_eoo`, 180 soft bits;
+6. the state machine: search -> candidate (pilots found) -> sync after 4
+   consistent candidates; sync is lost after 3 s without valid pilots, at
+   an EOO, or when more than 7 UW errors arrive in a second of sync
+   (`uw_fail`).
+
+The **front end** is steps 1-3, 5 and 6. It needs no network, with one
+exception: the UW part of step 6 uses the decoder's aux output. So the
+real-time part (`csrc/rade_rec.c`, `raderec_fe_process`: rade_c's code
+with step 4 taken out) keeps sync on the pilots alone, and the UW rule
+moves to the batch decode (`raderec_dec_frame` returns the UW errors; the
+recorder restarts the decoder where rade_c would have dropped sync and
+rejects an over whose first second fails and that fails in most seconds:
+a false sync). Sync detection itself does not use the decoder. On a clean
+channel the split receiver's features match rade_c's own receiver to 1e-4
+(`plutosat-rade` test `split_receiver_matches_direct_decode`).
+
+What is stored per modem frame: the 240 latents (what
+`rade_core_decoder` takes, 3 x 80) as IEEE half floats, plus position,
+SNR, frequency offset and flags: 496 bytes per 120 ms, **4.1 kB/s**; the
+EOO frame's 180 soft bits (372 bytes). Half floats change the decoded
+features by far less than the channel noise (feature loss unchanged to
+the third decimal in the tests).
+
+**Storage while in sync** (and during pre- and post-roll for the audio):
+
+| | rate | per hour of RADE traffic |
+|---|---|---|
+| audio, 8 kHz 16-bit WAV | 16.0 kB/s | 58 MB |
+| latents (`rade.sym`) | 4.1 kB/s | 15 MB |
+| decoded speech, 16 kHz 16-bit WAV (after the batch decode) | 32.0 kB/s | 115 MB |
+
+The audio is kept so an over can be demodulated again offline (below)
+and listened to as received; it could be dropped or compressed later if
+space matters more.
+
+### Additions to the receiver
+
+- **Start of an over.** The receiver needs 4-5 frames (0.5-0.6 s) to get
+  into sync, and rade_c decodes nothing before. The front end keeps 3 s of
+  its filtered input; at sync it demodulates the frames before the first
+  synced one again (`raderec_fe_backfill`) with the sync's timing and
+  frequency, going back while their pilots pass, up to the pre-roll, and
+  not past a frame 10 dB below the best SNR so far (the frame before the
+  signal passes the pilot check on its second pilot alone). When rade_c
+  slips its timing by a symbol at the first synced frame, the frame
+  before it is Nmf +- M earlier: the first step tries the three. So the
+  stored symbols start with the over (3-4 frames recovered in the tests).
+- **End of an over.** Without an EOO the receiver holds sync for 3 s
+  after the signal; frames whose pilots fail are kept only if a good one
+  follows, and the over (with its post-roll) ends at the last good frame.
+- **Re-demodulation** (`POST /api/recorder/overs/<id>/redemod`): the
+  stored audio through a fresh front end, with the start re-demodulation
+  at every sync and optional frequency shifts (analytic signal, 127-tap
+  Hilbert FIR) to reach signals outside the +-50 Hz pull-in; the shift
+  with the most good frames wins.
+
+### Cost on the board's Cortex-A9
+
+**Measured** on pluto2 (Zynq-7020, 2 x A9 at 667 MHz, 2026-11-18;
+`examples/rade_bench.rs` cross-built for `armv7-unknown-linux-musleabihf`,
+clang 18 `-O3 -mcpu=cortex-a9 -mfpu=neon`, opus's NEON int8 kernels;
+rade_c's speech sample, 9.98 s; real-time factor = thread CPU time / audio
+time, one core). The plutosatd service was stopped, another plutosatd
+instance (a user's, about 8 % of a core) was running.
+
+| | real-time factor |
+|---|---|
+| front end, searching (noise only), rade_c's acquisition | 2.69 |
+| front end, searching, reusing the last step's correlations | 1.20 |
+| front end, searching, + fast correlation (below) | **0.36** |
+| front end, in sync | **0.31** |
+| RADE decoder network | 0.11 |
+| FARGAN vocoder | 0.87 |
+| batch decode (network + FARGAN) | **0.98** |
+
+rade_c's coarse search correlates the pilot at 960 timings x 40
+frequencies x 160 samples x 2 pilots every frame (12 M complex MACs per
+120 ms): more than two A9 cores. The recorder's front end computes the
+same correlations (to float rounding) with two changes: in search the
+buffer moves on by exactly one frame per step, so the first pilot's
+correlations are the last step's second pilot's; and the rest is done by
+fast convolution, one forward and 40 inverse 2048-point FFTs (rade_c's
+kiss_fft) instead of the direct sums. In sync the cost is the pilot check
+(`rade_acq_check_pilots` correlates 48 random timings over all 40
+frequencies per frame, kept as rade_c has it) and the refinement.
+
+**In the daemon** (`plutosatd --sim` on the board, the simulated RADE
+station sending 9.8 s every 15 s at about 5 dB SNR, 60 s, thread CPU from
+/proc, % of one core): `rec-rade` (resampling, front end, files) 35 %,
+`recpost` (batch decode, nice 19) 61 % (rtf 1.04 per over, i.e. a
+continuously busy channel builds a backlog of a few percent), the
+simulated band generator in the `nbiq` thread 39 % (simulation only). On
+the host (one EPYC 7K62 core, generic C without x86 SIMD): front end 0.02,
+batch decode 0.22.
+
+So one RADE recorder channel costs a third of one core all the time, and
+decoding takes about as long as the speech. More channels would need
+cheaper acquisition (a NEON FFT, or searching only every other frame
+while idle and relying on the re-demodulation of the start) or a lighter
+duty.
+
+### Tests
+
+- `plutosat-rade` (`cargo test -p plutosat-rade --features native`):
+  the split receiver against rade_c's (features to 1e-4), the EOO bits on
+  a clean channel, the start re-demodulation for several lead-ins.
+- `plutosatd` `tests/recorder_e2e.rs`: two RADE overs (one without EOO)
+  with noise gaps at 8 dB SNR through the recorder's link: exactly the two
+  overs stored, with pre-roll and post-roll, nothing of the noise; the
+  latents start with the over; decoded feature loss 0.095 and 0.094
+  against rade_c's receiver on the same audio 0.094 (over 2; over 1's
+  direct decode includes the 3 s it holds sync: 0.58); at least 80 % of
+  the EOO bits right at 8 dB (uncoded QPSK with a simple phase EQ; 100 %
+  on a clean channel); re-demodulation from the stored audio gives the
+  same frames. Also the SSB power gate.
+- `plutosatd` `tests/recorder_sim.rs`: the daemon with `--sim` and the
+  simulated RADE station: REST, the WebSocket stream, the files, the
+  re-demodulation.
+
 ## Open items
+
+- **Recorder:** not tested on air or the board's loop with real RF (only
+  `--sim` on the board). The acquisition is the heaviest part; see "Cost".
+  The EOO callsign coding is not decoded (the bits are stored).
 
 - **Not tested on air or on the board loop.** Do a cable test (board TX1 →
   RX1, USB) once the narrowband transmitter is in, then QO-100. Cross-check
