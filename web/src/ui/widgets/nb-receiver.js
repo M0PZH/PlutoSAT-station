@@ -2,7 +2,8 @@
 // a tuning knob), mode, filter and AGC presets, the S-meter (from the 10 Hz
 // meter messages), sound (on / volume / mute), FT8 / FT4 decoding (off /
 // FT8 / FT4; the newest decode under the S-meter, and on phones the whole
-// list there, opened by a tap) and the session's figures.
+// list there, opened by a tap), RADE digital voice (off / on, its sync
+// state) and the session's figures.
 // When all receivers are taken it says who holds them and offers to watch
 // the overview only.
 import { FrequencyDisplay, Knob, Meter, Segmented, bandplans, regionAt } from 'hamui';
@@ -11,6 +12,7 @@ import { formatMHz } from '../../freq.js';
 import { el, kvGrid, showError } from '../util.js';
 import { channelRows } from './nb-common.js';
 import { mountDecodeList, ft8Status } from './nb-decodes.js';
+import { radeStatusText } from '../../nb/rade.js';
 
 const AGC_LABEL = { fast: 'Fast', medium: 'Med', slow: 'Slow', off: 'Off' };
 const filterLabel = (mode, hz) => (mode === 'cw' ? `${hz} Hz` : `${(hz / 1000).toFixed(1)} k`);
@@ -63,6 +65,11 @@ export default {
     const decEl = el('div', { class: 'ham-seg ham-seg-sm ps-ft8-mode' });
     const dec = new Segmented(decEl, { label: 'Decode FT8 / FT4', items: [{ value: 'off', label: 'Off' }, { value: 'FT8', label: 'FT8' }, { value: 'FT4', label: 'FT4' }], value: store.state.ft8Mode });
 
+    // RADE digital voice: decoded in this browser, its speech replaces the receiver's sound
+    const voiceEl = el('div', { class: 'ham-seg ham-seg-sm ps-rade-mode' });
+    const voice = new Segmented(voiceEl, { label: 'Digital voice', items: [{ value: 'off', label: 'Off' }, { value: 'rade', label: 'RADE' }], value: store.state.radeOn ? 'rade' : 'off' });
+    const voiceText = el('span', { class: 'ps-rade-text ham-mono' });
+
     // FT8 / FT4: the newest decode under the S-meter; a tap opens the list
     // there (on phones; with a decodes card on the page it scrolls to it)
     const stripText = el('span', { class: 'ps-ft8-text' });
@@ -84,6 +91,7 @@ export default {
       el('div', { class: 'ps-nb-row' }, [modeEl, filterEl, agcEl]),
       el('div', { class: 'ps-nb-row ps-nb-audio' }, [tuneEl, volEl, muteBtn, soundBtn]),
       el('div', { class: 'ps-nb-row' }, [el('span', { class: 'ps-nb-label', text: 'Decode' }), decEl]),
+      el('div', { class: 'ps-nb-row' }, [el('span', { class: 'ps-nb-label', text: 'Voice' }), voiceEl, voiceText]),
     ]);
     if (size === 'L' && o.details) controls.append(details.root);
 
@@ -123,6 +131,21 @@ export default {
       if (m !== 'off' && store.state.nbWant.mode !== 'usb') nb.set({ mode: 'usb' });
       nb.ft8.setMode(m);
     }));
+    offs.push(voice.on('change', (e) => {
+      const on = e.detail.value === 'rade';
+      // RADE runs in a USB channel (its carriers fill 750 - 2250 Hz of audio)
+      if (on && store.state.nbWant.mode !== 'usb') nb.set({ mode: 'usb' });
+      nb.rade.setOn(on);
+    }));
+    const renderRade = () => {
+      const s = store.state;
+      voice.select(s.radeOn ? 'rade' : 'off', { silent: true });
+      voiceText.textContent = s.radeOn ? radeStatusText(s) : '';
+      voiceText.classList.toggle('is-sync', !!(s.radeOn && s.radeStatus?.sync));
+      voiceText.classList.toggle('is-error', s.radeState === 'error');
+    };
+    offs.push(store.watch(['radeOn', 'radeState', 'radeStatus', 'radeError'], renderRade));
+    renderRade();
     const setInline = (open) => {
       if (open && !inlineList) inlineList = mountDecodeList(inline, store, { compact: true });
       inline.hidden = !open;
@@ -261,7 +284,7 @@ export default {
         clearInterval(timer);
         offs.forEach((f) => f());
         inlineList?.destroy();
-        for (const c of [freq, meter, mode, filter, agc, tune, vol, dec]) c.destroy?.();
+        for (const c of [freq, meter, mode, filter, agc, tune, vol, dec, voice]) c.destroy?.();
       },
     };
   },

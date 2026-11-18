@@ -14,6 +14,7 @@
 # sha256sum.
 #
 # Usage: fetch-sources.sh [DOWNLOAD_CACHE_DIR]
+# (without one, the ~270 MB of downloads are deleted once unpacked)
 set -eu
 
 RADE_C_COMMIT=be66f3927eaf872a2fa2ebb4fa08f937d8bd2bce
@@ -27,6 +28,7 @@ tp="$here/third_party"
 stamp="$RADE_C_COMMIT $OPUS_COMMIT $OPUS_DATA_SHA256 $(sha256sum "$here/csrc/opus-vec-wasm.diff" | cut -c1-16)"
 [ -f "$tp/.complete" ] && [ "$(cat "$tp/.complete")" = "$stamp" ] && exit 0
 cache=${1:-"$tp/downloads"}
+keep=${1:+yes}
 mkdir -p "$tp" "$cache"
 
 fetch() { # url file sha256
@@ -68,4 +70,5 @@ for f in lace nolace bbwenet lossgen dred_rdovae_enc dred_rdovae_dec dred_rdovae
 done
 rm -rf "$tp/opus/doc" "$tp/opus/tests" "$tp/opus/training" "$tp/opus/dnn/torch"
 echo "$stamp" > "$tp/.complete"
+[ -n "$keep" ] || rm -rf "$tp/downloads"
 du -sh "$tp/rade_c" "$tp/opus" >&2

@@ -152,6 +152,9 @@ html, body { margin: 0; min-height: 100%; background: var(--ham-bg); color: var(
 
 /* FT8 / FT4 decodes: the receiver's strip and inline list, the decodes card */
 .ps-nb-label { color: var(--ham-fg-muted); font-size: 12px; }
+.ps-rade-text { font-size: 12px; color: var(--ham-fg-muted); }
+.ps-rade-text.is-sync { color: var(--ham-rx); }
+.ps-rade-text.is-error { color: var(--ham-tx); }
 .ps-ft8-strip { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 4px 8px; border: 1px solid var(--ham-border);
   border-radius: var(--ham-radius-md); background: var(--ham-surface-2); color: var(--ham-fg); font: 12px var(--ham-font-mono); text-align: left; cursor: pointer; }
 .ps-ft8-strip:hover { border-color: var(--ham-border-strong); }

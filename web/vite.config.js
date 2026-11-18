@@ -24,6 +24,8 @@ const target = process.env.PLUTOSATD ?? 'http://127.0.0.1:8080';
 // as an asset URL); `npm run wasm` (run before dev / build / test) builds the
 // wasm there. The dev server must be allowed to serve that directory.
 const ft8Js = resolve(__dirname, '../rust/crates/plutosat-ft8/js');
+// RADE digital voice the same way (src/nb/rade.js; `npm run wasm:rade`)
+const radeJs = resolve(__dirname, '../rust/crates/plutosat-rade/js');
 
 export default defineConfig({
   resolve: {
@@ -41,7 +43,7 @@ export default defineConfig({
   },
   server: {
     host: process.env.HOST ?? '127.0.0.1',
-    fs: { allow: [__dirname, hamui, dashboard, ft8Js] },
+    fs: { allow: [__dirname, hamui, dashboard, ft8Js, radeJs] },
     proxy: {
       '/api': { target, changeOrigin: true },
       '/ws': { target, ws: true, changeOrigin: true },

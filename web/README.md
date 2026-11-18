@@ -86,6 +86,12 @@ Nothing is copied here.
   The decoder itself is [`plutosat-ft8`](../rust/crates/plutosat-ft8)
   (Rust, built for `wasm32-unknown-unknown`): its `js/ft8-worker.js`,
   `js/ft8.js` and `plutosat_ft8.wasm` are imported from the crate.
+* RADE digital voice (FreeDV's radio autoencoder, V1): `src/nb/rade.js`
+  decodes the receiver's sound in [`plutosat-rade`](../rust/crates/plutosat-rade)'s
+  worker (rade_c + opus FARGAN compiled to wasm32) and plays the speech
+  through its own `AudioStreamPlayer` (16 kHz `Float32Array`, 120 ms
+  bursts); `src/nb/rade-tx.js` is the encoder for the narrowband
+  transmitter. See [`../docs/rade.md`](../docs/rade.md).
 
 ## Requirements
 
@@ -95,6 +101,13 @@ Nothing is copied here.
   by itself before `npm run dev`, `npm run build` and `npm test`) builds
   `../rust/crates/plutosat-ft8/js/plutosat_ft8.wasm` with cargo (2 s when
   up to date). Without cargo an existing build is used.
+* RADE needs the third-party C sources (rade_c, opus; ~270 MB downloaded
+  once, ~80 MB unpacked), clang with the wasm32 target and llvm-ar:
+  `npm run wasm:rade` fetches them and builds
+  `../rust/crates/plutosat-rade/js/plutosat_rade.wasm`; afterwards `npm run
+  dev / build / test` rebuild it. Without it the page works, RADE reports
+  the module missing. RADE needs WebAssembly SIMD (Chrome 91, Firefox 89,
+  Safari 16.4).
 * FT8 / FT4 needs a module Worker and WebAssembly (every current browser)
   and a browser clock on UTC (NTP; the operating systems do this by
   default), see "FT8 / FT4 decoding".
@@ -175,6 +188,8 @@ checkouts instead of the pinned git dependencies.
 npm run build        # -> dist/ (about 313 kB JS / 104 kB gzipped, 61 kB CSS / 11 kB gzipped; no web fonts, no CDN)
                      #    + the FT8 worker (4 kB) and plutosat_ft8.wasm (244 kB, 95 kB gzipped),
                      #    loaded only when decoding is switched on
+                     #    + the RADE worker (3 kB) and plutosat_rade.wasm (3.5 MB, 2.8 MB gzipped),
+                     #    loaded only when RADE is switched on
 ```
 
 Point `plutosatd` at it: `[http] web_root = "/path/to/station/web/dist"`
@@ -190,6 +205,8 @@ npm test             # unit tests (node:test): binary frames (NB audio / meter, 
                      # SyncCore, the hamui/media imports and the AudioStreamPlayer contract the player uses,
                      # FT8: slot timing, the counter -> UTC mapping, the worker stream, the decode rows,
                      # and a synthesized slot through NbFt8 and plutosat-ft8's worker with the wasm;
+                     # RADE: an over encoded by the wasm through NbRade and plutosat-rade's worker
+                     # (sync, end of over, decoded speech, feature loss), the TX encoder's framing;
                      # TX: the uplink header, tx.stream, /ws/tx requests / errors / heartbeats (a fake
                      # WebSocket), band and offset checks, encoder settings from the plan, codec strings,
                      # the rate control and frame thinning, the audio time stamps, the clock code, the

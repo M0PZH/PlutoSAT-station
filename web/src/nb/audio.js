@@ -17,6 +17,14 @@ import { NbTimeline } from './timeline.js';
 export const NB_AUDIO_DEFAULT_TARGET = 0.08;    // s: the minimum buffer (api.md: 60-100 ms is enough on a LAN)
 export const NB_MAX_GAP = 0.25;                 // s: the longest gap played as silence
 
+/**
+ * A player for decoded speech (RADE, rade.js): its own stream time, the
+ * buffer covers the decoder's 120 ms bursts.
+ */
+export function createSpeechPlayer({ target = 0.2 } = {}) {
+  return new AudioStreamPlayer({ target, channels: 2, startReserve: 0, fillGaps: false });
+}
+
 export class NbAudio {
   /** @param {{target?: number}} o  minimum buffer, s */
   constructor({ target = NB_AUDIO_DEFAULT_TARGET } = {}) {
@@ -29,6 +37,8 @@ export class NbAudio {
     this.bytes = 0;
     this.seqGaps = 0;
     this.lastAt = null;
+    this._muted = false;
+    this._suppressed = false;
   }
 
   static get supported() { return AudioStreamPlayer.supported; }
@@ -38,8 +48,11 @@ export class NbAudio {
   get running() { return this.asp.running; }
   set volume(v) { this.asp.volume = v; }
   get volume() { return this.asp.volume; }
-  set muted(m) { this.asp.muted = m; }
-  get muted() { return this.asp.muted; }
+  set muted(m) { this._muted = !!m; this.asp.muted = this._muted || this._suppressed; }
+  get muted() { return this._muted; }
+  /** Silence the receiver's sound without touching the user's mute (RADE plays the decoded speech instead). */
+  set suppressed(s) { this._suppressed = !!s; this.asp.muted = this._muted || this._suppressed; }
+  get suppressed() { return this._suppressed; }
   setTarget(sec) { this.asp.setTarget(sec); }
   level() { return this.running ? this.asp.level() : 0; }
 

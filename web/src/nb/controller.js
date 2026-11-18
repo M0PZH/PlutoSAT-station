@@ -14,8 +14,9 @@
 // Store events: 'nb.spectrum', 'nb.zoom' (kind 4 frames), 'nb.audio' (kind 5), 'nb.meter' (kind 6).
 import { api } from '../api/rest.js';
 import { DEFAULT_FILTER, DEFAULT_CW_PITCH, clampDial, dialForModeChange } from './tuning.js';
-import { NbAudio, NB_AUDIO_DEFAULT_TARGET } from './audio.js';
+import { NbAudio, NB_AUDIO_DEFAULT_TARGET, createSpeechPlayer } from './audio.js';
 import { NbFt8 } from './ft8.js';
+import { NbRade, RADE_AUDIO_TARGET } from './rade.js';
 
 const SETTINGS_KEY = 'plutosat-nb';
 const SEND_INTERVAL_MS = 40;       // nb.set while dragging: at most 25 per second
@@ -43,6 +44,8 @@ export class NbController {
     this.audio.muted = this.state.nbMuted;
     // FT8 / FT4 decoding of the same audio (a WebAssembly worker, while the view is shown)
     this.ft8 = new NbFt8(this);
+    // RADE digital voice decoding of the same audio (a WebAssembly worker, while on and the view is shown)
+    this.rade = new NbRade(this, { createPlayer: () => createSpeechPlayer({ target: RADE_AUDIO_TARGET }) });
     this.active = false;       // the Narrowband view is shown
     this.reqId = 1000;
     this.lastSent = 0;         // id of the newest nb.set / nb.open sent
@@ -64,6 +67,7 @@ export class NbController {
     this._pollTimer = setInterval(() => this._poll(), POLL_MS);
     this.open();
     this.ft8.start();
+    this.rade.start();
   }
 
   /** The view is left: close the session (the channel goes back to the others). */
@@ -73,6 +77,7 @@ export class NbController {
     clearInterval(this._pollTimer);
     this.close();
     this.ft8.stop();
+    this.rade.stop();
     this.store.set({ nbState: 'off', nbError: null });
   }
 
@@ -93,6 +98,7 @@ export class NbController {
     this._sendTimer = 0;
     this.audio.reset();
     this.ft8.reset();
+    this.rade.reset();
     this.pending = null;
     if (this.state.nbSession) { this._closing = true; this.socket.send({ type: 'nb.close' }); }
     this.store.set({ nbSession: null });
@@ -153,12 +159,13 @@ export class NbController {
   /** Start sound: call from a click or tap (browsers allow audio only then). */
   startAudio() {
     if (!NbAudio.supported) return Promise.reject(new Error('This page cannot play sound: AudioWorklet needs HTTPS or localhost'));
-    return this.audio.start().then(() => this.store.emit('nb.audio-state'));
+    return Promise.all([this.audio.start(), this.rade.startAudio()]).then(() => this.store.emit('nb.audio-state'));
   }
 
   setVolume(volume, muted = this.state.nbMuted) {
     this.audio.volume = volume;
     this.audio.muted = muted;
+    this.rade.setVolume(volume, muted);
     this.store.set({ nbVolume: volume, nbMuted: muted });
     this._save();
   }
@@ -175,6 +182,7 @@ export class NbController {
     if (!s || f.session !== s.id) return;
     this.audio.push(f);
     this.ft8.push(f);
+    this.rade.push(f);
   }
 
   // ---------------------------------------------------------- daemon messages
