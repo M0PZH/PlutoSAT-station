@@ -195,9 +195,15 @@ export class Player extends EventTarget {
       if (this.destroyed || this.media?.audio !== aud) return;
       this.aacRaw = !!r.supported;
     }
-    if (!r.supported) {
+    // the audio output (AudioWorklet) and WebCodecs need a secure context: an
+    // insecure page has no sound even for the software MP2 path
+    const insecure = typeof isSecureContext === 'boolean' && !isSecureContext;
+    if (!r.supported || insecure || !AudioStreamPlayer.supported) {
       this.aState = 'unsupported';
-      this.aMsg = `${name} audio is not supported by this browser: video only`;
+      this.aMsg = insecure ? 'Audio needs a secure page (HTTPS or localhost)'
+        : !AudioStreamPlayer.supported ? 'This browser has no AudioWorklet: video only'
+          : typeof AudioDecoder !== 'function' ? 'This browser has no WebCodecs audio decoder (software decoding covers MP2 only): video only'
+            : `${name} audio is not supported by this browser: video only`;
       this.core.hasAudio = false;
     } else {
       this.audioBackend = r.backend;
