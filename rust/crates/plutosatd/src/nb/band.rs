@@ -30,6 +30,10 @@ pub enum Kind {
     Voice { pitch: f64 },
     /// BPSK with half-sine pulses at `baud` (a PSK beacon).
     Bpsk { baud: f64 },
+    /// Frequency-shift keyed telegraphy (F1A, the QO-100 CW beacons): the
+    /// carrier is always on, at `freq_hz` while the key is down and at
+    /// `freq_hz + shift_hz` while it is up, sending `text` at `wpm`.
+    Fsk { wpm: f64, text: String, shift_hz: f64 },
     /// FT8 / FT4 sending `text` (GFSK from plutosat-ft8's synthesizer; the
     /// signal's `freq_hz` is its tone 0) in the UTC slots k of the wall
     /// clock with k % `every` == `phase`, starting 0.5 s after the slot
@@ -61,12 +65,15 @@ impl Band {
         let f = |mhz: f64| mhz * 1e6 - lnb_lo_hz;
         let s = |mhz, level, kind, seed| Signal { freq_hz: f(mhz), level_dbfs: level, kind, seed };
         let cw = |wpm: f64, t: &str| Kind::Cw { wpm, text: t.into() };
+        let fsk = |wpm: f64, t: &str| Kind::Fsk { wpm, text: t.into(), shift_hz: -400.0 };
         let ft = |mode, t: &str, every, phase| Kind::Ft8 { text: t.into(), mode, every, phase };
         use plutosat_ft8::Mode::{Ft4, Ft8};
         Band {
             noise_dbfs_hz: -128.0,
             signals: vec![
-                s(10489.505, -78.0, cw(20.0, "QO100 LOWER BEACON"), 1),
+                // the beacons of AMSAT-DL's plan: CW (F1A, 400 Hz shift) at
+                // 10489.500 and 10490.000 MHz, 400 bit/s BPSK at 10489.750 MHz
+                s(10489.500, -78.0, fsk(20.0, "QO100 LOWER BEACON"), 1),
                 s(10489.525, -88.0, cw(22.0, "CQ CQ DE DL1ABC DL1ABC K"), 2),
                 s(10489.5395, -94.0, cw(16.0, "M0XYZ DE F4ABC UR 599 TU"), 3),
                 s(10489.553, -85.0, cw(26.0, "TEST G4ABC G4ABC"), 4),
@@ -78,7 +85,7 @@ impl Band {
                 s(10489.800, -79.0, Kind::Voice { pitch: 210.0 }, 10),
                 s(10489.855, -86.0, Kind::Voice { pitch: 110.0 }, 11),
                 s(10489.930, -91.0, Kind::Voice { pitch: 160.0 }, 12),
-                s(10489.995, -78.0, cw(20.0, "QO100 UPPER BEACON"), 13),
+                s(10490.000, -78.0, fsk(20.0, "QO100 UPPER BEACON"), 13),
                 // FT8 / FT4 at audio 1000, 1600, 2200 Hz of the USB dial
                 // 10489.544 MHz (the background decoder's default): a CQ in
                 // the even FT8 slots, an answer in the odd ones, an FT4 CQ in
@@ -102,6 +109,12 @@ fn hash(seed: u64, i: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// The data of a [`Kind::Bpsk`] signal with `seed`: symbol k (band time
+/// k / baud .. (k + 1) / baud) is +1 (true) or -1 (false).
+pub fn bpsk_symbol(seed: u64, k: i64) -> bool {
+    hash(seed, k as u64) & 1 == 0
 }
 
 fn unit(seed: u64, i: u64) -> f64 {
@@ -176,6 +189,7 @@ enum Env {
     Cw { unit_s: f64, units: Vec<bool> },
     Voice { pitch: f64, k: usize },
     Bpsk { baud: f64 },
+    Fsk { unit_s: f64, units: Vec<bool>, shift: f64 },
     Ft8(Ft8Env),
 }
 
@@ -250,7 +264,7 @@ impl Sig {
     /// syllables).
     fn gate(&self, t: f64) -> f64 {
         match &self.env {
-            Env::Carrier | Env::Bpsk { .. } => 1.0,
+            Env::Carrier | Env::Bpsk { .. } | Env::Fsk { .. } => 1.0,
             Env::Cw { unit_s, units } => {
                 // the key averaged over 5 ms: soft edges
                 let n = units.len() as f64;
@@ -290,6 +304,11 @@ impl Sig {
                 (self.off + f, g(600.0, 300.0) + 0.5 * g(1500.0, 400.0) + 0.25 * g(2400.0, 300.0) + 0.04)
             }
             Env::Ft8(f) => (self.off + f.sample(t).map(|i| f.dev_hz(i)).unwrap_or(0.0), 1.0),
+            Env::Fsk { unit_s, units, shift } => {
+                let n = units.len() as f64;
+                let u = (t / unit_s + self.seed as f64 * 7.0).rem_euclid(n) as usize;
+                (self.off + if units[u.min(units.len() - 1)] { 0.0 } else { *shift }, 1.0)
+            }
             _ => (self.off, 1.0),
         }
     }
@@ -326,6 +345,9 @@ pub struct Generator {
     /// Follow the wall clock (steps of the system clock re-align the FT8
     /// keying); false: a fixed `unix_off` (tests).
     wall: bool,
+    /// The simulated LNB's drift (every signal moves by its shift) and the
+    /// LNB time at band time 0, s.
+    lnb: Option<(Arc<crate::beacon::sim::SimLnb>, f64)>,
 }
 
 impl Generator {
@@ -351,6 +373,9 @@ impl Generator {
                 Kind::Cw { wpm, text } => (Env::Cw { unit_s: 1.2 / wpm, units: morse_units(text) }, 100.0),
                 Kind::Voice { pitch } => (Env::Voice { pitch: *pitch, k: (2800.0 / (pitch * 0.88)) as usize }, 3000.0),
                 Kind::Bpsk { baud } => (Env::Bpsk { baud: *baud }, 2.0 * baud),
+                Kind::Fsk { wpm, text, shift_hz } => {
+                    (Env::Fsk { unit_s: 1.2 / wpm, units: morse_units(text), shift: *shift_hz }, 2.0 * shift_hz.abs() + 100.0)
+                }
                 Kind::Ft8 { text, mode, every, phase } => match Ft8Env::new(*mode, text, *every, *phase) {
                     Some(f) => (Env::Ft8(Ft8Env { unix_off, ..f }), 2.0 * mode.num_tones() as f64 * mode.tone_spacing() as f64),
                     None => continue, // an unpackable text
@@ -381,7 +406,23 @@ impl Generator {
         }
         // white noise: variance per complex sample = density x rate
         let var = FS_AMP * FS_AMP * 10f64.powf(band.noise_dbfs_hz / 10.0) * fout;
-        Generator { fout, sigs, comps, sigma: (var / 2.0).sqrt(), t: t0, rng: 0x1234_5678 ^ (centre_hz as u64), frac: 0.0, unix_off, wall: false }
+        Generator { fout, sigs, comps, sigma: (var / 2.0).sqrt(), t: t0, rng: 0x1234_5678 ^ (centre_hz as u64), frac: 0.0, unix_off, wall: false, lnb: None }
+    }
+
+    /// The channel's centre moved by `delta_hz` (a FINC write of the nbiq
+    /// core, which keeps the NCO phase): every signal's phase continues.
+    /// Signals that come into the channel are not added (small moves only).
+    pub fn retune(&mut self, delta_hz: f64) {
+        for s in self.sigs.iter_mut() {
+            s.off -= delta_hz;
+        }
+    }
+
+    /// Every signal shifted by the simulated LNB's drift: band time t is
+    /// LNB time t + `lnb_t0`.
+    pub fn with_lnb(mut self, lnb: Arc<crate::beacon::sim::SimLnb>, lnb_t0: f64) -> Generator {
+        self.lnb = (!lnb.is_zero()).then_some((lnb, lnb_t0));
+        self
     }
 
     /// The wall clock was stepped (by more than 50 ms against the band
@@ -428,9 +469,16 @@ impl Generator {
         let sub = ((SUB_S * self.fout).round() as usize).max(1);
         let mut acc = vec![[0.0f64; 2]; sub];
         let mut left = n;
+        // the LNB shift at the start and the end of the call, linear in between
+        let (t_a, t_b) = (self.t, self.t + n as f64 / self.fout);
+        let (sh_a, sh_b) = match &self.lnb {
+            Some((l, t0)) => (l.shift_at(t_a + t0), l.shift_at(t_b + t0)),
+            None => (0.0, 0.0),
+        };
         while left > 0 {
             let m = left.min(sub);
             let t1 = self.t + m as f64 / self.fout;
+            let shift = if t_b > t_a { sh_a + (sh_b - sh_a) * (self.t - t_a) / (t_b - t_a) } else { sh_a };
             for a in acc[..m].iter_mut() {
                 *a = [0.0, 0.0];
             }
@@ -438,6 +486,7 @@ impl Generator {
                 let (si, h) = (self.comps[ci].sig, self.comps[ci].h);
                 let s = &self.sigs[si];
                 let (f, w) = s.comp(h, self.t);
+                let f = f + shift;
                 let w = if f.abs() < 0.45 * self.fout { w } else { 0.0 };
                 let a1 = s.amp * w * s.gate(t1);
                 let a0 = self.comps[ci].amp;

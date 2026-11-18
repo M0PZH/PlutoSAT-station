@@ -444,6 +444,8 @@ struct State {
     pls_quiet: bool,
     /// Acquisitions of the right code still to go wrong.
     false_locks: u32,
+    /// The simulated LNB's drift moves every signal.
+    lnb: Option<Arc<crate::beacon::sim::SimLnb>>,
 }
 
 fn erfc(x: f64) -> f64 {
@@ -491,7 +493,8 @@ impl State {
 
     fn freq_err_hz(&self, s: usize, j: usize) -> f64 {
         let a = &self.air[j].sig;
-        a.offset_hz - self.slot_offset(s, a.adc_rate)
+        let lnb = self.lnb.as_ref().map(|l| l.shift_now()).unwrap_or(0.0);
+        a.offset_hz + lnb - self.slot_offset(s, a.adc_rate)
     }
 
     /// The signal slot `s` can lock to: its decimation (symbol rate) and
@@ -931,6 +934,7 @@ impl FakeRxDevice {
             pls_code: None,
             pls_quiet: false,
             false_locks: 0,
+            lnb: None,
         }));
         let st = state.clone();
         let regs = Arc::new(MockRegs::with_hook(reg::CORE.size, move |w, op| {
@@ -1054,6 +1058,24 @@ impl FakeRxDevice {
 
     /// Pretend a core of this VERSION (before [`FakeRxDevice::open`]); below
     /// 1.2 it has no PLS decoder (its registers read 0), below 2.0 one slot.
+    /// Every signal drifts as the simulated LNB says.
+    pub fn set_lnb(&self, lnb: Arc<crate::beacon::sim::SimLnb>) {
+        self.state.lock().unwrap().lnb = Some(lnb);
+    }
+
+    /// Slot `s`'s frequency error against signal `j` now (the signal's
+    /// offset with the LNB's shift, less the DDC's offset), Hz.
+    pub fn freq_error_hz(&self, s: usize, j: usize) -> f64 {
+        self.state.lock().unwrap().freq_err_hz(s, j)
+    }
+
+    /// The offset slot `s`'s DDC removes (from DDC_FINC), Hz.
+    pub fn ddc_offset_hz(&self, s: usize) -> f64 {
+        let st = self.state.lock().unwrap();
+        let fs = st.air.first().map(|a| a.sig.adc_rate).unwrap_or(12e6);
+        st.slot_offset(s, fs)
+    }
+
     pub fn set_version(&self, v: u32) {
         self.state.lock().unwrap().version = v;
     }

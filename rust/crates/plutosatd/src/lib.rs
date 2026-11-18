@@ -19,6 +19,7 @@
 //! | [`nbtx`] | narrowband transmit: SSB / CW / FT8 / FT4 / tones through the iqtx core, `/ws/nbtx` |
 //! | [`dac`] | which transmit path holds the DAC (DATV or narrowband) |
 //! | [`ft8d`] | the background FT8 / FT4 decoder |
+//! | [`beacon`] | QO-100 beacon lock: the LNB's drift taken out of every receiver |
 //! | [`radio`] | AD9363 settings |
 //! | [`api`], [`ws`] | HTTP routes and the `/ws` protocol |
 //! | [`tls`] | HTTPS (rustls): configured or self-signed certificate, HTTP redirect |
@@ -26,6 +27,7 @@
 pub mod api;
 pub mod app;
 pub mod auth;
+pub mod beacon;
 pub mod config;
 pub mod dac;
 pub mod fftsched;

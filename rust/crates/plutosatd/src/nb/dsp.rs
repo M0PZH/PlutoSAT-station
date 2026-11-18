@@ -154,6 +154,15 @@ impl ChannelDsp {
         self.nco.set(hz);
     }
 
+    /// Change the fine tuning now, or, while a change at a later sample is
+    /// pending (the nbiq NCO moves there), change what it changes to.
+    pub fn retune(&mut self, hz: f64) {
+        match self.pending.as_mut() {
+            Some(p) => p.1 = hz,
+            None => self.nco.set(hz),
+        }
+    }
+
     /// Change the fine tuning at input sample `at` (the nbiq NCO moved there).
     pub fn set_tune_at(&mut self, at: u64, hz: f64) {
         if at <= self.pos {

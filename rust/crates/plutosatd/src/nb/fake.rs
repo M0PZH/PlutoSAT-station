@@ -69,6 +69,8 @@ struct State {
     last: Instant,
     /// Fill the overview ring too (tests that read it).
     fill_overview: bool,
+    /// The simulated LNB's drift.
+    lnb: Option<Arc<crate::beacon::sim::SimLnb>>,
 }
 
 impl State {
@@ -85,9 +87,17 @@ impl State {
         self.fs / (2.0 * self.ch[c].r.max(2) as f64)
     }
 
+    fn generator(&self, c: usize, t: f64) -> Generator {
+        let g = Generator::new(&self.band, self.centre(c), self.fout(c), t);
+        match &self.lnb {
+            Some(l) => g.with_lnb(l.clone(), l.t_of(self.t0)),
+            None => g,
+        }
+    }
+
     fn restart_gen(&mut self, c: usize) {
         if self.ch[c].en {
-            let g = Generator::new(&self.band, self.centre(c), self.fout(c), self.now());
+            let g = self.generator(c, self.now());
             self.ch[c].gen = Some(g);
         } else {
             self.ch[c].gen = None;
@@ -109,9 +119,16 @@ impl State {
             self.ch[c].en = en;
             self.restart_gen(c);
         } else if r == reg::ch::FINC.offset {
+            let old = self.centre(c);
             self.ch[c].finc = v;
-            // the band keeps its absolute time: only the centre moves
-            self.restart_gen(c);
+            // the band keeps its absolute time: only the centre moves; the
+            // core's NCO keeps its phase, and so do the signals of a small move
+            let d = self.centre(c) - old;
+            let small = d.abs() < 0.02 * self.fout(c);
+            match self.ch[c].gen.as_mut() {
+                Some(g) if small => g.retune(d),
+                _ => self.restart_gen(c),
+            }
         } else if r == reg::ch::CIC.offset {
             self.ch[c].r = reg::ch::cic::R.get(v);
         } else if r == reg::ch::RING_BASE.offset {
@@ -155,6 +172,7 @@ impl FakeNbiq {
             t0: now,
             last: now,
             fill_overview: false,
+            lnb: None,
         }));
         let st = state.clone();
         let regs = Arc::new(MockRegs::with_hook(reg::CORE.size, move |w, op| {
@@ -195,6 +213,15 @@ impl FakeNbiq {
     pub fn set_band(&self, band: Band) {
         let mut s = self.state.lock().unwrap();
         s.band = band;
+        for c in 0..s.ch.len() {
+            s.restart_gen(c);
+        }
+    }
+
+    /// Every received signal drifts as the simulated LNB says.
+    pub fn set_lnb(&self, lnb: Arc<crate::beacon::sim::SimLnb>) {
+        let mut s = self.state.lock().unwrap();
+        s.lnb = Some(lnb);
         for c in 0..s.ch.len() {
             s.restart_gen(c);
         }
@@ -277,7 +304,7 @@ impl FakeNbiq {
             // the last n samples' worth before now: the transmitter's
             // signal is known up to now
             let t = (s.now() - n as f64 / s.fout(c)).max(0.0);
-            (Generator::new(&s.band, s.centre(c), s.fout(c), t), s.centre(c), s.fout(c), t)
+            (s.generator(c, t), s.centre(c), s.fout(c), t)
         };
         let mut v = Vec::with_capacity(2 * n);
         g.generate(n, &mut v);
