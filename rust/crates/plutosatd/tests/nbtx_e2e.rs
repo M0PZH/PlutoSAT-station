@@ -384,6 +384,37 @@ async fn watchdogs_and_disconnect_stop_nbtx() {
     d.app.shutdown();
 }
 
+/// `[tx] enabled = false` and `[nbtx] enabled = false` (the packaged
+/// config's default): both transmitters report unavailable and refuse to
+/// arm with a message that names the config switch, not a missing core.
+#[tokio::test]
+async fn transmit_disabled_in_config_refuses_arm() {
+    let d = daemon(|c| {
+        c.tx.enabled = false;
+        c.nbtx.enabled = false;
+    })
+    .await;
+    let (addr, tok) = (d.addr, d.tok.as_str());
+    let (_, info) = http(addr, "GET", "/api/info", None, None).await;
+    assert_eq!(info["tx_slots"][0]["available"], false, "{info}");
+    assert_eq!(info["nbtx"]["available"], false, "{info}");
+    let (c, v) = http(addr, "GET", "/api/nbtx", None, None).await;
+    assert_eq!(c, 200);
+    assert_eq!(v["available"], false);
+
+    let mut up = Conn::open(addr, "/ws/nbtx", tok, Some("nbtx.heartbeat")).await;
+    let e = up.request(json!({"type": "nbtx.arm", "id": 1})).await;
+    assert_eq!(e["code"], "unavailable", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("[nbtx] enabled = false"), "{e}");
+    let mut dv = Conn::open(addr, "/ws/tx", tok, Some("tx.heartbeat")).await;
+    let e = dv.request(json!({"type": "tx.arm", "id": 2})).await;
+    assert_eq!(e["code"], "unavailable", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("[tx] enabled = false"), "{e}");
+    // nothing was opened
+    assert!(!d.app.fake_iqtx.as_ref().unwrap().is_open());
+    d.app.shutdown();
+}
+
 #[tokio::test]
 async fn ft4_message_sent_in_its_slot_is_decoded() {
     // the background decoder on its own channel at the downlink of the dial

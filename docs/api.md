@@ -1233,7 +1233,7 @@ min_s = 1.0                   # overs with less signal are not kept
 max_s = 600                   # longer overs are split
 
 [tx]                          # DATV transmit (section 7): the slot config, plus
-enabled = true
+enabled = true                # false: no DATV transmit at all (file only; the Debian package ships false)
 freq_hz = 2405500000          # carrier (uplink) centre
 offset_hz = 1000000           # NCO offset; TX LO = freq_hz - offset_hz
 sym_rate = 333000
@@ -1251,7 +1251,7 @@ keyframe_mode = "auto"        # key-frame buffer: "auto" (measured) or "manual" 
 # note = "TX1 SMA, power meter"
 
 [nbtx]                        # narrowband transmit (section 8): the settings, plus
-enabled = true
+enabled = true                # false: no narrowband transmit at all (file only; the Debian package ships false)
 freq_hz = 2400250000          # dial (uplink RF)
 mode = "usb"                  # usb | lsb | cw | ft8 | ft4 | tone | two_tone
 offset_hz = -1000000          # TX LO = freq_hz - offset_hz at arming (|offset| 10 kHz .. 4 MHz)
@@ -1308,6 +1308,14 @@ next to the config file (`plutosatd-tls-cert.pem`, `plutosatd-tls-key.pem`
 address or name is no longer in it. Browsers ask once to accept it.
 `tls = "on"` needs `tls_cert` and `tls_key`. The board's config should use
 `tls = "auto"` and `redirect_listen = "0.0.0.0:80"`.
+
+**Debian package.** The `plutosatd` package (built by the firmware
+repo's `boards/fishball/debian/build-debs.sh`) installs this file as a
+conffile: web UI on `0.0.0.0:443` with `tls = "auto"`, port 80
+redirecting, `web_root = "/usr/share/plutosat/web"`, a random admin
+password made at installation (printed once), and **transmit disabled**
+(`[tx] enabled = false`, `[nbtx] enabled = false`). The packaged
+default stays readable as `/usr/share/plutosatd/plutosatd.toml.default`.
 
 **Certificate download** (1.2): `GET /cert.pem` (`application/x-pem-file`)
 and `GET /cert.crt` (`application/x-x509-ca-cert`, what iOS installs as a
@@ -1984,6 +1992,17 @@ into the TX DMA. Everything about transmitting needs `admin`; reading the
 state, the plan and the status needs `user`. The receive slots run at the
 same time (their own core and thread): the front end can watch its own
 downlink on `rx0` while transmitting.
+
+**Disabled by the station.** `[tx] enabled = false` in the config file
+(only there: no API changes it; the Debian package `plutosatd` installs
+its config with transmit disabled, section 5) leaves the core alone:
+`tx_slots[0].available` and `tx.status.available` are false and `tx.arm`
+fails with `409` / code `unavailable` and a message naming the switch
+("tx0: DATV transmit is disabled on this station ([tx] enabled = false
+in the daemon's config file)"), distinct from a bitstream without the
+core ("... no dvbs2-tx core in this bitstream"). The admin enables it
+by editing the file and restarting the daemon. `[nbtx] enabled` does the
+same for narrowband transmit (section 8).
 
 ### 7.1 States
 
@@ -2734,6 +2753,13 @@ go and `arm_timeout_s` (120 s) armed switch off (reasons as 7.1). The
 whole signal (`rf_range_hz`) must lie in `band_min_hz` .. `band_max_hz`
 (checked by `PUT /api/nbtx/config` and at arming and going on air).
 
+`[nbtx] enabled = false` (config file only) disables narrowband transmit
+as `[tx] enabled` does DATV's (section 7): `available` false (`GET
+/api/nbtx`, `nbtx.status`, `/api/info` `nbtx`), and `nbtx.arm` fails with
+`409` / `unavailable`, "narrowband transmit is disabled on this station
+([nbtx] enabled = false in the daemon's config file)"; without the iqtx
+core the message says "... no iqtx core in this bitstream".
+
 **Mode changes** only while not on air (`409`, code `on_air`); the dial,
 levels, speeds, tones change live on air. The TX LO is set at arming
 (`freq_hz - offset_hz`) and stays: tuning on air moves the core's NCO
@@ -3203,3 +3229,9 @@ from start to start).
   Narrowband transmit's default `level_db` is now -6 dBFS (was -1): the
   AD9363's TX two-tone IMD3 is about -66 dBc there against -50 dBc at
   -1 dBFS (8.7). A config or a saved web setting with its own value keeps it.
+
+  Not a protocol change (the version stays 1.13): the `unavailable`
+  refusals of `tx.arm` and `nbtx.arm` now say whether the config file
+  disables transmit (`[tx] enabled = false`, `[nbtx] enabled = false`,
+  sections 7 and 8.1) or the bitstream lacks the core; the Debian package
+  `plutosatd` installs its config with both disabled.

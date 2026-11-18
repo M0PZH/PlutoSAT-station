@@ -139,7 +139,12 @@ impl NbTx {
     fn send(&self, c: Cmd) -> Result<(), TxError> {
         match self.tx.lock().unwrap().as_ref() {
             Some(tx) => tx.send(c).map_err(|_| gone()),
-            None => Err(TxError::new(409, "unavailable", "narrowband transmit is not available (no iqtx core, or nbtx.enabled = false)")),
+            None if !self.shared.cfg.lock().unwrap().enabled => Err(TxError::new(
+                409,
+                "unavailable",
+                "narrowband transmit is disabled on this station ([nbtx] enabled = false in the daemon's config file)",
+            )),
+            None => Err(TxError::new(409, "unavailable", "narrowband transmit is not available (no iqtx core in this bitstream)")),
         }
     }
 

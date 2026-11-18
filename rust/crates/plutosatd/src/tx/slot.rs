@@ -192,7 +192,12 @@ impl TxSlot {
     fn send(&self, c: Cmd) -> Result<(), TxError> {
         match self.tx.lock().unwrap().as_ref() {
             Some(tx) => tx.send(c).map_err(|_| gone()),
-            None => Err(TxError::new(409, "unavailable", format!("tx{} is not available (no dvbs2-tx core, or tx.enabled = false)", self.shared.slot))),
+            None if !self.shared.cfg.lock().unwrap().enabled => Err(TxError::new(
+                409,
+                "unavailable",
+                format!("tx{}: DATV transmit is disabled on this station ([tx] enabled = false in the daemon's config file)", self.shared.slot),
+            )),
+            None => Err(TxError::new(409, "unavailable", format!("tx{} is not available (no dvbs2-tx core in this bitstream)", self.shared.slot))),
         }
     }
 
