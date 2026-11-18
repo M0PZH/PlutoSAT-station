@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { upMessage, parseUpHeader, UP_KIND, UP_HEADER, toBase64, streamDecl, UpSeq, TxLink } from '../../src/tx/uplink.js';
 import {
   checkTxConfig, encoderSettings, h264Level, videoCodecStrings, videoEncoderConfig, audioEncoderConfig, RateController, StampClock,
-  armSummaryRows, reasonText, isAlarmReason, glassToAirMs, downlinkOfUplink, rxForTx, snapResolution, occupiedHz,
+  armSummaryRows, powerAt, powerText, keyframeText, reasonText, isAlarmReason, glassToAirMs, downlinkOfUplink, rxForTx, snapResolution, occupiedHz,
   rxPathIsLoopback, armSecondsLeft,
 } from '../../src/tx/plan.js';
 import { codeCells, codeLayout, readCode, codeLatency, LatencyStats, CODE_MOD } from '../../src/tx/clockcode.js';
@@ -340,4 +340,28 @@ test('TxLink: hello, requests answered by request_id, errors by id, heartbeats, 
   await assert.rejects(pending, (e) => e.code === 'disconnected');
   assert.equal(link.isOpen, false);
   assert.equal(states.at(-1), 'closed');
+});
+
+test('TX output: dBm only with a calibration, else relative to full scale (api.md 7.8)', () => {
+  const p = { atten_db: 30, level_dbfs: -3, rel_db: -33, calibrated: false, cal_dbm_0dbfs: null, dbm: null, note: null };
+  assert.deepEqual(powerAt(p, 30), { rel: -33, dbm: null });
+  assert.match(powerText(p), /^-33\.0 dB re full scale .*not calibrated/);
+  assert.doesNotMatch(powerText(p), /dBm/);
+  const c = { ...p, calibrated: true, cal_dbm_0dbfs: 8, note: 'SMA' };
+  assert.equal(powerAt(c, 10).dbm, -5);
+  assert.equal(powerText(c), '≈ -25.0 dBm (SMA)');
+  assert.equal(powerText(null), '—');
+  const rows = armSummaryRows({ freq_hz: 2405.5e6, sym_rate: 1e6, atten_db: 30, power: c });
+  assert.equal(rows.find((r) => r[0] === 'Output')[1], '≈ -25.0 dBm (SMA)');
+});
+
+test('key-frame budget line: mode, budget, measurement, the next transmission', () => {
+  const k = { mode: 'auto', source: 'default', frames: 14, ms: 511.3, delay_ms: 692.1, next: { source: 'measured', frames: 4.8, ms: 175.2 },
+    measured: { ratio: 4.01, fps: 25, samples: 4, key_frames: 9 } };
+  const t = keyframeText(k);
+  assert.match(t, /^auto · 511 ms \(14 frames, start value\) · delay 692 ms/);
+  assert.match(t, /key frames 4\.01× the others at 25 fps \(4 GOPs\)/);
+  assert.match(t, /next transmission 175 ms/);
+  assert.equal(keyframeText({ ...k, measured: { ratio: null, key_frames: 1 }, next: { ms: 511.3 } }).endsWith('measuring…'), true);
+  assert.equal(keyframeText(null), '—');
 });

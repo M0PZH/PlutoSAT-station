@@ -214,6 +214,10 @@ try {
   check('preview (tx0): video plays', await waitFor(a, () => (window.plutosat.state.txLatency?.preview?.count ?? 0) > 30, null, 15000));
   const s1 = await a.evaluate(() => ({ st: window.plutosat.state.txStatus, loc: window.plutosat.state.txLocal, lat: window.plutosat.state.txLatency }));
   check('on air: a key frame was requested (tx.keyframe)', s1.loc.enc.counters.keyRequests >= 1 && s1.loc.enc.counters.keyFrames >= 1, `${s1.loc.enc.counters.keyRequests} requests, ${s1.loc.enc.counters.keyFrames} key frames`);
+  check('on air: the key-frame buffer and the output in tx.status (1.9: auto, measuring the uplink; no dBm without a calibration)',
+    s1.st.keyframe?.mode === 'auto' && s1.st.keyframe?.ms > 0 && s1.st.keyframe?.measured?.key_frames >= 1
+      && s1.st.power?.level_dbfs < 0 && s1.st.power?.calibrated === false && s1.st.power?.dbm === null,
+    JSON.stringify({ keyframe: s1.st.keyframe, power: s1.st.power }));
   check('on air: nothing dropped', s1.st.uplink.video_dropped === 0 && s1.st.uplink.audio_dropped === 0 && s1.st.uplink.bad === 0 && s1.loc.sent.sendDrops === 0,
     `video ${s1.st.uplink.video_dropped} audio ${s1.st.uplink.audio_dropped} bad ${s1.st.uplink.bad}`);
   check('on air: video near the target', s1.st.rates.video_bps > 0.5 * s1.st.rates.target_video_bps && s1.st.rates.video_bps < 1.2 * s1.st.rates.target_video_bps,

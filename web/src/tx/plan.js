@@ -296,10 +296,42 @@ export function armSummaryRows(summary, limits = {}) {
     ['Symbol rate', formatSymRate(s.sym_rate)],
     ['MODCOD', `${modcodLabel(s.modcod) ?? '—'}${s.pilots ? ', pilots' : ''}, roll-off ${s.rolloff ?? '—'}`],
     ['Attenuation', `${s.atten_db ?? '—'} dB${s.atten_db != null && s.atten_db < 10 ? ' (near full power)' : ''}`, s.atten_db != null && s.atten_db < 10 ? 'warn' : ''],
+    ...(s.power ? [['Output', powerText(s.power)]] : []),
     ['Callsign', s.callsign ?? '—'],
     ['Signal', s.carrier_only ? 'Unmodulated carrier (test tone)' : 'DVB-S2 with this browser\'s video and sound'],
     ['Limits', `on air at most ${s.timeout_s ?? '—'} s; off ${s.heartbeat_s ?? '—'} s after the last heartbeat`],
   ];
+}
+
+/**
+ * The output at an attenuation from a power object (api.md 7.8: the core's
+ * digital level, the calibration if there is one): rel = dB relative to a
+ * 0 dBFS signal at 0 dB attenuation; dbm only when calibrated.
+ */
+export function powerAt(p, attenDb) {
+  if (!p || p.level_dbfs == null || !Number.isFinite(attenDb)) return { rel: null, dbm: null };
+  const rel = p.level_dbfs - attenDb;
+  return { rel, dbm: p.cal_dbm_0dbfs != null ? p.cal_dbm_0dbfs + rel : null };
+}
+
+/** "≈ -21.0 dBm (note)" when calibrated, else "-33.0 dB re full scale (not calibrated)". */
+export function powerText(p, attenDb = p?.atten_db) {
+  const { rel, dbm } = powerAt(p, attenDb);
+  if (rel == null) return '—';
+  if (dbm != null) return `≈ ${dbm.toFixed(1)} dBm${p.note ? ` (${p.note})` : ''}`;
+  return `${rel.toFixed(1)} dB re full scale (signal ${p.level_dbfs.toFixed(1)} dBFS − ${attenDb} dB; not calibrated)`;
+}
+
+/** tx.status.keyframe (api.md 7.4) as a line. */
+export function keyframeText(k) {
+  if (!k || k.ms == null) return '—';
+  const src = { default: 'start value', measured: 'measured', manual: 'manual' }[k.source] ?? k.source;
+  let t = `${k.mode} · ${Math.round(k.ms)} ms (${k.frames} frames, ${src}) · delay ${Math.round(k.delay_ms ?? 0)} ms`;
+  const m = k.measured;
+  if (m?.ratio != null) t += ` · key frames ${m.ratio}× the others at ${m.fps} fps (${m.samples} GOPs)`;
+  else if (m?.key_frames) t += ' · measuring…';
+  if (k.next?.ms != null && Math.abs(k.next.ms - k.ms) >= 1) t += ` · next transmission ${Math.round(k.next.ms)} ms`;
+  return t;
 }
 
 /** Planned rates as a short line: "video 338.9 kbit/s + audio 24 kbit/s of 440.8 kbit/s". */

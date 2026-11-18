@@ -351,8 +351,11 @@ export class TxController {
   // ---------------------------------------------------------------- media out
 
   _chunk(c) {
-    if (!(this.state.txMine && this.txState === 'on_air' && this.link?.isOpen)) return;
     const kind = c.kind === 'video' ? UP_KIND.VIDEO : UP_KIND.AUDIO;
+    // video goes up while armed too: the station measures the encoder's key
+    // frames (auto key-frame buffer, api.md 7.4) before the first transmission
+    const live = this.txState === 'on_air' || (this.txState === 'armed' && kind === UP_KIND.VIDEO);
+    if (!(this.state.txMine && live && this.link?.isOpen)) return;
     if (kind === UP_KIND.VIDEO) {
       // a full socket buffer (the uplink is slower than the stream): drop video, not sound, and wait for a key frame
       const cap = this.state.txPlan?.ts_capacity_bps ?? 1e6;
