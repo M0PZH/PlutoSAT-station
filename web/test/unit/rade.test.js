@@ -7,6 +7,9 @@ import { radeStatusText } from '../../src/nb/rade.js';
 const crateJs = resolve(import.meta.dirname, '../../../rust/crates/plutosat-rade/js');
 const wasmPath = resolve(crateJs, 'plutosat_rade.wasm');
 const noWasm = !existsSync(wasmPath) && 'no plutosat_rade.wasm (npm run wasm:rade)';
+// the end-to-end case also reads a reference recording from the fetched RADE sources
+const speechWav = resolve(crateJs, '../third_party/rade_c/wav/peter.wav');
+const noSpeech = noWasm || (!existsSync(speechWav) && 'no RADE sources (npm run wasm:rade fetches them)');
 const settle = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
 /** plutosat-rade's rade-worker.js, run in this thread behind a Worker-like object. */
@@ -56,12 +59,12 @@ test('NbRade without a module: an error state, the receiver\'s sound not muted',
   assert.equal(w.terminated, true);
 });
 
-test('RADE receive path: RADE TX (wasm) -> 12 kHz int16 kind-5 blocks -> NbRade -> worker -> decoded speech', { skip: noWasm }, async () => {
+test('RADE receive path: RADE TX (wasm) -> 12 kHz int16 kind-5 blocks -> NbRade -> worker -> decoded speech', { skip: noSpeech }, async () => {
   const bytes = readFileSync(wasmPath);
   const { loadRade, readWav, featureLoss } = await import(resolve(crateJs, 'rade.js'));
   const { NbRade } = await import('../../src/nb/rade.js');
   const mod = await loadRade(bytes);
-  const { samples: speech } = readWav(readFileSync(resolve(crateJs, '../third_party/rade_c/wav/peter.wav')));
+  const { samples: speech } = readWav(readFileSync(speechWav));
 
   // the transmitted over at 12 kHz (as the narrowband receiver hands it out), 0.5 s of silence either side
   const tx = mod.tx({ speechRate: 16000, modemRate: 12000 });
