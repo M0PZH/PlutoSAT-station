@@ -27,6 +27,13 @@ pub trait Radio: Send + Sync {
     fn tx_atten(&self, _db: f64) -> Result<(), String> {
         Ok(())
     }
+    /// At start: TX1 to the idle attenuation `db` unless a PL transmitter
+    /// is enabled (another process on air). After a reboot the driver
+    /// leaves TX1 at 10 dB, so the LO leaks out until the first transmit
+    /// would set it. Returns the attenuation found when it was changed.
+    fn tx_idle_at_start(&self, db: f64) -> Result<Option<f64>, String> {
+        self.tx_atten(db).map(|_| None)
+    }
     /// The transmit side as the device reports it (TX LO, attenuation).
     fn tx_state(&self) -> Value {
         Value::Null
@@ -69,6 +76,19 @@ fn tx2_off(ad: &Ad9361) -> Result<(), String> {
     ad.set_tx_attenuation(1, TX_ATTEN_MAX_DB).map_err(|e| format!("TX2 attenuation: {e}"))
 }
 
+/// Whether a PL transmitter (the DVB-S2 TX core or the IQ TX core) is
+/// enabled now (CTRL bit 0, read without taking the device): another
+/// process transmits.
+pub fn pl_transmitting(root: &plutosat_hw::SysRoot) -> bool {
+    plutosat_regs::ALL.iter().filter(|c| c.uio == "dvbs2-tx" || c.uio == "iqtx").any(|c| {
+        let Some(ctrl) = c.reg("CTRL") else { return false };
+        let Ok(uio) = plutosat_hw::Uio::open_in(root, c.uio, plutosat_hw::LockMode::None) else { return false };
+        let Ok(regs) = uio.map(0) else { return false };
+        use plutosat_hw::RegIo;
+        regs.read32(c.id_offset) == c.id_value && regs.read32(ctrl.offset) & 1 != 0
+    })
+}
+
 fn gain_mode(s: &str) -> GainMode {
     match s {
         "manual" => GainMode::Manual,
@@ -81,6 +101,14 @@ fn gain_mode(s: &str) -> GainMode {
 /// The board's AD9363 (`manage = false`: never touched).
 pub struct BoardRadio {
     pub manage: bool,
+    /// Where sysfs / debugfs are (tests: a fake tree).
+    pub root: plutosat_hw::SysRoot,
+}
+
+impl BoardRadio {
+    pub fn new(manage: bool) -> BoardRadio {
+        BoardRadio { manage, root: plutosat_hw::SysRoot::default() }
+    }
 }
 
 impl Radio for BoardRadio {
@@ -88,7 +116,7 @@ impl Radio for BoardRadio {
         if !self.manage {
             return Ok(());
         }
-        let ad = Ad9361::open().map_err(|e| e.to_string())?;
+        let ad = Ad9361::open_in(&self.root).map_err(|e| e.to_string())?;
         if ad.tx_sample_rate().ok().is_none_or(|f| (f - rf.fs).abs() > 0.5) {
             ad.set_tx_sample_rate(rf.fs).map_err(|e| format!("out_voltage_sampling_frequency: {e}"))?;
         }
@@ -107,14 +135,31 @@ impl Radio for BoardRadio {
         if !self.manage {
             return Ok(());
         }
-        let ad = Ad9361::open().map_err(|e| e.to_string())?;
+        let ad = Ad9361::open_in(&self.root).map_err(|e| e.to_string())?;
         ad.set_tx_attenuation(0, db).map_err(|e| format!("TX attenuation: {e}"))?;
         let _ = tx2_off(&ad);
         Ok(())
     }
 
+    fn tx_idle_at_start(&self, db: f64) -> Result<Option<f64>, String> {
+        if !self.manage {
+            return Ok(None);
+        }
+        let ad = Ad9361::open_in(&self.root).map_err(|e| e.to_string())?;
+        let now = ad.tx_attenuation(0).map_err(|e| format!("TX attenuation: {e}"))?;
+        if now >= db - 0.1 {
+            return Ok(None);
+        }
+        if pl_transmitting(&self.root) {
+            return Err(format!("a PL transmitter is enabled (another process): TX attenuation left at {now} dB"));
+        }
+        ad.set_tx_attenuation(0, db).map_err(|e| format!("TX attenuation: {e}"))?;
+        let _ = tx2_off(&ad);
+        Ok(Some(now))
+    }
+
     fn tx_state(&self) -> Value {
-        let ad = Ad9361::open().ok();
+        let ad = Ad9361::open_in(&self.root).ok();
         json!({
             "tx_lo_hz": ad.as_ref().and_then(|a| a.tx_lo().ok()),
             "atten_db": ad.as_ref().and_then(|a| a.tx_attenuation(0).ok()),
@@ -125,14 +170,14 @@ impl Radio for BoardRadio {
     }
 
     fn loopback(&self) -> Option<u32> {
-        Ad9361::open().ok()?.bist_loopback().ok()
+        Ad9361::open_in(&self.root).ok()?.bist_loopback().ok()
     }
 
     fn apply(&self, new: &RadioCfg, old: Option<&RadioCfg>) -> Result<(), String> {
         if !new.manage {
             return Ok(());
         }
-        let ad = Ad9361::open().map_err(|e| e.to_string())?;
+        let ad = Ad9361::open_in(&self.root).map_err(|e| e.to_string())?;
         fn e(what: &'static str) -> impl Fn(plutosat_hw::Error) -> String {
             move |err| format!("{what}: {err}")
         }
@@ -166,7 +211,7 @@ impl Radio for BoardRadio {
     }
 
     fn state(&self, cfg: &RadioCfg) -> Value {
-        let ad = Ad9361::open().ok();
+        let ad = Ad9361::open_in(&self.root).ok();
         let rd = |f: &dyn Fn(&Ad9361) -> plutosat_hw::Result<f64>| ad.as_ref().and_then(|a| f(a).ok());
         json!({
             "rx_lo_hz": rd(&|a| a.rx_lo()).unwrap_or(cfg.rx_lo_hz),
@@ -259,6 +304,31 @@ mod tests {
         assert_eq!(r.tx_state()["loopback"], "digital");
         *r.loopback.lock().unwrap() = Some(0);
         assert_eq!(r.state(&RadioCfg::default())["loopback"], "off");
+    }
+
+    #[test]
+    fn idle_tx_attenuation_at_start() {
+        let d = std::env::temp_dir().join(format!("plutosatd-radio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = plutosat_hw::SysRoot { sys: d.join("sys"), dev: d.join("dev"), debugfs: d.join("debug") };
+        let phy = root.sys.join("bus/iio/devices/iio:device0");
+        std::fs::create_dir_all(&phy).unwrap();
+        let w = |f: &str, v: &str| std::fs::write(phy.join(f), v).unwrap();
+        let att = |ch: u32| std::fs::read_to_string(phy.join(format!("out_voltage{ch}_hardwaregain"))).unwrap();
+        w("name", "ad9361-phy\n");
+        // the driver's default after a reboot
+        w("out_voltage0_hardwaregain", "-10.000000 dB\n");
+        w("out_voltage1_hardwaregain", "-10.000000 dB\n");
+        let r = BoardRadio { manage: false, root: root.clone() };
+        assert_eq!(r.tx_idle_at_start(TX_ATTEN_MAX_DB), Ok(None), "unmanaged: untouched");
+        assert_eq!(att(0), "-10.000000 dB\n");
+        let r = BoardRadio { manage: true, root: root.clone() };
+        assert_eq!(r.tx_idle_at_start(TX_ATTEN_MAX_DB), Ok(Some(10.0)));
+        assert_eq!((att(0).as_str(), att(1).as_str()), ("-89.75", "-89.75"));
+        assert_eq!(r.tx_idle_at_start(TX_ATTEN_MAX_DB), Ok(None), "already idle");
+        // no PL transmitter in the fake tree
+        assert!(!pl_transmitting(&root));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

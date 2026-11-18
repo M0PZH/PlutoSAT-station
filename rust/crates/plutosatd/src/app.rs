@@ -130,7 +130,7 @@ impl Hardware {
             rx,
             rx_version,
             spectrum,
-            radio: Arc::new(BoardRadio { manage: cfg.radio.manage }),
+            radio: Arc::new(BoardRadio::new(cfg.radio.manage)),
             fake: None,
             nbiq,
             fake_nbiq: None,
@@ -426,6 +426,14 @@ impl App {
         let hub = Arc::new(Hub::new(Limits::from(&cfg.ws)));
         if let Err(e) = hw.radio.apply(&cfg.radio, None) {
             tracing::error!("AD9363 set-up: {e}");
+        }
+        // nothing of ours transmits yet: TX1 to the idle attenuation (the
+        // driver's default after a reboot is 10 dB)
+        let idle = cfg.tx.idle_atten_db.max(cfg.nbtx.idle_atten_db);
+        match hw.radio.tx_idle_at_start(idle) {
+            Ok(Some(was)) => tracing::info!("AD9363 TX attenuation {was} -> {idle} dB (idle)"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("AD9363 idle TX attenuation: {e}"),
         }
         let mut rx = hw.rx.into_iter();
         let slots: Vec<Slot> = (0..SLOTS)
