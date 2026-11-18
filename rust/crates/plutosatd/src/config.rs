@@ -508,7 +508,9 @@ pub struct NbCfg {
     /// Frame rate of a user's zoom (4096 points of the 48 kHz channel,
     /// computed on the ARM; above 11.7 the frames overlap).
     pub zoom_fps: f64,
-    /// User channels (1..4; the rest is left for background decoders).
+    /// nbiq channels given out to the users' sessions and the background
+    /// tasks (FT8, recorder, beacon lock), 1..7: the first of channels
+    /// 0..3, 5..7 (an nbiq 2.0 core has 0..3 only).
     pub user_channels: usize,
     /// Audio per message, ms (20..40 recommended).
     pub audio_block_ms: f64,
@@ -535,7 +537,7 @@ impl Default for NbCfg {
             fps: 30.0,
             fft_len: 4096,
             zoom_fps: 11.7,
-            user_channels: 4,
+            user_channels: 7,
             audio_block_ms: 30.0,
             audio_max_ms: 200.0,
             meter_hz: 10.0,
@@ -579,8 +581,8 @@ impl NbCfg {
             return Err(format!("zoom_fps {} outside 0.5..23.5", self.zoom_fps));
         }
         check_fft_len(self.fft_len)?;
-        if !(1..=4).contains(&self.user_channels) {
-            return Err(format!("user_channels {} outside 1..4", self.user_channels));
+        if !(1..=crate::nb::hw::USER_CHANNELS).contains(&self.user_channels) {
+            return Err(format!("user_channels {} outside 1..{}", self.user_channels, crate::nb::hw::USER_CHANNELS));
         }
         if !(10.0..=100.0).contains(&self.audio_block_ms) {
             return Err(format!("audio_block_ms {} outside 10..100", self.audio_block_ms));
@@ -1263,6 +1265,9 @@ pub struct HwCfg {
     pub sim_rx_core: String,
     /// sim: the TX core's version, "1.2" (8PSK and short frames) or "1.1".
     pub sim_tx_core: String,
+    /// sim: the nbiq core's version, "2.1" (eight channels) or "2.0" (five
+    /// channels, the ring address rule RING_BASE | offset).
+    pub sim_nbiq_core: String,
     /// sim: the FFT core's version, "1.1" (512..4096 points) or "1.0"
     /// (4096 only).
     pub sim_fft: String,
@@ -1313,6 +1318,7 @@ impl Default for HwCfg {
             sim2_esn0_db: 7.0,
             sim_rx_core: "2.1".into(),
             sim_tx_core: "1.2".into(),
+            sim_nbiq_core: "2.1".into(),
             sim_fft: "1.1".into(),
             sim_nbtx_loss_db: 30.0,
             sim_lnb_offset_hz: 0.0,

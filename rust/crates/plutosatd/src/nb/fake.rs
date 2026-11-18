@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Physical address the fake ring buffer pretends to be at.
-pub const RING_PHYS: u64 = 0x3E80_0000;
+/// Physical address the fake ring buffer pretends to be at (the board's:
+/// 1 MB aligned, not 2 MB, so a 2.0 core's address rule matters).
+pub const RING_PHYS: u64 = 0x3EB0_0000;
 pub const RING_BYTES: usize = 4 << 20;
 
 /// Plain memory with bulk access.
@@ -71,6 +72,9 @@ struct State {
     fill_overview: bool,
     /// The simulated LNB's drift.
     lnb: Option<Arc<crate::beacon::sim::SimLnb>>,
+    /// A 2.0 core: the ring address is RING_BASE | (WPTR & RING_MASK)
+    /// (2.1: RING_BASE + (WPTR & RING_MASK)).
+    or_rule: bool,
 }
 
 impl State {
@@ -173,6 +177,7 @@ impl FakeNbiq {
             last: now,
             fill_overview: false,
             lnb: None,
+            or_rule: false,
         }));
         let st = state.clone();
         let regs = Arc::new(MockRegs::with_hook(reg::CORE.size, move |w, op| {
@@ -188,7 +193,7 @@ impl FakeNbiq {
         }));
         regs.poke(reg::CORE.id_offset, reg::CORE.id_value);
         regs.poke(reg::CORE.version_offset, reg::CORE.version_value);
-        regs.poke(reg::INFO.offset, 0x0080_7F05);
+        regs.poke(reg::INFO.offset, 0x0080_7F00 | reg::ch::COUNT as u32);
         FakeNbiq { state, regs, ring: Arc::new(RingMem::new(RING_BYTES)), busy: Arc::new(AtomicBool::new(false)), tx_loop: crate::nbtx::fake::TxLoop::new(now) }
     }
 
@@ -199,6 +204,14 @@ impl FakeNbiq {
         }
         self.state.lock().unwrap().last = Instant::now();
         PlNbiq::new(Quiet::new(self.regs.clone()), self.ring.clone(), RING_PHYS, Waiter::Fake(self.clone()))
+    }
+
+    /// Emulate another core version: VERSION, INFO.CHANNELS and, below
+    /// 2.1, the 2.0 ring address rule (RING_BASE | offset).
+    pub fn set_core(&self, version: u32, channels: usize) {
+        self.regs.poke(reg::CORE.version_offset, version);
+        self.regs.poke(reg::INFO.offset, 0x0080_7F00 | channels as u32);
+        self.state.lock().unwrap().or_rule = version < super::hw::VERSION_2_1;
     }
 
     /// The AD9363 LO moved (the band stays where it is).
@@ -264,6 +277,7 @@ impl FakeNbiq {
         let dt = (now - s.last).as_secs_f64().min(0.5);
         s.last = now;
         let fill4 = s.fill_overview;
+        let or_rule = s.or_rule;
         let (lo, fs) = (s.lo, s.fs);
         let mut buf: Vec<i16> = Vec::new();
         let mut ring = self.ring.words.lock().unwrap();
@@ -279,15 +293,20 @@ impl FakeNbiq {
             let fout = fs / (2.0 * ch.r.max(2) as f64);
             let centre = lo + ch.finc as i32 as f64 / 4294967296.0 * fs;
             self.tx_loop.add(centre, fout, t_first, &mut buf);
-            let base = (ch.base as u64).saturating_sub(RING_PHYS) as usize / 4;
-            let words = (ch.mask as usize + 1) / 4;
-            if base + words > ring.len() {
+            // the byte address of the core's write (2.1: base + offset; 2.0:
+            // base | offset), as a word index into the buffer
+            let (base, mask, len) = (ch.base as u64, ch.mask as u64, ring.len());
+            let at = |wp: u32| -> Option<usize> {
+                let off = wp as u64 & mask;
+                let a = if or_rule { base | off } else { base + off };
+                a.checked_sub(RING_PHYS).map(|a| a as usize / 4).filter(|&i| i < len)
+            };
+            if at(0).is_none() || at(ch.mask & !3).is_none() {
                 continue;
             }
             for s in buf.chunks_exact(2) {
                 let w = (s[0] as u16 as u32) | (s[1] as u16 as u32) << 16;
-                let k = (ch.wptr as usize / 4) % words;
-                ring[base + k] = w;
+                ring[at(ch.wptr).unwrap()] = w;
                 ch.wptr = ch.wptr.wrapping_add(4);
             }
         }

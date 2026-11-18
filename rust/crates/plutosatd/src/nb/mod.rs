@@ -16,8 +16,11 @@
 //!
 //! | channel | rate | use |
 //! |---|---|---|
-//! | 0..3 | 48 kS/s (R 125) | user sessions ([`alloc`]), one each |
+//! | 0..3, 5..7 | 48 kS/s (R 125) | user sessions and background tasks ([`alloc`]), one each |
 //! | 4 | 600 kS/s (R 10) | overview, PL FFT source `nbiq` / NB_CH 4 |
+//!
+//! An nbiq 2.0 core (five channels) has user channels 0..3 only; the plan
+//! ([`hw::Plan`]) and the allocator follow the core when it is opened.
 //!
 //! Beacon lock ([`crate::beacon`]): a background channel of its own on a
 //! beacon; the correction it measures (`c`, Hz) moves every channel: a
@@ -48,7 +51,7 @@ use alloc::{Allocator, Owner};
 use axum::body::Bytes;
 use axum::extract::ws::Message;
 use dsp::{ChannelDsp, Out};
-use hw::{NbFactory, NbiqHw, Plan, OVERVIEW_CH, OVERVIEW_RATE, USER_RATE};
+use hw::{user_channels, NbFactory, NbiqHw, Plan, CHANNELS, OVERVIEW_CH, OVERVIEW_RATE, USER_RATE};
 use plutosat_dsp::nbiq::finc_for;
 use serde_json::{json, Value};
 use session::SessionCfg;
@@ -57,9 +60,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Group delay of the 48 k channel filter in output samples (254 taps at
-/// 96 kS/s): where a FINC change shows up after the write pointer.
-const FIR_DELAY: u64 = 63;
 /// Audio sample rate.
 pub const AUDIO_RATE: u32 = 12000;
 /// Zoom transform length (11.7 Hz bins at 48 kS/s).
@@ -101,6 +101,8 @@ pub struct NbShared {
     pub fs: f64,
     pub cfg: Mutex<NbCfg>,
     pub radio: Mutex<RadioCfg>,
+    /// The plan for an nbiq 2.1 core (None: the ADC rate gives none); the
+    /// thread uses the one of the core it opened.
     pub plan: Option<Plan>,
     pub alloc: Mutex<Allocator>,
     /// Session objects (JSON), kept by the thread.
@@ -183,14 +185,18 @@ impl NbShared {
     /// Channel table for `GET /api/nb`.
     pub fn channels_json(&self) -> Value {
         let a = self.alloc.lock().unwrap();
-        let mut v: Vec<Value> = (0..a.channels())
+        let mut chans = a.list();
+        chans.push(OVERVIEW_CH);
+        chans.sort_unstable();
+        let v: Vec<Value> = chans
+            .into_iter()
             .map(|c| match a.owner(c) {
+                _ if c == OVERVIEW_CH => json!({"channel": c, "state": if self.overview_on.load(Ordering::SeqCst) { "overview" } else { "off" }}),
                 None => json!({"channel": c, "state": "free", "owner": null}),
                 Some(Owner::Session { id }) => json!({"channel": c, "state": "session", "owner": a.owner(c), "session": id}),
                 Some(o) => json!({"channel": c, "state": "reserved", "owner": o}),
             })
             .collect();
-        v.push(json!({"channel": OVERVIEW_CH, "state": if self.overview_on.load(Ordering::SeqCst) { "overview" } else { "off" }}));
         Value::Array(v)
     }
 
@@ -253,7 +259,7 @@ impl Nb {
     /// The manager with the beacon lock's shared state.
     pub fn with_beacon(cfg: NbCfg, radio: RadioCfg, hub: Arc<Hub>, factory: Option<NbFactory>, beacon: Arc<crate::beacon::Shared>) -> Nb {
         let fs = radio.adc_rate_hz;
-        let plan = match Plan::new(fs) {
+        let plan = match Plan::new(fs, CHANNELS) {
             Ok(p) => Some(p),
             Err(e) => {
                 tracing::error!("nbiq: {e}");
@@ -264,7 +270,7 @@ impl Nb {
         let shared = Arc::new(NbShared {
             available,
             fs,
-            alloc: Mutex::new(Allocator::new(cfg.user_channels)),
+            alloc: Mutex::new(Allocator::new(user_channels(CHANNELS).into_iter().take(cfg.user_channels))),
             cfg: Mutex::new(cfg),
             radio: Mutex::new(radio),
             plan,
@@ -426,6 +432,8 @@ struct Engine {
     hub: Arc<Hub>,
     factory: NbFactory,
     hw: Option<Box<dyn NbiqHw>>,
+    /// The plan of the core (the 2.1 plan until a core is opened).
+    plan: Plan,
     sess: Vec<Sess>,
     idle_since: Option<Instant>,
     retry_at: Instant,
@@ -468,6 +476,7 @@ impl Engine {
         let now = Instant::now();
         let bcfg = sh.beacon.cfg.lock().unwrap().clone();
         let lnb = sh.radio.lock().unwrap().lnb_lo_hz;
+        let plan = sh.plan.clone().expect("nbiq: the engine runs with a plan");
         Engine {
             trk: crate::beacon::Tracker::new(bcfg, lnb, now),
             bch: None,
@@ -479,6 +488,7 @@ impl Engine {
             hub,
             factory,
             hw: None,
+            plan,
             sess: Vec::new(),
             idle_since: None,
             retry_at: now,
@@ -534,10 +544,26 @@ impl Engine {
         }
         match (self.factory)() {
             Ok(h) => {
+                let nch = h.channels();
+                if nch != self.plan.nch {
+                    match Plan::new(self.fs(), nch) {
+                        Ok(p) => self.plan = p,
+                        Err(e) => {
+                            self.retry_at = Instant::now() + Duration::from_secs(3);
+                            self.set_error(Some(e.clone()));
+                            return Err(NbError::new(409, "busy", e));
+                        }
+                    }
+                }
+                let n = self.cfg().user_channels;
+                let lost = self.sh.alloc.lock().unwrap().set_channels(user_channels(nch).into_iter().take(n));
+                if !lost.is_empty() {
+                    tracing::warn!("nbiq: {} owners lost their channel (the core has {nch} channels)", lost.len());
+                }
                 self.hw = Some(h);
                 self.sh.running.store(true, Ordering::SeqCst);
                 self.set_error(None);
-                tracing::info!("nbiq: core opened");
+                tracing::info!("nbiq: core opened ({nch} channels, {} FIR taps each, load {:.3})", 2 * self.plan.npairs, self.plan.load);
                 self.program_overview();
                 Ok(())
             }
@@ -564,7 +590,7 @@ impl Engine {
         let ok = cfg.check_centre(&radio);
         let (finc, ov) = self.place(cfg.centre_hz + self.corr);
         self.ov_centre = ov;
-        let Some(plan) = self.sh.plan.clone() else { return };
+        let plan = &self.plan;
         let Some(hw) = self.hw.as_mut() else { return };
         match ok {
             Ok(()) => {
@@ -659,11 +685,9 @@ impl Engine {
     fn open_as(&mut self, bg: Option<Owner>, client: u64, cfg: SessionCfg) -> Result<(Value, u32), NbError> {
         let id = self.sh.next_id.fetch_add(1, Ordering::Relaxed);
         let owner = bg.clone().unwrap_or(Owner::Session { id });
+        // the core first: it decides which channels there are
+        self.open_hw()?;
         let ch = self.sh.alloc.lock().unwrap().allocate(owner.clone()).map_err(|e| NbError::new(409, "no_free_channel", e.to_string()))?;
-        if let Err(e) = self.open_hw() {
-            self.sh.alloc.lock().unwrap().release(&owner);
-            return Err(e);
-        }
         let nc = self.cfg();
         let (finc, centre) = self.place(cfg.rf_centre() + self.corr);
         let block = block_samples(&nc);
@@ -675,7 +699,7 @@ impl Engine {
                 return Err(NbError::bad(e));
             }
         };
-        let plan = self.sh.plan.clone().unwrap();
+        let plan = &self.plan;
         self.hw.as_mut().unwrap().program(ch, plan.design(ch), nc.src(), finc);
         let s = Sess {
             id,
@@ -741,7 +765,7 @@ impl Engine {
             let ch = self.sess[k].ch;
             let wp = self.hw.as_mut().map(|h| h.set_finc(ch, finc)).unwrap_or(0);
             let s = &mut self.sess[k];
-            let at = s.dsp.pos() + (wp.wrapping_sub(s.rp) / 4) as u64 + FIR_DELAY;
+            let at = s.dsp.pos() + (wp.wrapping_sub(s.rp) / 4) as u64 + self.plan.fir_delay();
             s.finc = finc;
             s.centre = centre;
             s.recentres += 1;
@@ -785,7 +809,7 @@ impl Engine {
         }
         let cfg = self.cfg();
         self.program_overview();
-        let plan = self.sh.plan.clone().unwrap();
+        let plan = self.plan.clone();
         for k in 0..self.sess.len() {
             let (ch, finc) = (self.sess[k].ch, self.sess[k].finc);
             if let Some(h) = self.hw.as_mut() {
@@ -826,7 +850,7 @@ impl Engine {
             let ch = self.sess[k].ch;
             let wp = self.hw.as_mut().map(|h| h.set_finc(ch, finc)).unwrap_or(0);
             let s = &mut self.sess[k];
-            let at = s.dsp.pos() + (wp.wrapping_sub(s.rp) / 4) as u64 + FIR_DELAY;
+            let at = s.dsp.pos() + (wp.wrapping_sub(s.rp) / 4) as u64 + self.plan.fir_delay();
             s.finc = finc;
             s.centre = centre;
             s.dsp.set_tune_at(at, s.cfg.freq_hz + self.corr - centre);
@@ -1146,7 +1170,7 @@ impl Engine {
                         return;
                     }
                 };
-                let plan = self.sh.plan.clone().unwrap();
+                let plan = &self.plan;
                 let src = self.cfg().src();
                 if let Some(h) = self.hw.as_mut() {
                     h.program(ch, plan.design(ch), src, finc);
@@ -1245,7 +1269,7 @@ impl Engine {
         self.cpu_last = cpu;
         let mut drops = Vec::new();
         if let Some(h) = self.hw.as_mut() {
-            for c in 0..=OVERVIEW_CH {
+            for c in 0..h.channels() {
                 drops.push(h.drops(c));
             }
         }
@@ -1259,13 +1283,14 @@ impl Engine {
                        "background": s.bg.is_some(), "owner": s.bg})
             })
             .collect();
-        let plan_load = self.sh.plan.as_ref().map(|p| p.load).unwrap_or(0.0);
+        let plan_load = self.plan.load;
         *self.sh.stats.lock().unwrap() = json!({
             "cpu_pct": round(total, 2),
             "periods_per_s": round(self.periods as f64 / dt, 1),
             "sessions": sess,
             "core_drops": drops,
             "fir_load": round(plan_load, 3),
+            "fir_taps": 2 * self.plan.npairs,
         });
         self.periods = 0;
         // the session views carry tune / lost counters

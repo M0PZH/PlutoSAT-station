@@ -1318,7 +1318,7 @@ mod tests {
         use crate::nb::hw::{Plan, OVERVIEW_CH};
         let fake = FakeNbiq::new(Band::tone(739.76e6, -30.0), 744.5e6, 12e6);
         let hw = fake.open().unwrap();
-        let plan = Plan::new(12e6).unwrap();
+        let plan = Plan::new(12e6, crate::nb::hw::CHANNELS).unwrap();
         hw.program(OVERVIEW_CH, &plan.overview, 1, plutosat_dsp::nbiq::finc_for(739.75e6 - 744.5e6, 12e6));
         let mut s = SimFft::new(Some(fake.clone()));
         let fr = s.frame(&Job { input: Input::Nbiq(4), fs: 600e3, centre_hz: fake.centre(4), navg: 2, n: 4096 }).unwrap();

@@ -262,6 +262,76 @@ pub fn design(fs: f64, rate: f64, opt: &DesignOptions, lim: &NbiqLimits) -> Resu
     Ok(NbiqDesign { r, cshift, h: hq, oshift, fout, npairs: np })
 }
 
+/// The first core version with eight channels and the ring address
+/// RING_BASE + (WPTR & RING_MASK) (2.0: RING_BASE | ..., so each ring had
+/// to be aligned to its size).
+pub const VERSION_2_1: u32 = 0x0002_0100;
+
+/// Ring of a channel: offset in the ring buffer map, size (a power of two).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingLayout {
+    pub off: usize,
+    pub size: u32,
+}
+
+/// The channels' rings in the buffer map (`buf_size` bytes at physical
+/// address `phys`) of a 2.x core with `nch` channels (`version`: the
+/// core's VERSION).
+///
+/// 2.1 (as `nbiq.c`): Q = the largest power of two <= buffer / 16;
+/// channels 0..3 a ring of Q at c Q, channel 4 (put the widest channel
+/// there) one of 8 Q at 4 Q, channels 5..7 one of Q at (c + 7) Q; the
+/// last Q is spare. The 4 MB buffer: 256 KB rings, channel 4 2 MB.
+///
+/// 2.0: Q = the largest power of two <= buffer / 8, channels 0..3 Q at
+/// c Q, channel 4 up to 4 Q at 4 Q, each halved until its physical
+/// address is aligned to its size (the 2.0 address rule). The 4 MB buffer
+/// at 0x3EB00000: 512 KB rings, channel 4 1 MB at 0x3ED00000 (2 MB there
+/// was not aligned: its upper half overwrote the lower one).
+pub fn ring_layout(buf_size: usize, phys: u64, version: u32, nch: usize) -> Result<Vec<RingLayout>, String> {
+    let small = || format!("nbiq: ring buffer of {buf_size} bytes too small");
+    let mut q = 4096usize;
+    if version >= VERSION_2_1 {
+        if nch > 8 {
+            return Err(format!("nbiq: no ring layout for {nch} channels"));
+        }
+        while q * 32 <= buf_size {
+            q *= 2;
+        }
+        if q * 16 > buf_size {
+            return Err(small());
+        }
+        return Ok((0..nch)
+            .map(|c| match c {
+                0..=3 => RingLayout { off: c * q, size: q as u32 },
+                4 => RingLayout { off: 4 * q, size: 8 * q as u32 },
+                _ => RingLayout { off: (c + 7) * q, size: q as u32 },
+            })
+            .collect());
+    }
+    if nch > 5 {
+        return Err(format!("nbiq: no 2.0 ring layout for {nch} channels"));
+    }
+    while q * 16 <= buf_size {
+        q *= 2;
+    }
+    if q * 8 > buf_size {
+        return Err(small());
+    }
+    (0..nch)
+        .map(|c| {
+            let (off, mut size) = if c < 4 { (c * q, q) } else { (4 * q, 4 * q) };
+            while (phys + off as u64) % size as u64 != 0 && size > 4096 {
+                size /= 2;
+            }
+            if (phys + off as u64) % size as u64 != 0 {
+                return Err(format!("nbiq: ring of channel {c} at {:#x} not aligned", phys + off as u64));
+            }
+            Ok(RingLayout { off, size: size as u32 })
+        })
+        .collect()
+}
+
 /// NCO step for a channel `foff` Hz from the LO (`finc_for()`).
 pub fn finc_for(foff: f64, fs: f64) -> u32 {
     ((foff / fs * 4294967296.0).round_ties_even() as i64) as u32
@@ -312,5 +382,25 @@ mod tests {
         assert_eq!(allocate(&[48e3; 8], &lim), Ok(127));
         assert!(allocate(&[], &lim).is_err());
         assert!(allocate(&[6e6; 16], &lim).is_err());
+    }
+
+    #[test]
+    fn layouts() {
+        let phys = 0x3EB0_0000u64;
+        // 2.1: 256 KB rings, channel 4's 2 MB at +1 MB, 5..7 after it
+        let l = ring_layout(4 << 20, phys, VERSION_2_1, 8).unwrap();
+        assert_eq!(l[1], RingLayout { off: 256 << 10, size: 256 << 10 });
+        assert_eq!(l[4], RingLayout { off: 1 << 20, size: 2 << 20 });
+        assert_eq!(l[5], RingLayout { off: 3 << 20, size: 256 << 10 });
+        assert_eq!(l[7].off + l[7].size as usize, (4 << 20) - (256 << 10));
+        // 2.0: 512 KB rings; channel 4 at 0x3ED00000 gets 1 MB (aligned)
+        let l = ring_layout(4 << 20, phys, 0x0002_0000, 5).unwrap();
+        assert_eq!(l[3], RingLayout { off: 3 * (512 << 10), size: 512 << 10 });
+        assert_eq!(l[4], RingLayout { off: 2 << 20, size: 1 << 20 });
+        assert!(l.iter().all(|r| (phys + r.off as u64) % r.size as u64 == 0));
+        // a buffer aligned to 2 MB keeps the 2 MB ring
+        assert_eq!(ring_layout(4 << 20, 0x3E80_0000, 0x0002_0000, 5).unwrap()[4].size, 2 << 20);
+        assert!(ring_layout(32 << 10, phys, VERSION_2_1, 8).is_err());
+        assert!(ring_layout(4 << 20, phys, 0x0002_0000, 8).is_err());
     }
 }

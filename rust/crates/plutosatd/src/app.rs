@@ -204,6 +204,11 @@ impl Hardware {
             band.signals.extend(sim_rade_signal(h, cfg.radio.lnb_lo_hz)?);
         }
         let nb = FakeNbiq::new(band, cfg.radio.rx_lo_hz, cfg.radio.adc_rate_hz);
+        match h.sim_nbiq_core.as_str() {
+            "2.1" => {}
+            "2.0" => nb.set_core(0x0002_0000, crate::nb::hw::CHANNELS_2_0),
+            v => return Err(format!("hardware.sim_nbiq_core '{v}' (\"2.1\" or \"2.0\")")),
+        }
         let mut hw = Self::with_fakes(fake, nb.clone());
         if let Some(t) = &hw.fake_tx {
             t.set_version(tx_version);

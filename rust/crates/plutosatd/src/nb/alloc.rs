@@ -1,8 +1,10 @@
-//! Allocation of the user channels (nbiq 0..3) to their owners: the users'
-//! narrowband sessions and background decoders (the FT8 / FT4 decoder) that
-//! take one of the same channels. Every owner holds at most one channel;
-//! the lowest free channel is given out; a request when all are taken fails
-//! with [`NoFreeChannel`].
+//! Allocation of the user channels (nbiq 0..3 and 5..7; 0..3 on a 2.0
+//! core; never the overview, 4) to their owners: the users' narrowband
+//! sessions and background tasks (the FT8 / FT4 decoder, the recorder's
+//! channels, the beacon lock) that take one of the same channels. Every
+//! owner holds at most one channel; the lowest free channel is given out;
+//! a request when all are taken fails with [`NoFreeChannel`]. Channels are
+//! named by their nbiq channel number.
 
 use serde::Serialize;
 
@@ -30,15 +32,39 @@ impl std::fmt::Display for NoFreeChannel {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allocator {
-    slots: Vec<Option<Owner>>,
+    /// (nbiq channel, owner), lowest channel first.
+    slots: Vec<(usize, Option<Owner>)>,
 }
 
 impl Allocator {
-    /// `n` user channels (0..n).
-    pub fn new(n: usize) -> Allocator {
-        Allocator { slots: vec![None; n] }
+    /// The nbiq channels `chans` to give out.
+    pub fn new(chans: impl IntoIterator<Item = usize>) -> Allocator {
+        let mut a = Allocator { slots: Vec::new() };
+        a.set_channels(chans);
+        a
     }
 
+    /// Give out the nbiq channels `chans` from now on (the core's): owners
+    /// of channels that remain keep them; the owners of the others lose
+    /// theirs (returned).
+    pub fn set_channels(&mut self, chans: impl IntoIterator<Item = usize>) -> Vec<Owner> {
+        let mut chans: Vec<usize> = chans.into_iter().collect();
+        chans.sort_unstable();
+        chans.dedup();
+        let mut old = std::mem::take(&mut self.slots);
+        self.slots = chans
+            .into_iter()
+            .map(|c| (c, old.iter_mut().find(|(o, _)| *o == c).and_then(|(_, w)| w.take())))
+            .collect();
+        old.into_iter().filter_map(|(_, w)| w).collect()
+    }
+
+    /// The nbiq channels given out.
+    pub fn list(&self) -> Vec<usize> {
+        self.slots.iter().map(|(c, _)| *c).collect()
+    }
+
+    /// How many channels there are.
     pub fn channels(&self) -> usize {
         self.slots.len()
     }
@@ -48,28 +74,30 @@ impl Allocator {
         if let Some(c) = self.channel_of(&owner) {
             return Ok(c);
         }
-        let c = self.slots.iter().position(|s| s.is_none()).ok_or(NoFreeChannel { channels: self.slots.len() })?;
-        self.slots[c] = Some(owner);
-        Ok(c)
+        let n = self.slots.len();
+        let s = self.slots.iter_mut().find(|(_, w)| w.is_none()).ok_or(NoFreeChannel { channels: n })?;
+        s.1 = Some(owner);
+        Ok(s.0)
     }
 
     /// Give back the channel of `owner` (returns it).
     pub fn release(&mut self, owner: &Owner) -> Option<usize> {
-        let c = self.channel_of(owner)?;
-        self.slots[c] = None;
-        Some(c)
+        let s = self.slots.iter_mut().find(|(_, w)| w.as_ref() == Some(owner))?;
+        s.1 = None;
+        Some(s.0)
     }
 
     pub fn channel_of(&self, owner: &Owner) -> Option<usize> {
-        self.slots.iter().position(|s| s.as_ref() == Some(owner))
+        self.slots.iter().find(|(_, w)| w.as_ref() == Some(owner)).map(|(c, _)| *c)
     }
 
+    /// The owner of nbiq channel `c`.
     pub fn owner(&self, c: usize) -> Option<&Owner> {
-        self.slots.get(c).and_then(|s| s.as_ref())
+        self.slots.iter().find(|(o, _)| *o == c).and_then(|(_, w)| w.as_ref())
     }
 
     pub fn free(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_none()).count()
+        self.slots.iter().filter(|(_, w)| w.is_none()).count()
     }
 
     pub fn in_use(&self) -> usize {
@@ -87,7 +115,7 @@ mod tests {
 
     #[test]
     fn four_users_then_no_free_channel() {
-        let mut a = Allocator::new(4);
+        let mut a = Allocator::new(0..4);
         for i in 0..4 {
             assert_eq!(a.allocate(s(i)), Ok(i as usize));
         }
@@ -102,7 +130,7 @@ mod tests {
 
     #[test]
     fn background_decoder_takes_a_user_channel() {
-        let mut a = Allocator::new(4);
+        let mut a = Allocator::new(0..4);
         let ft8 = Owner::Background { name: "ft8".into() };
         assert_eq!(a.allocate(ft8.clone()), Ok(0));
         for i in 0..3 {
@@ -113,5 +141,23 @@ mod tests {
         a.release(&ft8);
         assert_eq!(a.allocate(s(5)), Ok(0));
         assert_eq!(serde_json::to_value(a.owner(0)).unwrap(), serde_json::json!({"kind": "session", "id": 5}));
+    }
+
+    #[test]
+    fn eight_channel_core_skips_the_overview() {
+        let mut a = Allocator::new(crate::nb::hw::user_channels(8));
+        assert_eq!(a.channels(), 7);
+        let got: Vec<usize> = (0..7).map(|i| a.allocate(s(i)).unwrap()).collect();
+        assert_eq!(got, vec![0, 1, 2, 3, 5, 6, 7]);
+        assert_eq!(a.allocate(s(9)), Err(NoFreeChannel { channels: 7 }));
+        assert_eq!(a.owner(4), None);
+        assert_eq!(a.owner(5), Some(&s(4)));
+        assert_eq!(a.release(&s(5)), Some(6));
+        assert_eq!(a.allocate(s(9)), Ok(6));
+        // a 2.0 core: channels 5..7 go, their owners lose them
+        let lost = a.set_channels(crate::nb::hw::user_channels(5));
+        assert_eq!(lost, vec![s(4), s(9), s(6)]);
+        assert_eq!((a.list(), a.free()), (vec![0, 1, 2, 3], 0));
+        assert_eq!(a.channel_of(&s(3)), Some(3));
     }
 }

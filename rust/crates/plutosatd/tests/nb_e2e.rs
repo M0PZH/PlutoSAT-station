@@ -2,8 +2,9 @@
 //! simulated nbiq core (MockRegs registers, ring memory filled from a
 //! synthetic band of carriers), driven over HTTP and the WebSocket like the
 //! front end: users open sessions and tune, get audio and meter messages,
-//! a fifth user is refused, the overview / zoom / wideband spectra share
-//! the FFT, a disconnect frees the channel.
+//! an eighth user is refused (seven user channels around the overview), the
+//! overview / zoom / wideband spectra share the FFT, a disconnect frees the
+//! channel. A 2.0 core (five channels) gives four user channels.
 
 use futures_util::{SinkExt, StreamExt};
 use plutosatd::app::{App, Hardware};
@@ -165,7 +166,7 @@ async fn narrowband_sessions_end_to_end() {
     let (c, info) = http(addr, "GET", "/api/nb", None).await;
     assert_eq!(c, 200);
     assert_eq!(info["available"], true);
-    assert_eq!(info["channels"], 4);
+    assert_eq!(info["channels"], 7);
     assert_eq!(info["centre_hz"], 739.75e6);
     assert_eq!(info["offset_hz"], 739.75e6 - lo);
     assert!((info["bin_hz"].as_f64().unwrap() - 146.484375).abs() < 1e-9);
@@ -173,9 +174,9 @@ async fn narrowband_sessions_end_to_end() {
     let (c, _) = http(addr, "PUT", "/api/nb", Some(json!({"centre_hz": 739.8e6}))).await;
     assert_eq!(c, 403, "the overview is admin only");
 
-    // ---- four users
+    // ---- seven users
     let mut users = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..8 {
         users.push(connect(addr).await);
     }
     // A: USB, dial 1 kHz below the 739.6 MHz carrier -> 1000 Hz
@@ -190,25 +191,31 @@ async fn narrowband_sessions_end_to_end() {
     assert_eq!(sa["client"], ida);
     assert!(nb.enabled(0) && nb.enabled(4), "user channel and overview on");
     // every client learns about it (nb.sessions)
-    let (we5, _) = &mut users[4];
-    let ss = reply(we5, &["nb.sessions"]).await;
+    let (we8, _) = &mut users[7];
+    let ss = reply(we8, &["nb.sessions"]).await;
     assert_eq!(ss["sessions"][0]["name"], "M0ABCscript", "{ss}");
-    assert_eq!(ss["channels_free"], 3);
+    assert_eq!(ss["channels_free"], 6);
     // B: LSB, dial 1.5 kHz above the 739.9 MHz carrier -> 1500 Hz
     let (wb, _) = &mut users[1];
     send(wb, json!({"type": "nb.open", "freq_hz": 739.9e6 + 1500.0, "mode": "lsb", "filter_hz": 2400})).await;
     let sb = reply(wb, &["nb.session", "error"]).await;
     assert_eq!(sb["channel"], 1, "{sb}");
     assert_eq!(sb["passband_hz"], json!([739.9e6 + 1500.0 - 2700.0, 739.9e6 + 1500.0 - 300.0]));
-    for (k, f) in [(2, 739.7e6), (3, 739.8e6)] {
+    // channel 4 is the overview's: users 5..7 get channels 5..7
+    for (k, f, ch) in [(2, 739.7e6, 2), (3, 739.8e6, 3), (4, 739.62e6, 5), (5, 739.68e6, 6), (6, 739.72e6, 7)] {
         let (w, _) = &mut users[k];
         send(w, json!({"type": "nb.open", "freq_hz": f, "mode": "cw"})).await;
         let s = reply(w, &["nb.session", "error"]).await;
-        assert_eq!(s["channel"], k, "{s}");
+        assert_eq!(s["channel"], ch, "{s}");
         assert_eq!(s["filter_hz"], 500.0, "the mode's default filter");
     }
-    // the fifth is refused, over the WebSocket and over REST
-    let (we, ide) = &mut users[4];
+    assert!((0..8).all(|c| nb.enabled(c)), "all eight channels on");
+    let (_, info) = http(addr, "GET", "/api/nb", None).await;
+    let table: Vec<(u64, String)> = info["channel_table"].as_array().unwrap().iter().map(|c| (c["channel"].as_u64().unwrap(), c["state"].as_str().unwrap().to_string())).collect();
+    assert_eq!(table.iter().map(|c| c.0).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>(), "{info}");
+    assert_eq!(table[4].1, "overview");
+    // the eighth is refused, over the WebSocket and over REST
+    let (we, ide) = &mut users[7];
     let ide = *ide;
     send(we, json!({"type": "nb.open", "id": "x", "freq_hz": 739.75e6})).await;
     let e = reply(we, &["nb.session", "error"]).await;
@@ -220,7 +227,7 @@ async fn narrowband_sessions_end_to_end() {
     assert_eq!(c, 404, "{e}");
     let (_, info) = http(addr, "GET", "/api/nb", None).await;
     assert_eq!(info["channels_free"], 0);
-    assert_eq!(info["sessions"].as_array().unwrap().len(), 4);
+    assert_eq!(info["sessions"].as_array().unwrap().len(), 7);
     // invalid settings
     let (wa, _) = &mut users[0];
     send(wa, json!({"type": "nb.set", "freq_hz": 741e6})).await;
@@ -304,7 +311,7 @@ async fn narrowband_sessions_end_to_end() {
         assert!(x["fps"].as_f64().unwrap() > 28.0, "{x}");
     }
 
-    // ---- a user leaves: the channel is free for the fifth
+    // ---- a user leaves: the channel is free for the eighth
     let (wa, _) = users.remove(0);
     drop(wa);
     let end = Instant::now() + Duration::from_secs(3);
@@ -317,7 +324,7 @@ async fn narrowband_sessions_end_to_end() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!nb.enabled(0), "the channel is disabled");
-    let (we, _) = &mut users[3];
+    let (we, _) = &mut users[6];
     send(we, json!({"type": "nb.open", "freq_hz": 739.6e6 - 1000.0})).await;
     let s = reply(we, &["nb.session", "error"]).await;
     assert_eq!(s["channel"], 0, "{s}");
@@ -345,6 +352,60 @@ async fn narrowband_sessions_end_to_end() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(!nb.enabled(4));
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn narrowband_on_a_2_0_core() {
+    let lo = 744.5e6;
+    let band = Band { noise_dbfs_hz: -140.0, signals: vec![carrier(739.6e6, -50.0)] };
+    let nb = FakeNbiq::new(band, lo, 12e6);
+    // five channels, the ring address RING_BASE | offset
+    nb.set_core(0x0002_0000, 5);
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: "qpsk2/3".parse().unwrap(),
+        pilots: false,
+        sym_rate: 1e6,
+        gold: 0,
+        offset_hz: 0.0,
+        esn0_db: 9.0,
+        adc_rate: 12e6,
+        ts: TsSource::Null,
+    });
+    let app = App::new(Config::default(), Hardware::with_fakes(fake, nb.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+
+    let mut users = Vec::new();
+    for _ in 0..5 {
+        users.push(connect(addr).await);
+    }
+    for (k, f) in [(0, 739.6e6 - 1000.0), (1, 739.7e6), (2, 739.8e6), (3, 739.65e6)] {
+        let (w, _) = &mut users[k];
+        send(w, json!({"type": "nb.open", "freq_hz": f, "mode": "usb"})).await;
+        let s = reply(w, &["nb.session", "error"]).await;
+        assert_eq!(s["channel"], k, "{s}");
+    }
+    let (we, _) = &mut users[4];
+    send(we, json!({"type": "nb.open", "freq_hz": 739.75e6})).await;
+    let e = reply(we, &["nb.session", "error"]).await;
+    assert_eq!(e["code"], "no_free_channel", "{e}");
+    let (_, info) = http(addr, "GET", "/api/nb", None).await;
+    assert_eq!((info["channels"].as_u64(), info["channels_free"].as_u64()), (Some(4), Some(0)), "{info}");
+    assert_eq!(info["channel_table"].as_array().unwrap().len(), 5, "{info}");
+    assert!(!nb.enabled(5) && nb.enabled(4));
+    // the overview's ring: 1 MB at 0x3ED00000, aligned for the 2.0 rule
+    let ch4 = 0x100 + 0x40 * 4;
+    assert_eq!((nb.regs().peek(ch4 + 0x10), nb.regs().peek(ch4 + 0x14)), (0x3ED0_0000, 0x000F_FFFF));
+    // 2 x 112 taps (allocate() over 4 x 48 k + 600 k)
+    assert_eq!(nb.regs().peek(0x100 + 0x0C) & 0x7F, 112);
+    let (wa, _) = &mut users[0];
+    let r = collect(wa, 1.5).await;
+    assert!((tone(&r) - 1000.0).abs() <= 2.0, "tone {}", tone(&r));
+    drop(users);
     let a = app.clone();
     tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
 }
