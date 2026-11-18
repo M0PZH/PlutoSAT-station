@@ -20,6 +20,7 @@ pub struct Config {
     pub nb: NbCfg,
     pub ft8: Ft8Cfg,
     pub tx: TxCfg,
+    pub nbtx: crate::nbtx::NbTxCfg,
     pub ws: WsCfg,
     pub hardware: HwCfg,
 }
@@ -47,6 +48,7 @@ impl Config {
         c.nb.validate().map_err(|e| format!("nb: {e}"))?;
         c.ft8.validate().map_err(|e| format!("ft8: {e}"))?;
         c.tx.validate(c.radio.adc_rate_hz).map_err(|e| format!("tx: {e}"))?;
+        c.nbtx.validate().map_err(|e| format!("nbtx: {e}"))?;
         Ok(c)
     }
 
@@ -1013,6 +1015,9 @@ pub struct HwCfg {
     /// sim: the FFT core's version, "1.1" (512..4096 points) or "1.0"
     /// (4096 only).
     pub sim_fft: String,
+    /// sim: narrowband transmit loops into the simulated narrowband
+    /// receiver; TX full scale at 0 dB attenuation arrives at -this dBFS.
+    pub sim_nbtx_loss_db: f64,
 }
 
 impl Default for HwCfg {
@@ -1033,6 +1038,7 @@ impl Default for HwCfg {
             sim2_esn0_db: 7.0,
             sim_rx_core: "2.0".into(),
             sim_fft: "1.1".into(),
+            sim_nbtx_loss_db: 30.0,
         }
     }
 }

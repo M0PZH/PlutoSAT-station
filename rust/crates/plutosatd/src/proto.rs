@@ -10,8 +10,9 @@ pub const VERSION: u8 = 1;
 /// watchdog; 6 = two DATV receive slots (RX core 2.0), `rx_core`,
 /// `rx.status` `llrq`; 9 = TX key-frame buffer modes, output power;
 /// 10 = MODCOD auto header search (`scan.mode`,
-/// `scan.last_decode`, `scan.sweep_after`).
-pub const PROTOCOL_MINOR: u32 = 10;
+/// `scan.last_decode`, `scan.sweep_after`); 11 = narrowband transmit
+/// (`/ws/nbtx`, `/api/nbtx`, binary kind 18).
+pub const PROTOCOL_MINOR: u32 = 11;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

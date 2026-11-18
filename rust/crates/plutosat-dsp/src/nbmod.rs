@@ -81,7 +81,7 @@ impl Default for SsbConfig {
 impl SsbConfig {
     pub fn validate(&self) -> Result<(), ModError> {
         let (lo, hi) = (self.low_hz, self.high_hz);
-        if !(100.0..=1000.0).contains(&lo) || !(hi <= AUDIO_MAX_HZ && hi >= lo + 500.0) {
+        if !((100.0..=1000.0).contains(&lo) && hi <= AUDIO_MAX_HZ && hi >= lo + 500.0) {
             return Err(ModError(format!("SSB passband {lo:.0} .. {hi:.0} Hz (low 100 .. 1000, high <= {AUDIO_MAX_HZ:.0}, at least 500 Hz wide)")));
         }
         if !(-30.0..=40.0).contains(&self.mic_gain_db) {

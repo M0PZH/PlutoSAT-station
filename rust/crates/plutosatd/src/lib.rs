@@ -16,6 +16,8 @@
 //! | [`spectrum`], [`fftsched`] | spectrum sources (PL FFT, simulation), FFT time-sharing, broadcast |
 //! | [`tx`] | DATV transmit: TX core driver, simulated core, plan, browser uplink, slot thread |
 //! | [`nb`] | narrowband receive: nbiq driver, simulated core, channel allocation, sessions, demodulation |
+//! | [`nbtx`] | narrowband transmit: SSB / CW / FT8 / FT4 / tones through the iqtx core, `/ws/nbtx` |
+//! | [`dac`] | which transmit path holds the DAC (DATV or narrowband) |
 //! | [`ft8d`] | the background FT8 / FT4 decoder |
 //! | [`radio`] | AD9363 settings |
 //! | [`api`], [`ws`] | HTTP routes and the `/ws` protocol |
@@ -25,11 +27,13 @@ pub mod api;
 pub mod app;
 pub mod auth;
 pub mod config;
+pub mod dac;
 pub mod fftsched;
 pub mod ft8d;
 pub mod hub;
 pub mod media;
 pub mod nb;
+pub mod nbtx;
 pub mod proto;
 pub mod queue;
 pub mod radio;

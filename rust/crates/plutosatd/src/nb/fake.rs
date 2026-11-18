@@ -9,6 +9,9 @@
 //! = LO + FINC / 2^32 x fs, rate fs / 2R) into its ring and advances WPTR.
 //! The overview channel's ring is not filled (the daemon never reads it;
 //! its spectrum comes from [`FakeNbiq::capture`], the simulated FFT tap).
+//!
+//! What the simulated narrowband transmitter plays ([`crate::nbtx::fake`])
+//! is added to every channel through [`FakeNbiq::tx_loop`].
 
 use super::band::{Band, Generator};
 use super::hw::{PlNbiq, Waiter, PERIOD};
@@ -136,6 +139,8 @@ pub struct FakeNbiq {
     ring: Arc<RingMem>,
     /// Pretend another process holds the core.
     pub busy: Arc<AtomicBool>,
+    /// The simulated transmitter's signal on the air (band time).
+    tx_loop: Arc<crate::nbtx::fake::TxLoop>,
 }
 
 impl FakeNbiq {
@@ -166,7 +171,7 @@ impl FakeNbiq {
         regs.poke(reg::CORE.id_offset, reg::CORE.id_value);
         regs.poke(reg::CORE.version_offset, reg::CORE.version_value);
         regs.poke(reg::INFO.offset, 0x0080_7F05);
-        FakeNbiq { state, regs, ring: Arc::new(RingMem::new(RING_BYTES)), busy: Arc::new(AtomicBool::new(false)) }
+        FakeNbiq { state, regs, ring: Arc::new(RingMem::new(RING_BYTES)), busy: Arc::new(AtomicBool::new(false)), tx_loop: crate::nbtx::fake::TxLoop::new(now) }
     }
 
     /// Open the core (as `BoardNbiq::open`).
@@ -209,6 +214,12 @@ impl FakeNbiq {
         self.state.lock().unwrap().centre(c)
     }
 
+    /// The transmitted signal the channels receive (the simulated
+    /// narrowband transmitter plays onto it).
+    pub fn tx_loop(&self) -> Arc<crate::nbtx::fake::TxLoop> {
+        self.tx_loop.clone()
+    }
+
     pub fn regs(&self) -> &Arc<MockRegs> {
         &self.regs
     }
@@ -226,6 +237,7 @@ impl FakeNbiq {
         let dt = (now - s.last).as_secs_f64().min(0.5);
         s.last = now;
         let fill4 = s.fill_overview;
+        let (lo, fs) = (s.lo, s.fs);
         let mut buf: Vec<i16> = Vec::new();
         let mut ring = self.ring.words.lock().unwrap();
         for (c, ch) in s.ch.iter_mut().enumerate() {
@@ -235,7 +247,11 @@ impl FakeNbiq {
             let Some(g) = ch.gen.as_mut() else { continue };
             let n = g.samples_for(dt);
             buf.clear();
+            let t_first = g.time();
             g.generate(n, &mut buf);
+            let fout = fs / (2.0 * ch.r.max(2) as f64);
+            let centre = lo + ch.finc as i32 as f64 / 4294967296.0 * fs;
+            self.tx_loop.add(centre, fout, t_first, &mut buf);
             let base = (ch.base as u64).saturating_sub(RING_PHYS) as usize / 4;
             let words = (ch.mask as usize + 1) / 4;
             if base + words > ring.len() {
@@ -253,15 +269,19 @@ impl FakeNbiq {
     /// The simulated FFT tap: `n` consecutive samples of channel `c` from
     /// now (None if it is disabled), interleaved int16 I, Q.
     pub fn capture(&self, c: usize, n: usize) -> Option<(Vec<i16>, f64, f64)> {
-        let (mut g, centre, fout) = {
+        let (mut g, centre, fout, t) = {
             let s = self.state.lock().unwrap();
             if !s.ch[c].en {
                 return None;
             }
-            (Generator::new(&s.band, s.centre(c), s.fout(c), s.now()), s.centre(c), s.fout(c))
+            // the last n samples' worth before now: the transmitter's
+            // signal is known up to now
+            let t = (s.now() - n as f64 / s.fout(c)).max(0.0);
+            (Generator::new(&s.band, s.centre(c), s.fout(c), t), s.centre(c), s.fout(c), t)
         };
         let mut v = Vec::with_capacity(2 * n);
         g.generate(n, &mut v);
+        self.tx_loop.add(centre, fout, t, &mut v);
         Some((v, centre, fout))
     }
 }

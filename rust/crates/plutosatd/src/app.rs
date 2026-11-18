@@ -17,6 +17,9 @@ use crate::spectrum::{BoardFft, SimFft, Spectrum, SpectrumSource};
 use crate::tx::driver::{BoardTx, TxHw};
 use crate::tx::fake::FakeTxDevice;
 use crate::tx::slot::{TxFactory, TxSlot};
+use crate::nbtx::driver::{IqTxFactory, IqTxHw};
+use crate::nbtx::fake::{FakeIqTx, LoopParams};
+use crate::nbtx::slot::NbTx;
 use plutosat_dsp::modcod::Modcod;
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +43,11 @@ pub struct Hardware {
     /// The simulated transmitter (sim mode, tests): loops its signal into
     /// the simulated receiver.
     pub fake_tx: Option<FakeTxDevice>,
+    /// The narrowband IQ transmitter (None: not in the bitstream).
+    pub nbtx: Option<IqTxFactory>,
+    /// The simulated one (sim mode, tests): plays into the simulated
+    /// narrowband receiver.
+    pub fake_iqtx: Option<FakeIqTx>,
 }
 
 impl Hardware {
@@ -90,6 +98,8 @@ impl Hardware {
             fake_nbiq: None,
             tx,
             fake_tx: None,
+            nbtx: crate::nbtx::hw::board_factory(),
+            fake_iqtx: None,
         }
     }
 
@@ -145,6 +155,9 @@ impl Hardware {
         }
         let nb = FakeNbiq::new(Band::qo100(cfg.radio.lnb_lo_hz), cfg.radio.rx_lo_hz, cfg.radio.adc_rate_hz);
         let mut hw = Self::with_fakes(fake, nb.clone());
+        if let Some(f) = hw.fake_iqtx.as_ref() {
+            *f.params.lock().unwrap() = LoopParams { if_shift_hz: cfg.nbtx.xpdr_offset_hz - cfg.radio.lnb_lo_hz, loss_db: h.sim_nbtx_loss_db };
+        }
         match h.sim_fft.as_str() {
             "1.1" => {}
             "1.0" => {
@@ -174,14 +187,24 @@ impl Hardware {
         let ftx = FakeTxDevice::new(crate::config::FS_SYSTEM, Some(fake.clone()));
         let f2 = ftx.clone();
         let tx: TxFactory = Arc::new(move || f2.open().map(|r| Box::new(r) as Box<dyn TxHw>));
+        let radio: Arc<dyn Radio> = Arc::new(SimRadio::default());
+        let r = RadioCfg::default();
+        let iq = FakeIqTx::new(nb.tx_loop(), radio.clone(), 48000.0, 24000, LoopParams {
+            if_shift_hz: crate::nbtx::NbTxCfg::default().xpdr_offset_hz - r.lnb_lo_hz,
+            loss_db: crate::config::HwCfg::default().sim_nbtx_loss_db,
+        });
+        let i2 = iq.clone();
+        let nbtx: IqTxFactory = Arc::new(move || i2.open().map(|h| Box::new(h) as Box<dyn IqTxHw>));
         Hardware {
+            nbtx: Some(nbtx),
+            fake_iqtx: Some(iq),
             tx: Some(tx),
             fake_tx: Some(ftx),
             kind: "sim",
             rx,
             rx_version: Some(v),
             spectrum: Box::new(SimFft::new(Some(nb.clone()))),
-            radio: Arc::new(SimRadio::default()),
+            radio,
             fake: Some(fake),
             nbiq: Some(nbiq),
             fake_nbiq: Some(nb),
@@ -273,6 +296,11 @@ pub struct App {
     /// The DATV transmit slot(s) (one).
     pub tx: Vec<TxSlot>,
     pub fake_tx: Option<FakeTxDevice>,
+    /// Narrowband transmit.
+    pub nbtx: NbTx,
+    pub fake_iqtx: Option<FakeIqTx>,
+    /// Which transmit path holds the DAC.
+    pub dac: Arc<crate::dac::DacOwner>,
     /// The HTTPS certificate (PEM) for GET /cert.pem (None without TLS).
     pub cert_pem: Mutex<Option<String>>,
     pub latency: Mutex<Latency>,
@@ -295,7 +323,10 @@ impl App {
             .collect();
         let nb = Nb::new(cfg.nb.clone(), cfg.radio.clone(), hub.clone(), hw.nbiq);
         let ft8 = crate::ft8d::Ft8d::new(cfg.ft8.clone(), hub.clone(), nb.shared.clone());
-        let tx = vec![TxSlot::new(0, cfg.tx.clone(), cfg.radio.adc_rate_hz, hub.clone(), hw.radio.clone(), hw.tx)];
+        let dac = crate::dac::DacOwner::new();
+        let txf = hw.tx.map(|f| crate::dac::guard_tx_factory(f, dac.clone()));
+        let tx = vec![TxSlot::new(0, cfg.tx.clone(), cfg.radio.adc_rate_hz, hub.clone(), hw.radio.clone(), txf)];
+        let nbtx = NbTx::new(cfg.nbtx.clone(), cfg.radio.adc_rate_hz, hub.clone(), hw.radio.clone(), dac.clone(), hw.nbtx);
         let spectrum = Spectrum::spawn(
             hw.spectrum,
             hub.clone(),
@@ -319,6 +350,9 @@ impl App {
             ft8,
             tx,
             fake_tx: hw.fake_tx,
+            nbtx,
+            fake_iqtx: hw.fake_iqtx,
+            dac,
             cert_pem: Mutex::new(None),
             latency: Mutex::new(Latency::default()),
             nb_latency: Mutex::new(Latency::default()),
@@ -365,6 +399,7 @@ impl App {
         for t in &self.tx {
             t.shutdown();
         }
+        self.nbtx.shutdown();
         self.hub.close_all();
         for s in &self.slots {
             s.shutdown();

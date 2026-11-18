@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.10)
+# plutosatd API (protocol version 1.11)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -11,6 +11,8 @@ sets up the AD9363, and serves
   stream,
 * the uplink WebSocket `/ws/tx` (admin) that carries the browser's encoded
   video and audio to the transmitter (section 7),
+* the narrowband uplink WebSocket `/ws/nbtx` (admin): microphone audio,
+  CW text and FT8 / FT4 messages for narrowband transmit (section 8),
 * optionally the front-end build (static files, `http.web_root`).
 
 Default listen address `0.0.0.0:8080` (config `http.listen`), plain HTTP
@@ -28,10 +30,12 @@ core slot 1 exists in the API and reports `available: false`. Milestone M4 adds 
 users' SSB / CW receivers with 12 kHz audio, and the narrowband overview
 waterfall. Milestone M5 adds DATV transmit (section 7): one TX slot fed by
 the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
-TS at the channel capacity. Clients must ignore unknown JSON fields,
+TS at the channel capacity. Protocol 1.11 adds narrowband transmit
+(section 8): SSB, CW, FT8 / FT4 and test tones through the PL IQ
+transmitter, exclusive with DATV transmit. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 8 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 11 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -1196,6 +1200,20 @@ keyframe_mode = "auto"        # key-frame buffer: "auto" (measured) or "manual" 
 # dbm_0dbfs = 7.0             #   dBm of a 0 dBFS signal at 0 dB attenuation
 # note = "TX1 SMA, power meter"
 
+[nbtx]                        # narrowband transmit (section 8): the settings, plus
+enabled = true
+freq_hz = 2400250000          # dial (uplink RF)
+mode = "usb"                  # usb | lsb | cw | ft8 | ft4 | tone | two_tone
+offset_hz = -1000000          # TX LO = freq_hz - offset_hz at arming (|offset| 10 kHz .. 4 MHz)
+atten_db = 40                 # on air
+level_db = -1                 # peak IQ level, dBFS
+band_min_hz = 2400000000      # the signal must lie in this band (file only)
+band_max_hz = 2400500000
+idle_atten_db = 89.75         # armed / off / PA-gated pauses (file only)
+arm_timeout_s = 120           # (file only)
+xpdr_offset_hz = 8089500000   # downlink - uplink of the transponder (file only)
+gate_hang_s = 1.0             # PA gating hang time, CW and FT8 / FT4 (file only)
+
 [ws]
 video_max_bytes = 1500000
 video_max_ms = 1500
@@ -1212,6 +1230,7 @@ mode = "board"                # "board" or "sim" (simulated cores, for front-end
 # sim2_enabled = true         # sim: a second signal on the air, e.g. for rx1:
 # sim2_modcod = "qpsk3/4"     #   sim2_pilots = true, sim2_sym_rate = 333000,
 # sim2_offset_hz = 1250000    #   sim2_esn0_db = 7
+# sim_nbtx_loss_db = 30       # sim: narrowband TX full scale at 0 dB attenuation reaches the receiver at -30 dBFS
 ```
 
 `plutosatd --sim` runs the whole daemon against simulated hardware on a
@@ -1605,7 +1624,8 @@ downlink on `rx0` while transmitting.
 | `on_air` | framing; attenuation `atten_db` | media are muxed and sent; null packets (and the core's dummy PLFRAMEs) keep the carrier up when there is no input |
 
 * **Arm** (`tx.arm` on `/ws/tx`): the configuration is checked, the core
-  opened (`409` / `busy` when another process holds it). The reply
+  opened (`409` / `busy` when another process holds it, or, 1.11, while
+  narrowband transmit holds the DAC: section 8). The reply
   `tx.armed` carries a `nonce` and a `summary` (carrier and TX LO
   frequency, symbol rate, MODCOD, attenuation, callsign, timeouts, the
   allowed band; 7.3) for the front end to show. The connection that armed
@@ -2280,6 +2300,236 @@ note = "TX1 SMA, power meter, 2026-11-18"
 
 ---
 
+## 8. Narrowband transmit
+
+Narrowband transmit (`nbtx`) sends on the QO-100 narrowband uplink
+(2400.000 .. 2400.500 MHz) through the PL IQ transmitter (`iqtx`: a DDR
+ring of 16-bit I/Q at 48 kS/s, read over S_AXI_HP0, interpolated to the
+12 MS/s DAC, shifted by an NCO, switched onto TX1 instead of the DVB-S2
+core while it runs). The daemon makes the signal on the ARM:
+
+| mode | what is sent | from |
+|---|---|---|
+| `usb`, `lsb` | SSB voice, audio `ssb_low_hz` .. `ssb_high_hz` (300 .. 2700) above / below the dial | the browser's microphone (binary kind 18 on `/ws/nbtx`) |
+| `cw` | the carrier at the dial, keyed by typed text (type-ahead), raised-cosine edges | `nbtx.cw` |
+| `ft8`, `ft4` | a message in its UTC slots, tone 0 at `ft8_audio_hz` above the dial | `nbtx.ft8` |
+| `tone` | one steady tone `tone_hz` above the dial | |
+| `two_tone` | two tones `two_tone_hz` (0.5 each: the pair's PEP is the level, the mean power 6 dB below; the classic linearity test) | |
+
+Narrowband and DATV transmit share the DAC, the TX LO and the
+attenuator: **one of them at a time**. Each holds the DAC from arming
+until off; the other's arm fails with `busy` ("the transmitter is in use
+by DATV transmit (tx0): switch that off first"). `GET /api/nbtx`
+`dac_owner` says who holds it (`"tx0"`, `"nbtx"`, null).
+
+All frequencies are uplink RF Hz. `freq_hz` is the **dial**: the
+suppressed carrier in SSB, the carrier in CW, the frequency the FT8 / FT4
+audio offset and the tones count from (as a USB transceiver's dial). The
+front end derives it from the receiver: uplink = downlink -
+`xpdr_offset_hz` (8089.5 MHz for QO-100).
+
+Signal chain (12 kHz complex baseband, then x4 to the core's 48 kS/s):
+
+* SSB: microphone gain, then either a hard clip at full scale or, with
+  `compress_db` > 0, a look-ahead AGC (2 ms attack, raises quiet speech by
+  at most `compress_db`) and a soft clipper; a Weaver modulator (65 dB
+  Kaiser low-pass, measured opposite-sideband suppression >= 60 dB at
+  400 .. 2500 Hz, passband ripple < 1 dB, 80 Hz and 3.3 kHz down > 50 dB).
+* CW: PARIS timing (dit = 1.2 / `cw_wpm` s), `cw_rise_ms` (5 ms)
+  raised-cosine edges (the element keeps its length between the 50 %
+  points); keying sidebands of 30 WPM dits: < -35 dBc beyond 200 Hz,
+  < -50 dBc beyond 300 Hz, < -60 dBc beyond 500 Hz. Characters: letters,
+  digits, `. , ? / = + - ' ( ) : ; @ " ! &`, prosigns as `<AR>`; others are
+  dropped.
+* FT8 / FT4: plutosat-ft8's encoder and GFSK (the same waveform the
+  decoder's tests use; checked against the decoder).
+* All modes: `level_db` (peak IQ level), a 2 ms look-ahead peak limiter
+  (never above full scale), 70 dB half-band interpolators.
+
+### 8.1 States, interlocks
+
+The states and the interlocks are DATV transmit's (7.1): `off` -> arm
+(`nbtx.arm`: the core opened, the DAC taken, the TX LO set at
+`idle_atten_db`; the reply `nbtx.armed` has the `nonce` and a `summary`)
+-> `nbtx.on_air` with `confirm` = nonce -> `on_air`; `nbtx.release`
+(PTT up) -> `armed`; `nbtx.off` / `POST /api/nbtx/off` -> `off`. The
+connection that armed controls; heartbeat `nbtx.heartbeat` at least every
+`heartbeat_s` (3 s), connection loss, `timeout_s` (600 s) on air in one
+go and `arm_timeout_s` (120 s) armed switch off (reasons as 7.1). The
+whole signal (`rf_range_hz`) must lie in `band_min_hz` .. `band_max_hz`
+(checked by `PUT /api/nbtx/config` and at arming and going on air).
+
+**Mode changes** only while not on air (`409`, code `on_air`); the dial,
+levels, speeds, tones change live on air. The TX LO is set at arming
+(`freq_hz - offset_hz`) and stays: tuning on air moves the core's NCO
+while the dial is within 4 MHz (`nco_max_hz`) of the LO (beyond, the LO
+is retuned).
+
+**PA gating** (`cw`, `ft8`, `ft4`): while on air, the attenuation is
+`atten_db` only while something is keyed: it goes to `atten_db` when the
+first keyed samples are queued (60 ms before they reach the DAC) and back
+to `idle_atten_db` `gate_hang_s` (1 s) after the last keyed sample went
+out. So the TX LO leakage is not radiated in CW pauses and between FT8 /
+FT4 transmissions. `nbtx.status.pa` is `"on"` or `"idle"`. SSB and the
+tones keep `atten_db` while on air.
+
+### 8.2 REST
+
+`GET /api/nbtx` (user):
+
+```json
+{
+  "available": true, "state": "armed", "controller": 7, "reason": "armed", "dac_owner": "nbtx", "rate": 48000,
+  "config": { ... below ... }, "rf_range_hz": [2400250300, 2400252700],
+  "limits": {"band_min_hz": 2400000000, "band_max_hz": 2400500000, "atten_max_db": 89.75, "idle_atten_db": 89.75,
+             "nco_max_hz": 4000000, "xpdr_offset_hz": 8089500000, "gate_hang_s": 1.0, "arm_timeout_s": 120,
+             "modes": ["usb", "lsb", "cw", "ft8", "ft4", "tone", "two_tone"], "mic_rate": 12000,
+             "cw_wpm": [5, 60], "level_db": [-40, 0]},
+  "status": { ... the latest nbtx.status ... }
+}
+```
+
+`GET` / `PUT /api/nbtx/config` (`PUT` admin, partial; the file's `[nbtx]`
+has the same keys):
+
+```json
+{
+  "freq_hz": 2400250000,    // dial, uplink RF
+  "mode": "usb",            // usb | lsb | cw | ft8 | ft4 | tone | two_tone
+  "offset_hz": -1000000,    // TX LO = freq_hz - offset_hz when armed; |offset| 10 kHz .. 4 MHz
+  "atten_db": 40,           // AD9363 TX attenuation on air, 0 .. 89.75
+  "level_db": -1,           // peak IQ level, dBFS, -40 .. 0
+  "mic_gain_db": 0,         // SSB: -30 .. 40
+  "compress_db": 0,         // SSB: speech compression, 0 (off) .. 24
+  "ssb_low_hz": 300, "ssb_high_hz": 2700,   // SSB audio band (low 100 .. 1000, high <= 3000, >= 500 Hz wide)
+  "cw_wpm": 20,             // 5 .. 60
+  "cw_rise_ms": 5,          // CW edge, 1 .. 15 (at most a dit)
+  "ft8_audio_hz": 1500,     // FT8 / FT4 tone 0 above the dial, 100 .. 2900
+  "tone_hz": 1000,          // tone mode, 100 .. 3000
+  "two_tone_hz": [700, 1900],
+  "mic_buffer_ms": 80,      // microphone jitter buffer, 20 .. 1000
+  "timeout_s": 600,         // 10 .. 7200
+  "heartbeat_s": 3          // 1 .. 30
+}
+```
+
+`PUT` returns the object above (without `status`) and sends
+`{"type": "nbtx.config", "config": {...}, "rf_range_hz": [...]}` to every
+`/ws` client and the controller. `400` invalid / out of band, `409` a
+mode change on air. `GET /api/nbtx/status`: the latest `nbtx.status`.
+`POST /api/nbtx/off` (admin): off at once. `/api/info` has `nbtx:
+{"available": bool}`.
+
+### 8.3 The uplink WebSocket `/ws/nbtx`
+
+Authentication as `/ws`; `403` below admin. First message:
+
+```json
+{"type": "nbtx.hello", "protocol": 1, "protocol_minor": 11, "server": "plutosatd 0.1.0", "role": "admin", "client": 9,
+ "nbtx": { ... GET /api/nbtx ... }}
+```
+
+Client -> server (replies carry `request` and `request_id`; errors
+`{"type": "error", "code", "message", "request", "id"}`, codes
+`invalid`, `busy`, `not_armed`, `not_confirmed`, `not_controller`,
+`unavailable`, `hardware`, `radio`):
+
+```json
+{"type": "nbtx.arm", "id": 1, "force": false}         // -> nbtx.armed {"nonce", "expires_in", "summary"}
+{"type": "nbtx.on_air", "id": 2, "confirm": "<nonce>"} // -> nbtx.ok {"state": "on_air"}
+{"type": "nbtx.heartbeat"}                            // every 0.5 .. 1 s
+{"type": "nbtx.release", "id": 3}                     // -> nbtx.ok {"state": "armed"}
+{"type": "nbtx.off", "id": 4}                         // -> nbtx.ok {"state": "off"}
+{"type": "nbtx.cw", "id": 5, "text": "CQ DE M0ABC K", "clear": false}
+      // controller: queue text (clear: drop the queue first; {"clear": true} alone stops at once)
+      // -> nbtx.ok {"cw": {"queued": 13, "dropped": 0, "pending": "CQ DE M0ABC K", "pending_s": 4.3}}
+{"type": "nbtx.ft8", "id": 6, "text": "DL1ABC M0ABC IO91", "parity": "odd", "enabled": true}
+      // controller, any subset: text (checked: it must encode; "" = none), parity "even" | "odd",
+      // enabled (true needs mode ft8 / ft4 and a text), "halt": true (stop the transmission in progress, 5 ms ramp)
+      // -> nbtx.ok {"ft8": {...as nbtx.status ft8...}}
+{"type": "ping", "id": 7}
+```
+
+The `nbtx.armed` summary: `freq_hz`, `mode`, `rf_low_hz`, `rf_high_hz`,
+`downlink_hz` (dial + `xpdr_offset_hz`), `tx_lo_hz`, `offset_hz`,
+`atten_db`, `level_db`, `timeout_s`, `heartbeat_s`, `band_min_hz`,
+`band_max_hz`, `arm_timeout_s`, `pa_gating`.
+
+**FT8 / FT4 timing.** While `enabled`, the message is sent in every slot
+of its parity (even: UTC / period even, i.e. FT8 :00 / :30, FT4 every 15
+s from :00), starting 0.5 s after the slot boundary by the board's system
+clock (NTP, as for the decoder, 6.5); enabled during the first tenth of a
+slot (1.5 s FT8, 0.75 s FT4) it starts at once (late: `dt` > 0). A new
+text applies from the next transmission; `enabled: false` lets the one in
+progress finish, `halt` ends it. Events to the controller:
+
+```json
+{"type": "nbtx.ft8_tx", "slot": 1793785815, "mode": "FT8", "text": "DL1ABC M0ABC IO91", "audio_hz": 1500, "dt": 0.0, "start": 1793785815.5}
+{"type": "nbtx.ft8_done", "slot": 1793785815, "text": "DL1ABC M0ABC IO91", "complete": true}
+```
+
+**Microphone** (binary, client -> server; the header of 7.3, H = 32):
+kind **18**, codec id 1 (or 0): int16 little-endian mono PCM at **12
+kHz**, any block length up to 1 s (20 ms recommended), sequence number
++1 per block, capture time stamp as 7.3. Only the controller's blocks
+are used, and only on air (others are counted: `mic.stats.not_on_air`).
+The daemon holds `mic_buffer_ms` (80 ms) before it starts sending
+(silence meanwhile) and again after the buffer ran dry
+(`mic.stats.underruns`); more than that + 300 ms is cut back to the target
+(`dropped`): the browser's clock and the DAC's may differ.
+
+Server -> client: `nbtx.status` (5 Hz, latest only), `nbtx.state`,
+`nbtx.config`, `nbtx.ft8_tx`, `nbtx.ft8_done`, the replies.
+`nbtx.state` (and `nbtx.config`) also goes to every `/ws` client:
+
+```json
+{"type": "nbtx.state", "state": "on_air", "previous": "armed", "reason": "on air: usb", "controller": 9, "mode": "usb", "time": 1793785800.1}
+```
+
+### 8.4 `nbtx.status`
+
+```json
+{
+  "type": "nbtx.status", "time": 1793785800.2, "available": true, "state": "on_air", "controller": 9, "reason": "on air: usb",
+  "mode": "usb", "freq_hz": 2400250000, "rf_range_hz": [2400250300, 2400252700], "downlink_hz": 10489750000,
+  "tx_lo_hz": 2401250000, "nco_hz": -1000000,
+  "atten_db": 40, "pa": "on", "level_db": -1,
+  "levels": {"mic_peak_db": -12.3,          // microphone x gain, dBFS (above 0: clipped; mic_clipping)
+             "out_peak_db": -1.0,           // IQ output peak
+             "limiter_db": 0.0, "compressor_db": 6.2, "mic_clipping": false},
+  "on_air_s": 12.4, "timeout_left_s": 587.6, "arm_expires_in_s": null, "heartbeat_age_s": 0.4,
+  "core": {"rate": 48000, "queued_ms": 60.1, "written": 595200, "read": 592320, "underruns": 0, "short_writes": 0, "version": 65536},
+  "mic": {"buffer_ms": 82.5, "target_ms": 80, "stats": {"blocks": 620, "samples": 148800, "underruns": 0, "dropped": 0, "seq_gaps": 0, "not_on_air": 0}},
+  "cw": {"pending": "DE M0ABC K", "current": "Q", "sent": "CQ CQ", "sent_total": 5, "pending_s": 3.1, "keyed": true, "wpm": 20},
+  "ft8": {"mode": "FT8", "enabled": true, "text": "CQ M0ABC IO91", "parity": "even", "audio_hz": 1500,
+          "transmitting": {"slot": 1793785800, "text": "CQ M0ABC IO91", "dt": 0.0}, "next_slot": 1793785830, "sent": 3},
+  "radio": { ... the AD9363 TX state ... },
+  "error": null
+}
+```
+
+Off: `{"type", "time", "available", "state": "off", "controller", "reason", "arm_expires_in_s": null, "dac_owner", "error"}`.
+
+### 8.5 `--sim`
+
+The simulated iqtx core plays its ring in real time and the simulated
+narrowband receiver (6) hears it as the transponder would return it, 50
+ms later: at IF = TX RF + `xpdr_offset_hz` - `radio.lnb_lo_hz` (the dial
+2400.250 MHz comes back at 10489.750 MHz) and at TX full scale -
+attenuation - `hardware.sim_nbtx_loss_db` (30) dBFS. A session tuned to
+the downlink hears the own SSB / CW / tones; the background FT8 / FT4
+decoder decodes the own messages. (DATV transmit's simulation feeds the
+DVB-S2 receiver instead, 7.6.)
+
+### 8.6 Hardware status
+
+Protocol 1.11 is implemented and tested against the simulated core
+(`tests/nbtx_e2e.rs`); the board driver waits for the iqtx core's
+register map (`regs/iqtx.toml`): until then `available` is false on the
+board.
+
+---
+
 ## Changelog
 
 * v1 draft (2026-11-04): first version.
@@ -2509,3 +2759,12 @@ note = "TX1 SMA, power meter, 2026-11-18"
   `age_s`; null before the first). Hints that did not lock are counted
   per round (the header search passes and the sweep that ends them)
   instead of per sweep pass. New `info` events when the sweep starts.
+* v1.11 (2026-11-18): narrowband transmit (section 8). Additions only:
+  `/ws/nbtx` (admin; `nbtx.arm`, `nbtx.on_air`, `nbtx.release`,
+  `nbtx.off`, `nbtx.heartbeat`, `nbtx.cw`, `nbtx.ft8`; binary kind 18,
+  microphone audio, int16 mono 12 kHz), REST `GET /api/nbtx`, `GET` /
+  `PUT /api/nbtx/config`, `GET /api/nbtx/status`, `POST /api/nbtx/off`;
+  `nbtx.state` and `nbtx.config` to every `/ws` client; the `[nbtx]`
+  config section and `hardware.sim_nbtx_loss_db`; `/api/info` `nbtx`.
+  Narrowband and DATV transmit hold the DAC exclusively: arming one while
+  the other holds it gives `busy` (also DATV's `tx.arm`).

@@ -44,7 +44,7 @@ pub fn role_of(app: &App, headers: &HeaderMap, query: Option<&str>) -> Role {
     app.sessions.role(token_from(headers, query).as_deref())
 }
 
-fn require(app: &App, headers: &HeaderMap, need: Role) -> Result<Role, ApiError> {
+pub(crate) fn require(app: &App, headers: &HeaderMap, need: Role) -> Result<Role, ApiError> {
     let r = role_of(app, headers, None);
     if r >= need {
         Ok(r)
@@ -92,10 +92,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/tx/{n}/config", get(tx_config_get).put(tx_config_put))
         .route("/api/tx/{n}/status", get(tx_status))
         .route("/api/tx/{n}/off", post(tx_off))
+        .route("/api/nbtx", get(crate::nbtx::rest::get))
+        .route("/api/nbtx/config", get(crate::nbtx::rest::config_get).put(crate::nbtx::rest::config_put))
+        .route("/api/nbtx/status", get(crate::nbtx::rest::status))
+        .route("/api/nbtx/off", post(crate::nbtx::rest::off))
         .route("/cert.pem", get(cert_pem))
         .route("/cert.crt", get(cert_crt))
         .route("/ws", get(crate::ws::handler))
-        .route("/ws/tx", get(crate::ws_tx::handler));
+        .route("/ws/tx", get(crate::ws_tx::handler))
+        .route("/ws/nbtx", get(crate::nbtx::ws::handler));
     let r = if web_root.is_empty() {
         r.fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
     } else {
@@ -127,6 +132,7 @@ async fn info(State(app): State<Arc<App>>) -> ApiResult {
         "spectrum": {"source": spec.kind, "bins": spec.bins, "fps_max": 60},
         "tx_slots": app.tx.iter().map(|t| json!({"slot": t.shared.slot, "available": t.shared.available})).collect::<Vec<_>>(),
         "tx_sym_rates": crate::config::TX_SYM_RATES,
+        "nbtx": {"available": app.nbtx.shared.available},
         "clock": {"mono_us": mono_us(), "wall_us": unix_us()},
     }))
 }

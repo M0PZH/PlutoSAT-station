@@ -410,6 +410,11 @@ impl Generator {
         (s - 2.0) * 3f64.sqrt()
     }
 
+    /// Band time of the next sample, s.
+    pub fn time(&self) -> f64 {
+        self.t
+    }
+
     /// The samples the channel produces in `dt` seconds (fractions carried).
     pub fn samples_for(&mut self, dt: f64) -> usize {
         let x = dt * self.fout + self.frac;
