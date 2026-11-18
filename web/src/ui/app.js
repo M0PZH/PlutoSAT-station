@@ -226,7 +226,7 @@ export async function startApp(root, session) {
   probeSupport().then((sup) => {
     store.support = sup;
     const notes = [];
-    if (!sup.secure) notes.push('This page is not a secure context (plain HTTP to a LAN address), so the browser disables WebCodecs and AudioWorklet: no video or audio. Open the station over HTTPS, or through an SSH tunnel at http://localhost:8080.');
+    if (!sup.secure) notes.push(`This page is not a secure context (plain HTTP to a LAN address), so the browser disables WebCodecs and AudioWorklet: no video or audio. Open the station over HTTPS instead: https://${location.hostname}/ (the station serves it with a self-signed certificate; accept it once in this browser).`);
     else {
       if (!sup.videoDecoder) notes.push('This browser has no WebCodecs video decoder: no video (use a current Chrome, Edge or Safari).');
       if (!sup.audioDecoder) notes.push(sup.worklet && sup.audio?.MP2
