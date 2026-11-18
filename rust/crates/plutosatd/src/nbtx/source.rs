@@ -59,9 +59,15 @@ impl MicBuf {
         self.target + (0.3 * MIC_RATE) as usize
     }
 
+    /// Empty the buffer and start the statistics over (at the start of a
+    /// transmission: blocks between two are not pushed, so the sequence
+    /// continues from the next one received, and the counters describe
+    /// this transmission).
     pub fn clear(&mut self) {
         self.q.clear();
         self.priming = true;
+        self.last_seq = None;
+        self.stats = MicStats::default();
     }
 
     /// Audio held, ms.
@@ -479,6 +485,11 @@ mod tests {
         assert_eq!(m.stats.seq_gaps, 1);
         assert!(m.level_ms() <= 50.0 + 1e-9, "{}", m.level_ms());
         assert!(m.stats.dropped > 0);
+        // a new transmission: the sequence continues wherever the client is
+        // (no gap), the counters start over
+        m.clear();
+        m.push(40, &[0; 10]);
+        assert_eq!((m.stats.seq_gaps, m.stats.underruns, m.stats.blocks), (0, 0, 1));
     }
 
     #[test]

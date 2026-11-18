@@ -241,6 +241,11 @@ impl<R: RegIo + Send, B: RegIo + Send> IqTxHw for PlIqTx<R, B> {
     }
 
     fn queued(&self) -> usize {
+        // before the first start WPTR is ours (0) and RPTR the core's from
+        // an earlier run (e.g. the iqtx tool's): no difference to report
+        if !self.running {
+            return 0;
+        }
         (self.wptr.wrapping_sub(self.rd(self.m.rptr)) / 4) as usize
     }
 
@@ -324,7 +329,11 @@ mod tests {
         let m = Map::of(c).unwrap();
         let regs = mock(c);
         let ring = Arc::new(MockRegs::new(1 << 20));
+        // RPTR left by an earlier run (e.g. the iqtx tool): nothing queued before the start
+        regs.poke(m.rptr.offset, 0x0123_4540);
         let mut d = PlIqTx::new(c, regs.clone(), ring.clone(), 0x3E70_0000, None).unwrap();
+        assert_eq!(d.queued(), 0);
+        regs.poke(m.rptr.offset, 0);
         assert_eq!(d.rate(), 48000.0);
         assert_eq!(d.capacity(), ((1 << 20) - 64) / 4);
         regs.clear_log();
