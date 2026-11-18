@@ -5,7 +5,7 @@
 //! `nbtx.state`, `nbtx.ft8_tx` / `nbtx.ft8_done`. When it closes, TX stops.
 
 use super::slot::NbTx;
-use super::source::ft8_check;
+use super::source::{ft8_check, Ft8Wave};
 use crate::api::{role_of, ApiError};
 use crate::app::App;
 use crate::auth::Role;
@@ -193,14 +193,29 @@ fn cw(n: &NbTx, v: &Value) -> Result<Value, TxError> {
 /// `nbtx.ft8`: message, parity, enable, halt.
 fn ft8(n: &NbTx, v: &Value) -> Result<Value, TxError> {
     let cfg = n.shared.config();
+    // a new message's waveform is made here, before the transmit thread's
+    // lock is taken: making it takes longer than the ring's lead
+    let fmode = cfg.mode.ft8_mode().unwrap_or(n.shared.inputs.ft8.lock().unwrap().mode);
+    let text = match v.get("text").map(|t| t.as_str()) {
+        None => None,
+        Some(Some(s)) if !s.trim().is_empty() => {
+            let t = ft8_check(fmode, s).map_err(|e| TxError::new(400, "invalid", e))?;
+            let w = Ft8Wave::new(fmode, &t, cfg.ft8_audio_hz).map_err(|e| TxError::new(400, "invalid", e))?;
+            Some(Some((t, w)))
+        }
+        Some(_) => Some(None),
+    };
     let mut f = n.shared.inputs.ft8.lock().unwrap();
     if let Some(m) = cfg.mode.ft8_mode() {
         f.set_mode(m, cfg.ft8_audio_hz);
     }
-    if let Some(t) = v.get("text") {
-        f.text = match t.as_str() {
-            Some(s) if !s.trim().is_empty() => Some(ft8_check(f.mode, s).map_err(|e| TxError::new(400, "invalid", e))?),
-            _ => None,
+    if let Some(t) = text {
+        f.text = match t {
+            Some((t, w)) => {
+                f.offer(w);
+                Some(t)
+            }
+            None => None,
         };
     }
     match v["parity"].as_str() {

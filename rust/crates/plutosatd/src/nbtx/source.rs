@@ -13,7 +13,7 @@ use plutosat_dsp::nbmod::{CwKeyer, Limiter, Sideband, SsbConfig, SsbMod, ToneGen
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 type C32 = [f32; 2];
 
@@ -122,9 +122,34 @@ struct Cur {
     /// UTC of its first sample, s.
     t0: f64,
     text: String,
-    wave: Vec<C32>,
+    wave: Arc<Vec<C32>>,
+    /// The next sample of `wave` to send: the transmission is played
+    /// sample by sample from its start (the blocks' `t0` only find the
+    /// start; it jitters with the ring fill and would repeat or skip
+    /// samples, i.e. phase jumps, if it indexed the waveform).
+    next: usize,
     /// Halting: the ramp-down position.
     halt: Option<usize>,
+}
+
+/// A waveform made ahead of its transmission: making one takes longer
+/// than the ring's lead (tens of ms on the board's ARM), so it must not be
+/// made at the start of a slot in the transmit thread.
+pub struct Ft8Wave {
+    mode: plutosat_ft8::Mode,
+    text: String,
+    audio_hz: f64,
+    wave: Arc<Vec<C32>>,
+}
+
+impl Ft8Wave {
+    pub fn new(mode: plutosat_ft8::Mode, text: &str, audio_hz: f64) -> Result<Ft8Wave, String> {
+        Ok(Ft8Wave { mode, text: text.to_string(), audio_hz, wave: Arc::new(ft8_wave(mode, text, audio_hz)?) })
+    }
+
+    fn is_for(&self, mode: plutosat_ft8::Mode, text: &str, audio_hz: f64) -> bool {
+        self.mode == mode && self.text == text && self.audio_hz == audio_hz
+    }
 }
 
 /// The FT8 / FT4 scheduler: sends `text` in every slot of `parity` (even:
@@ -139,6 +164,8 @@ pub struct Ft8Tx {
     pub parity: u8,
     pub enabled: bool,
     cur: Option<Cur>,
+    /// The waveform of the next transmission, made ahead ([`Ft8Wave`]).
+    prepared: Option<Ft8Wave>,
     pub sent: u64,
     events: Vec<Value>,
 }
@@ -173,7 +200,22 @@ pub fn ft8_wave(mode: plutosat_ft8::Mode, text: &str, audio_hz: f64) -> Result<V
 
 impl Ft8Tx {
     pub fn new(mode: plutosat_ft8::Mode, audio_hz: f64) -> Ft8Tx {
-        Ft8Tx { mode, audio_hz, text: None, parity: 0, enabled: false, cur: None, sent: 0, events: Vec::new() }
+        Ft8Tx { mode, audio_hz, text: None, parity: 0, enabled: false, cur: None, prepared: None, sent: 0, events: Vec::new() }
+    }
+
+    /// Offer a waveform made outside the transmit thread (used when it
+    /// matches the mode, text and audio offset at the start).
+    pub fn offer(&mut self, w: Ft8Wave) {
+        self.prepared = Some(w);
+    }
+
+    /// The waveform for (mode, text, audio_hz): the prepared one, or made
+    /// now.
+    fn wave_for(&mut self, text: &str) -> Result<Arc<Vec<C32>>, String> {
+        if !self.prepared.as_ref().is_some_and(|w| w.is_for(self.mode, text, self.audio_hz)) {
+            self.prepared = Some(Ft8Wave::new(self.mode, text, self.audio_hz)?);
+        }
+        Ok(self.prepared.as_ref().unwrap().wave.clone())
     }
 
     /// Change mode (FT8 / FT4) or audio offset: a transmission in progress
@@ -239,6 +281,16 @@ impl Ft8Tx {
         let p = self.period();
         let late_max = p / 10.0;
         let mut active = false;
+        // between transmissions: make the next one's waveform now (in the
+        // silence: a late block here is only a late block of zeros)
+        if self.cur.is_none() && self.enabled {
+            if let Some(text) = self.text.clone() {
+                if let Err(e) = self.wave_for(&text) {
+                    self.enabled = false;
+                    self.events.push(json!({"type": "error", "code": "invalid", "message": format!("FT8: {e}")}));
+                }
+            }
+        }
         for k in 0..n {
             let t = t0 + k as f64 / FS_BB;
             if self.cur.is_none() && self.enabled {
@@ -246,12 +298,12 @@ impl Ft8Tx {
                     let slot = (t / p).floor();
                     let pos = t - slot * p - 0.5;
                     if (slot as i64).rem_euclid(2) == self.parity as i64 && (0.0..late_max).contains(&pos) {
-                        match ft8_wave(self.mode, &text, self.audio_hz) {
+                        match self.wave_for(&text) {
                             Ok(wave) => {
                                 self.sent += 1;
                                 self.events.push(json!({"type": "nbtx.ft8_tx", "slot": slot * p, "mode": self.mode.name(),
                                     "text": text, "audio_hz": self.audio_hz, "dt": crate::util::round(pos, 3), "start": crate::util::round(t, 3)}));
-                                self.cur = Some(Cur { slot_t: slot * p, t0: t, text, wave, halt: None });
+                                self.cur = Some(Cur { slot_t: slot * p, t0: t, text, wave, next: 0, halt: None });
                             }
                             Err(e) => {
                                 self.enabled = false;
@@ -263,7 +315,8 @@ impl Ft8Tx {
             }
             let mut v = [0.0f32; 2];
             if let Some(c) = self.cur.as_mut() {
-                let i = ((t - c.t0) * FS_BB).round() as usize;
+                let i = c.next;
+                c.next += 1;
                 let done = match c.halt.as_mut() {
                     Some(h) if *h >= HALT_RAMP => true,
                     _ => i >= c.wave.len(),
@@ -579,5 +632,47 @@ mod tests {
         assert!(!ch.produce(240, 0.0, &inp, &mut out));
         inp.cw.lock().unwrap().push_text("E");
         assert!(ch.produce(240, 0.0, &inp, &mut out));
+    }
+
+    /// The blocks' air times jitter with the ring fill (the transmit
+    /// thread's clock reads): the transmission must still go out sample by
+    /// sample, without repeats or skips (phase jumps: splatter, and an
+    /// interpolator overshoot above the set level, seen on the board).
+    #[test]
+    fn ft8_plays_every_sample_once_with_jittered_blocks() {
+        let mode = plutosat_ft8::Mode::Ft8;
+        let text = "CQ DL1ABC JO62";
+        let c = NbTxConfig { mode: NbTxMode::Ft8, level_db: -1.0, ..Default::default() };
+        let inp = Inputs::new(&c);
+        {
+            let mut f = inp.ft8.lock().unwrap();
+            f.offer(Ft8Wave::new(mode, text, c.ft8_audio_hz).unwrap());
+            f.text = Some(text.into());
+            f.enabled = true;
+        }
+        let mut f = Ft8Tx::new(mode, c.ft8_audio_hz);
+        f.text = Some(text.into());
+        f.enabled = true;
+        let mut ch = Chain::new(&c, 48000.0).unwrap();
+        let (mut out, mut bb) = (Vec::new(), Vec::new());
+        let slot = 1_800_000_000.0;
+        let mut peak = 0.0f32;
+        for b in 0..700 {
+            // 20 ms blocks, their start time off by up to +-2.5 ms
+            let jitter = (((b * 7919) % 11) as f64 - 5.0) * 0.5e-3;
+            let t = slot + 0.3 + b as f64 * 0.02 + jitter;
+            out.clear();
+            ch.produce(240, t, &inp, &mut out);
+            if b > 5 {
+                peak = peak.max(ch.take_levels().out_peak);
+            }
+            f.fill(t, 240, &mut bb);
+        }
+        assert_eq!((inp.ft8.lock().unwrap().sent, f.sent), (1, 1));
+        assert!(20.0 * peak.log10() < -0.95, "output peak {} dBFS (level -1)", 20.0 * peak.log10());
+        // the waveform from its first sample, contiguous
+        let wave = ft8_wave(mode, text, c.ft8_audio_hz).unwrap();
+        let first = bb.iter().position(|v| v[0] != 0.0 || v[1] != 0.0).unwrap();
+        assert!(bb[first..first + wave.len() - 1] == wave[1..], "every sample once, in order");
     }
 }
