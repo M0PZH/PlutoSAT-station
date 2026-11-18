@@ -1,0 +1,16 @@
+[package]
+name = "plutosat-rade"
+version = "0.1.0"
+edition = "2021"
+description = "PlutoSAT RADE V1 (FreeDV radio autoencoder) for the browser: rade_c + opus FARGAN compiled to wasm32"
+license = "BSD-2-Clause"
+publish = false
+build = "build.rs"
+
+# Only the wasm32 build carries code: build.rs compiles the C sources
+# (fetch-sources.sh) with clang for wasm32-unknown-unknown; on other targets
+# the crate is empty, so `cargo test --workspace` needs no C sources.
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]

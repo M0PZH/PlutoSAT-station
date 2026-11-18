@@ -1,0 +1,28 @@
+# C sources of the RADE V1 build (paths relative to third_party/), shared by
+# build.rs (wasm32) and csrc/build-native.sh (host reference build).
+rade_c/src/rade_api.c
+rade_c/src/rade_enc.c
+rade_c/src/rade_dec.c
+rade_c/src/rade_enc_data.c
+rade_c/src/rade_dec_data.c
+rade_c/src/rade_dsp.c
+rade_c/src/rade_ofdm.c
+rade_c/src/rade_bpf.c
+rade_c/src/rade_acq.c
+rade_c/src/rade_tx.c
+rade_c/src/rade_rx.c
+opus/dnn/burg.c
+opus/dnn/freq.c
+opus/dnn/fargan.c
+opus/dnn/fargan_data.c
+opus/dnn/lpcnet_enc.c
+opus/dnn/lpcnet_tables.c
+opus/dnn/nnet.c
+opus/dnn/nnet_default.c
+opus/dnn/parse_lpcnet_weights.c
+opus/dnn/pitchdnn.c
+opus/dnn/pitchdnn_data.c
+opus/celt/kiss_fft.c
+opus/celt/mathops.c
+opus/celt/celt_lpc.c
+opus/celt/pitch.c

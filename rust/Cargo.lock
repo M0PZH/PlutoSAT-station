@@ -705,6 +705,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "plutosat-rade"
+version = "0.1.0"
+
+[[package]]
 name = "plutosat-regs"
 version = "0.1.0"
 dependencies = [

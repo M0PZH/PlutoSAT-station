@@ -1,0 +1,22 @@
+plutosat-rade builds third-party code that is not stored in this repository;
+fetch-sources.sh downloads it at pinned commits (SHA-256 checked) and the
+WebAssembly module (js/plutosat_rade.wasm, not committed) contains it:
+
+- rade_c (https://github.com/freedv/rade_c, commit be66f39): the C port of
+  RADE V1 / V2 and the RADE V1 model weights (rade_enc_data.c,
+  rade_dec_data.c, exported from a drowe67/radae checkpoint).
+  BSD 2-Clause licence, Copyright (c) 2024 David Rowe, (c) 2026 Peter B
+  Marks (see its LICENSE and file headers).
+- Opus (https://github.com/xiph/opus, commit 940d4e5): the LPCNet feature
+  extractor, PitchDNN, the FARGAN vocoder and the DNN runtime (dnn/, celt/).
+  BSD 3-Clause licence, Copyright 2001-2023 Xiph.Org, Skype Limited,
+  Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+  Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon (opus's COPYING).
+- The Opus DNN model data (opus_data-4ed9445b...tar.gz from media.xiph.org):
+  the FARGAN and PitchDNN weights as C tables, same BSD 3-Clause licence.
+
+csrc/opus-vec-wasm.diff changes opus's dnn/vec.h to use
+csrc/include/rade_vec_wasm.h (wasm SIMD versions of two functions);
+rade_c's src/opus-nnet.{c,h}.diff is applied as rade_c's own build does.
+The PlutoSAT files in this crate are under the BSD 2-Clause licence like
+rade_c.
