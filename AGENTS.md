@@ -13,8 +13,9 @@ Station specifics:
   - `plutosat-dsp` (Rust ports of the C tools, golden-tested against them);
   - `plutosat-cli` (`plutosat`);
   - `plutosatd` (daemon);
-  - `plutosat-ft8`.
-- **Building:** set `PLUTOSAT_REGS` and `PLUTOSAT_FW` to the superproject (or a worktree of it), plus `PLUTOSAT_PYTHON` to its `dvbs2/.venv/bin/python`. Test with `PLUTOSAT_GOLDEN_REQUIRED=1 cargo test --workspace --release`. Board build: `--target armv7-unknown-linux-musleabihf`.
+  - `plutosat-ft8`;
+  - `plutosat-rade` (RADE V1: wasm for the browser, native for plutosatd's recorder, `docs/rade.md`).
+- **Building:** set `PLUTOSAT_REGS` and `PLUTOSAT_FW` to the superproject (or a worktree of it), plus `PLUTOSAT_PYTHON` to its `dvbs2/.venv/bin/python`. Test with `PLUTOSAT_GOLDEN_REQUIRED=1 cargo test --workspace --release`. plutosatd's default `rade` feature (the recorder's RADE mode) compiles rade_c + opus with clang: run `crates/plutosat-rade/fetch-sources.sh` once (pinned, checksummed, into the gitignored `third_party/`), or build with `--no-default-features`. Board build: `--target armv7-unknown-linux-musleabihf`.
 - **Web `web/`:**
   - built on HamUI (`github:M0PZH/HamUI#<commit>`): fix HamUI bugs upstream and repin; don't patch around them;
   - `npm ci && npm test && npm run build`;
