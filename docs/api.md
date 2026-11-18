@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.11)
+# plutosatd API (protocol version 1.14)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -32,10 +32,12 @@ waterfall. Milestone M5 adds DATV transmit (section 7): one TX slot fed by
 the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
 TS at the channel capacity. Protocol 1.11 adds narrowband transmit
 (section 8): SSB, CW, FT8 / FT4 and test tones through the PL IQ
-transmitter, exclusive with DATV transmit. Clients must ignore unknown JSON fields,
+transmitter, exclusive with DATV transmit. Protocol 1.14 adds the
+QO-100 beacon lock (section 6.7): a narrowband channel parked on a beacon
+measures the LNB's drift, and every receiver takes it out. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
 
-The protocol version is 1, minor version 11 (`hello.protocol_minor`, see
+The protocol version is 1, minor version 14 (`hello.protocol_minor`, see
 the changelog): additions only; a 1.0 client that reads the header length
 of the binary messages (as section 3.4 asks) keeps working.
 
@@ -161,7 +163,9 @@ Others are rejected with `400`.
   "rssi1_db": 90.1,                 // read-only, may be null (rx1, the narrowband polarisation)
   "tx2_atten_db": 89.75,            // read-only, may be null: the unused second TX output (below)
   "loopback": "off",                // read-only: the AD9363 BIST loopback (debugfs loopback), below
-  "lnb_lo_hz": 9750000000           // LNB LO: downlink (RF) = IF + lnb_lo_hz; only for display, one plan for all users
+  "lnb_lo_hz": 9750000000,          // LNB LO: downlink (RF) = IF + lnb_lo_hz; only for display, one plan for all users
+  "beacon": {"enabled": true, "state": "locked", "locked": true,      // 1.14, read-only: the beacon lock (6.7)
+             "correction_hz": 12.3, "snr_db": 34.0, "beacon": "centre"}
 }
 ```
 
@@ -427,6 +431,7 @@ data with the header of section 3.4.
 | `radio` | AD9363 settings | JSON `radio` | on change |
 | `events` | log-style events | JSON `event` | on occurrence |
 | `ft8` | the background FT8 / FT4 decoder (section 6.5) | JSON `ft8.decodes` (+ `ft8.status`) | one per slot (15 s / 7.5 s) |
+| `beacon` | the beacon lock (section 6.7, 1.14) | JSON `beacon.status` | 1 per s (latest only), and on a change |
 | `tx0.status` | transmitter status (section 7.5) | JSON `tx.status` | 5 Hz while armed / on air, 1 Hz off |
 | `tx0.video`, `tx0.audio` | preview: the TS being sent, demultiplexed (section 7.6) | binary kinds 1, 2, source 128 (+ JSON `tx.media`) | as sent |
 
@@ -516,6 +521,9 @@ request's type) and `id` (the request's `id`, null without one).
   "pls": { ... },                  // the PLS decoder, see below (null: core < 1.2)
   "sym_rate": 333000,
   "offset_hz": 1250000,
+  "offset_applied_hz": 1250012.3,  // 1.14: what the DDC removes: offset_hz + lnb_correction_hz (DDC_FINC resolution 2.8 mHz)
+  "lnb_correction_hz": 12.3,       // 1.14: the beacon lock's correction the slot applies (6.7; 0 without)
+  "beacon": { ... },               // 1.14: the beacon lock's short status (as in GET /api/radio), null: none
   "freq_hz": -1834.2,              // carrier frequency offset the receiver tracks (null when not locked)
   "esn0_db": 9.4,                  // from the symbol amplitude / energy (null when not locked)
   "mer_db": 9.1,                   // from the constellation snapshot (null when not locked)
@@ -1182,6 +1190,25 @@ freq_max_hz = 3100
 history = 1000                # decodes kept for GET /api/ft8/decodes
 nice = 10                     # of the decoder thread
 
+[beacon]                      # QO-100 beacon lock (section 6.7; admin: PUT /api/beacon)
+enabled = false
+beacon = "centre"             # "lower" (CW, 10489.500 MHz), "centre" (400 bit/s BPSK, 10489.750), "upper" (CW, 10490.000), "custom"
+freq_hz = 739750000           # custom: nominal frequency, IF Hz
+modulation = "bpsk"           # custom: "carrier" (plain or on-off keyed), "fsk" (F1A) or "bpsk"
+fsk_shift_hz = -400           # F1A beacons: the key-up tone relative to the nominal (key-down) one
+time_constant_s = 20          # loop time constant
+avg_s = 1.0                   # tracking: averaging per measurement
+track_hz = 200                # tracking: +- span around the prediction
+search_avg_s = 2.0            # search: averaging per attempt
+search_hz = 10000             # search: +- span around the nominal frequency (BPSK <= 10 kHz, else <= 18 kHz)
+max_step_hz = 0.05            # largest correction step per 10 ms (drift + catch-up; 0.001 .. 0.1)
+slew_hz_s = 0.5               # catch-up rate on top of the drift
+hysteresis_hz = 0.25          # catch up once the correction is this far off
+max_correction_hz = 20000     # largest correction
+min_snr_db = 10               # measurements below: misses (dB per estimator bin)
+lost_s = 60                   # without a good measurement this long: search again
+apply_datv = true             # correct the DATV receive slots too
+
 [tx]                          # DATV transmit (section 7): the slot config, plus
 enabled = true
 freq_hz = 2405500000          # carrier (uplink) centre
@@ -1231,13 +1258,17 @@ mode = "board"                # "board" or "sim" (simulated cores, for front-end
 # sim2_modcod = "qpsk3/4"     #   sim2_pilots = true, sim2_sym_rate = 333000,
 # sim2_offset_hz = 1250000    #   sim2_esn0_db = 7
 # sim_nbtx_loss_db = 30       # sim: narrowband TX full scale at 0 dB attenuation reaches the receiver at -30 dBFS
+# sim_lnb_offset_hz = 0       # sim: the LNB's frequency error (6.7): every downlink signal arrives this far off,
+# sim_lnb_drift_hz_s = 0      #   drifting this fast, plus a random walk of this RMS per sqrt(s)
+# sim_lnb_walk_hz = 0
 ```
 
 `plutosatd --sim` runs the whole daemon against simulated hardware on a
 Linux host (macOS untested) (a fake DVB-S2 receiver that "receives" `sim_ts` or a
 generated test stream, a simulated spectrum, a fake AD9363, a fake nbiq
 core with a synthetic QO-100 narrowband transponder: the CW beacons at
-10489.505 / 10489.995 MHz, a PSK beacon at 10489.750, keyed CW and
+10489.500 / 10490.000 MHz (F1A, 400 Hz shift; 1.14, before: on-off keyed at
+10489.505 / 10489.995), the 400 bit/s BPSK beacon at 10489.750, keyed CW and
 voice-like SSB stations, FT8 / FT4 near 10489.545 (section 6.5) over
 noise; its overview and zooms are FFTs of the
 simulated channel samples), with the same API, for front-end development.
@@ -1267,7 +1298,7 @@ filters, written to rings in DDR. The daemon uses them like this:
 
 | nbiq channel | rate | use |
 |---|---|---|
-| 0..3 | 48 kS/s | the users' receivers: one channel per session, at most 4 at once |
+| 0..3 | 48 kS/s | the users' receivers: one channel per session, at most 4 at once; background owners (the FT8 decoder, 6.5; the beacon lock, 6.7) take one each |
 | 4 | 600 kS/s | the overview of the transponder: the PL FFT's `nb.spectrum` (146.5 Hz bins, 600 kHz span) |
 
 A session demodulates on the ARM (USB, LSB, CW; AGC) and sends 12 kHz
@@ -1361,6 +1392,7 @@ sessions and statistics:
   "agc": ["fast", "medium", "slow", "off"],
   "defaults": { ... session settings ... },
   "smeter_cal_db": -24,     // 1.2: station S-meter calibration, admin (PUT /api/nb); the front end shows dBFS + this as dBm
+  "beacon": { ... },        // 1.14: the beacon lock's short status (as in GET /api/radio)
   "channel_table": [
     {"channel": 0, "state": "session", "owner": {"kind": "session", "id": 3}, "session": 3},
     {"channel": 1, "state": "free", "owner": null},
@@ -1598,6 +1630,186 @@ Busier slots cost more: plutosat-ft8's own measurements on this board
 20 m slot with 27 decodes at 2 passes (1.5 s with 1 pass): about a fifth
 of one core over the 15 s slot; FT4 with 15 signals 2.1 s per 7.5 s slot
 (28 %). The other core stays free. No blocks were dropped.
+
+### 6.7 Beacon lock (1.14)
+
+The LNB's crystal runs free: every downlink signal arrives off by the same
+amount `c`, which drifts slowly (thermally: Hz per second at most). The
+beacon lock parks a narrowband channel of its own on a beacon of the
+narrowband transponder, measures `c` (the beacon's IF minus its nominal
+IF) and takes it out of every receiver, so a station at a dial frequency
+stays at that dial frequency. **Receive only**: transmit frequencies
+(DATV and narrowband) are never corrected, the uplink does not pass the
+LNB. Everything runs on the ARM (`[beacon]`, off by default; `PUT
+/api/beacon` as admin).
+
+**Beacons** (AMSAT-DL's narrowband plan; `beacon`):
+
+| `beacon` | downlink | modulation | estimator |
+|---|---|---|---|
+| `"lower"` | 10489.500 MHz | CW, F1A (FSK) with 400 Hz shift | both tones' lines added (a two-line template), their interpolated frequencies averaged by power |
+| `"centre"` (default) | 10489.750 MHz | 400 bit/s BPSK | the squared signal's line at twice the offset (squaring removes the data) |
+| `"upper"` | 10490.000 MHz | CW, F1A, 400 Hz shift | as `"lower"` |
+| `"custom"` | `freq_hz` (IF) | `modulation`: `"carrier"` (plain or on-off keyed), `"fsk"`, `"bpsk"` | as above |
+
+The nominal IF is the downlink minus `radio.lnb_lo_hz`. For the F1A
+beacons the nominal frequency is taken as the key-down tone and the
+key-up tone as `fsk_shift_hz` (-400) from it; **which tone AMSAT-DL names
+the nominal frequency has not been checked on the air**: if it is the
+other one, every correction is 400 Hz off (set `fsk_shift_hz = 400`). The
+centre beacon has no such ambiguity, hence the default.
+
+**Channel.** One of the four user channels (channel table: `"reserved"`,
+owner `{"kind": "background", "name": "beacon"}`; with the FT8 decoder's
+channel too, two users fit), on the input of `nb.source`, kept open while
+the lock is enabled (the core stays open). It is centred on the nominal
+frequency; when the estimate gets more than 8 kHz from the channel centre
+the channel moves (to the nominal + the estimate rounded to 1 kHz; the
+analysis starts anew). With no channel free the lock waits (`state`
+`"waiting"`, the allocator's message in `error`) and retries every 3 s.
+
+**Estimator** (`beacon/est.rs`). Averaged periodograms are indifferent to
+the keying and to the data. *Search*: the whole 48 kS/s channel,
+8192-point Hann frames (5.9 Hz bins), averaged over `search_avg_s` (2 s),
+the strongest template within +-`search_hz` (10 kHz) of the channel
+centre. *Tracking*: mixed by the prediction (phase-continuous NCO),
+128-tap low-pass, decimated to 6 kS/s, 2048-point Hann frames zero-padded
+to 4096 (1.46 Hz grid; BPSK: 0.73 Hz in the offset), averaged over `avg_s`
+(1 s), the peak within +-`track_hz` (200 Hz) of the prediction,
+interpolated by a parabola through the logarithms of three bins. A
+measurement is dated at the middle of its window. `snr_db`: the
+template's power over the median bin, dB per bin. Unit tests (simulated
+beacons in noise, offsets -9 .. +8.5 kHz): the search within 3 Hz;
+tracking within 0.05 Hz (carrier), 0.2 Hz (keyed CW, F1A, BPSK at -80
+dBFS over -128 dBFS/Hz), 0.5 Hz (BPSK at about 10 dB SNR in 2.5 kHz, F1A
+at -90 dBFS); under a 2 Hz/s drift each measurement is the frequency at
+its window's middle within 0.3 Hz.
+
+**Loop** (`beacon/lp.rs`). A critically damped alpha-beta filter (the
+fading-memory filter of order 1, discount exp(-dt / `time_constant_s`))
+keeps the offset and its drift: a constant drift is followed without lag.
+Measurements below `min_snr_db` (10 dB) or more than 20 Hz (+ 2 Hz per
+second since the last good one) from the prediction are misses. States:
+`"searching"` -> (the search finds the beacon) `"locking"` -> (3 good
+tracking measurements in a row) `"locked"`; misses for more than 3 s make
+it `"holding"` (the prediction goes on with the last drift), and after
+`lost_s` (60 s) without a good measurement it searches again (the
+correction stays where it is). A miss while locking goes back to the
+search.
+
+**The correction** moves only while locked or holding. Every 10 ms (the
+narrowband thread's period) it moves by the estimated drift (so a station
+keeps its frequency while the LNB drifts) plus a catch-up towards the
+estimate of at most `slew_hz_s` (0.5 Hz/s), which starts once the
+correction is more than `hysteresis_hz` (0.25 Hz) off; no step is larger
+than `max_step_hz` (0.05 Hz; 0.001 .. 0.1). What a receiver hears move is
+the catch-up only: 0.5 Hz/s is 6.3 Hz over an FT8 transmission, which
+plutosat-ft8 decodes (10 of 10 with up to 8 Hz of drift over the
+transmission, none from 12 Hz: `tests/ft8_drift_survey.rs`). While nothing
+receives (no user session, no DATV slot running) the correction takes the
+estimate at once (a background decoder's channel may lose one slot to
+that). With the lock switched off the correction returns to 0 the same
+way. It is clamped to +-`max_correction_hz` (20 kHz; `out_of_range` in
+the status).
+
+**Who follows it.** The AD9363's RX LO is never retuned for it:
+
+* the narrowband sessions and background channels (FT8, and any later
+  background owner of a channel in the narrowband thread): the dial
+  frequency + `c` is received; the fine-tune NCO on the ARM (f64 phasor,
+  phase-continuous) takes each step; the channel's nbiq NCO moves only by
+  the usual recentring rule (passband more than `recentre_hz` from the
+  channel centre): one FINC write, applied in the DSP at the sample where
+  it lands;
+* the overview: its NCO follows when it is more than 20 Hz off (display
+  only: a seventh of a bin);
+* the DATV slots (`apply_datv`): the DDC removes `offset_hz` + `c`
+  (`rx.status` `offset_applied_hz`, `lnb_correction_hz`); the slot thread
+  follows `c` in steps of at most `max_step_hz` per poll (2 .. 5 ms), one
+  DDC_FINC write each; a slot that (re)starts takes it at once;
+* displayed frequencies are dial frequencies (actual - `c`): the
+  wideband and overview spectrum frames' centres, the zoom frames, the
+  sessions' `channel_centre_hz` (`tune_hz` relative to it).
+
+The digital offsets absorb any correction up to `max_correction_hz` (20
+kHz, at most 100 kHz): the nbiq NCOs and the DDCs cover the whole 12 MS/s
+band; a session or DATV signal within the correction of the band's edge
+is received clamped to the edge, as it would be without the lock.
+Retuning the LO for a larger LNB error is left to the operator (`PUT
+/api/radio`).
+
+**Phase continuity of the PL NCOs** (checked in the RTL, 2026-11-18).
+nbiq (`nbiq/rtl/nbiq_chan.sv`): `ph <= ph + finc` on every input sample;
+only `EN = 0` clears the accumulator; FINC (`nbiq_axi.sv`, channel
++0x04) is one 32-bit register written by one AXI write, so the new
+increment applies from one sample on, with no intermediate value. DVB-S2
+RX DDC (`dvbs2/rtl/dvbs2_rx_ddc.sv`): the same (`if (take) ph <= ph +
+finc`), the accumulator cleared only by the slot's or the core's reset
+(`ddc_rst`); DDC_FINC (slot bank +0x20) is one 32-bit register. A
+DDC_FINC of exactly 0 selects the bypass (`byp`), which adds 1 to the
+cosine (exact unity gain at phase 0) but does not clear the accumulator:
+an offset ramping through 0 Hz keeps its phase and changes the gain by
+1/32768 for that one value. The station's fine-tune NCO (`nb/dsp.rs`
+`TuneNco`) changes only its step. The simulated nbiq core keeps the
+signals' phases on small FINC moves too.
+
+`GET /api/beacon` (user): the status; `PUT /api/beacon` (admin): any of
+the `[beacon]` keys (`400` for invalid values, `409` to enable it without
+narrowband receive); returns the status with the new configuration;
+applied at once (a change of the beacon, its modulation or the
+estimator's settings restarts the search; the correction stays); not
+written to the configuration file.
+
+```json
+{
+  "enabled": true, "available": true,
+  "state": "locked",              // "off" | "waiting" | "error" | "searching" | "locking" | "locked" | "holding"
+  "locked": true,
+  "beacon": "centre", "modulation": "bpsk",
+  "beacon_hz": 739750000, "beacon_downlink_hz": 10489750000,
+  "channel": 2, "channel_centre_hz": 739750000.0,   // the beacon's channel (actual IF)
+  "correction_hz": 32.356,        // applied now by every receiver
+  "estimate_hz": 32.469,          // the loop's estimate now (null before the first lock)
+  "drift_hz_s": 0.2117,
+  "out_of_range": false,          // the estimate exceeds max_correction_hz
+  "snr_db": 34.0,                 // of the last measurement
+  "measured_hz": 32.871, "residual_hz": 0.635, "last_age_s": 0.8,   // the last measurement, its residual against the prediction
+  "measurements": 65, "misses": 0, "acquisitions": 1, "losses": 0,
+  "bin_hz": 0.732,                // the estimator's grid, Hz of offset
+  "error": null,
+  "config": { ... the [beacon] keys ... }
+}
+```
+
+WebSocket: subscribe to `beacon`: `{"type": "beacon.status", ...the
+status...}` on subscribing, once a second and on a change (latest only).
+The short form `{"enabled", "state", "locked", "correction_hz",
+"snr_db", "beacon"}` is in `GET /api/radio` / `PUT /api/radio`, `GET
+/api/nb` / `nb.config` and `rx.status` (`beacon`).
+
+**`--sim`**: `hardware.sim_lnb_offset_hz`, `sim_lnb_drift_hz_s` and
+`sim_lnb_walk_hz` make the simulated LNB's error (an offset, a drift and a
+random walk with Gaussian steps once a second); it moves every signal of
+the simulated narrowband band and the simulated DATV signals (not the
+simulated wideband spectrum's shape). The band carries the three beacons
+of the plan (F1A CW and BPSK as above).
+
+Measured in simulation (2026-11-18). The whole lock fed faster than real
+time (`beacon::tests`, 10 min each): an LNB 60 Hz off drifting 1.5 Hz/s
+with a random walk of 0.05 Hz per sqrt(s): every beacon caught up in
+under 300 s, then stayed within 0.54 .. 0.56 Hz (RMS 0.18 Hz); without the
+walk within 0.01 .. 0.03 Hz; a rough walk of 0.3 Hz per sqrt(s) wants a
+shorter time constant (5 s: within 1.3 Hz; 20 s: 2.6 Hz). An LNB 4.3 kHz
+off with nothing receiving: corrected within 15 s. End to end in real
+time (`tests/beacon_e2e.rs`: the daemon on the simulated cores, the LNB 8
+Hz off drifting 0.25 Hz/s, a USB session on a PSK31 signal, the FT8
+decoder, rx0 running; the lock switched on after 32 s): locked 5 s later,
+the correction caught up at 0.5 Hz/s; 3130 PSK31 symbols decoded without
+an error before, during and after the ramp, the carrier ending at 1000.85
+Hz (dial 1000 Hz below it), never moving more than 1 Hz in a second; FT8
+decoded in every slot, also during the ramp; rx0 locked throughout, its
+DDC moved in steps of at most 0.05 Hz, its frequency error from 17 Hz to
+below 1 Hz.
 
 
 ---
@@ -2777,3 +2989,15 @@ a register mock; not yet on the board. A daemon built without
   config section and `hardware.sim_nbtx_loss_db`; `/api/info` `nbtx`.
   Narrowband and DATV transmit hold the DAC exclusively: arming one while
   the other holds it gives `busy` (also DATV's `tx.arm`).
+* v1.14 (2026-11-18; 1.12 and 1.13 are left to other branches): the
+  beacon lock (section 6.7). Additions only: `GET` / `PUT /api/beacon`,
+  stream `beacon` (`beacon.status`), the `[beacon]` config section and
+  `hardware.sim_lnb_offset_hz` / `sim_lnb_drift_hz_s` / `sim_lnb_walk_hz`;
+  `beacon` (short status) in `GET /api/radio`, `GET /api/nb` /
+  `nb.config` and `rx.status`; `rx.status` `offset_applied_hz` and
+  `lnb_correction_hz`; channel table owner `{"kind": "background",
+  "name": "beacon"}`. With the lock on, the frequencies the daemon
+  reports for received signals are dial frequencies (actual IF minus the
+  correction): spectrum / zoom frame centres, `channel_centre_hz`. The
+  simulated band's CW beacons moved to the plan's 10489.500 / 10490.000
+  MHz and send F1A (FSK, 400 Hz shift).
