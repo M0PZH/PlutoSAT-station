@@ -21,7 +21,7 @@
 //! null packets, about half the restarts of RX core 1.3 with the right code
 //! go wrong: frame sync locked, every frame failing, no header decoded) it
 //! may be tried again, up to [`HINT_TRIES`] times per
-//! pass; confirmed but not decoding (a misread code) not in this pass.
+//! round; confirmed but not decoding (a misread code) not in this round.
 //! A hint that ends with that false lock's signature (frame sync locked,
 //! at least `fail_frames` failed frames, no PLS decode of a QPSK code with
 //! its pilots since it was loaded) is restarted in place, up to [`RESTARTS`] times in a row (each a
@@ -29,10 +29,22 @@
 //! pilots a moment ago, so the restart is the likelier way to its headers
 //! (the interrupted hypothesis, with the same pilots, tends to lock falsely
 //! as well).
-//! The ordinary scan keeps running underneath (it also sets the pilots the
-//! frame sync needs):
-//! MODCOD x pilots in `order`, with the dwell lengthened by `pls_count`
-//! frames and the early move after `fail_frames + pls_count` failed frames.
+//! Underneath, the scan sets the pilots the frame sync needs: the header
+//! search ([`Mode::Headers`]) alternates two probes, the found MODCOD (else
+//! the first of `order`) with its pilots and with the other ones, and
+//! waits for the decoder to name the code; a pass of the two that hears no
+//! usable header (no hint tried, no confirming decode: a signal too weak
+//! for the decoder, a false lock, a code misread as one this receiver
+//! cannot decode) is quiet, and `sweep_after` quiet passes in a row start
+//! one pass of the full sweep ([`Mode::Sweep`], MODCOD x pilots in
+//! `order`), as does a hint confirmed by the decoder whose frames do not
+//! decode (a misread code: the decoder names it again, only trying the
+//! codes finds the transmitted one); then the header search again. Probes
+//! and sweep steps get the dwell lengthened by `pls_count` frames and the
+//! early move after `fail_frames + pls_count` failed frames. Without the
+//! PLS decoder (or `sweep_after` 0) the sweep runs alone. Hints that did
+//! not lock count per round (the header search passes and the sweep that
+//! ends them).
 //! A code this receiver cannot decode (8PSK and up, short frames; `2 x
 //! pls_count` equal decodes) is reported ([`ScanStatus::unsupported`]), not
 //! tried. After a loss of lock the found code is kept for `relock_s`; with
@@ -81,6 +93,10 @@ pub struct ScanCfg {
     /// `--detect-count` of dvbs2-rx); codes this receiver cannot decode are
     /// reported after 2 x pls_count equal decodes in a row.
     pub pls_count: u32,
+    /// With the PLS decoder: header search passes (pilots off / on) in a
+    /// row without a usable header decode before one pass of the full
+    /// MODCOD x pilots sweep; 0: always the full sweep (protocol <= 1.8).
+    pub sweep_after: u32,
 }
 
 /// Common QO-100 MODCODs first.
@@ -99,6 +115,7 @@ impl Default for ScanCfg {
             order: DEFAULT_ORDER.iter().map(|s| s.to_string()).collect(),
             pls: true,
             pls_count: 3,
+            sweep_after: 3,
         }
     }
 }
@@ -116,6 +133,9 @@ impl ScanCfg {
         }
         if !(1..=100).contains(&self.pls_count) {
             return Err("scan.pls_count must be 1..100".into());
+        }
+        if self.sweep_after > 100 {
+            return Err("scan.sweep_after must be 0..100".into());
         }
         for m in &self.order {
             m.parse::<Modcod>().map_err(|e| format!("scan.order: {e}"))?;
@@ -172,16 +192,57 @@ pub struct Obs {
     /// sync is on headers. (A false lock on nearly identical frames may
     /// decode its wrong symbols consistently, but as other codes.)
     pub pls_decode: bool,
+    /// The latest confident data header decode since the previous update
+    /// (any code, any pilots), with its equal decodes in a row: for the
+    /// status only.
+    pub last: Option<(PlsDecode, u32)>,
 }
 
 /// A hypothesis that the PLS decoder confirms gets at most this many dwells.
 pub const CONFIRMED_DWELLS: f64 = 3.0;
 
-/// Tries of a hint per pass when the decoder does not confirm it.
+/// Tries of a hint per round when the decoder does not confirm it.
 pub const HINT_TRIES: u32 = 8;
 
 /// Restarts in place of a hint with a false lock's signature, in a row.
 pub const RESTARTS: u32 = 4;
+
+/// What the scan steps through while not locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// PLS decoder: a probe per pilot setting (the found MODCOD, else the
+    /// first of `order`), waiting for the decoder to name the code.
+    Headers,
+    /// All MODCOD x pilots hypotheses of `order` (no PLS decoder, or the
+    /// fallback after `sweep_after` header search passes without a usable
+    /// header decode).
+    Sweep,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Headers => "headers",
+            Mode::Sweep => "sweep",
+        }
+    }
+}
+
+/// The last confident PLS decode of a data header heard by the scan.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LastDecode {
+    /// "qpsk3/4", "8psk2/3", "reserved29", ...
+    pub modcod: String,
+    pub pilots: bool,
+    pub short: bool,
+    /// This receiver decodes it (QPSK, normal frames).
+    pub supported: bool,
+    pub confident: bool,
+    /// Equal decodes in a row.
+    pub run: u32,
+    /// Seconds since it was heard.
+    pub age_s: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Phase {
@@ -209,12 +270,34 @@ pub struct ScanStatus {
     /// The PLS decoder detected a MODCOD this receiver cannot decode
     /// (e.g. "8psk2/3", "qpsk3/4 short").
     pub unsupported: Option<String>,
+    /// "headers" (PLS: the pilots alternate, the decoder names the code)
+    /// or "sweep" (every MODCOD x pilots hypothesis).
+    pub mode: &'static str,
+    /// Header search passes in a row without a usable header decode, and
+    /// how many start a sweep (0: never in headers mode).
+    pub quiet_passes: u32,
+    pub sweep_after: u32,
+    /// The last confident data header decode heard while searching.
+    pub last_decode: Option<LastDecode>,
 }
 
 pub struct Scanner {
     cfg: ScanCfg,
     sym_rate: f64,
+    /// The full sweep.
     list: Vec<Hyp>,
+    /// The header search: the probe MODCOD with its pilots, then flipped.
+    probes: [Hyp; 2],
+    pub mode: Mode,
+    /// This pass heard a usable header decode: a hint was tried, or the
+    /// decoder confirmed the loaded hypothesis.
+    pass_heard: bool,
+    /// Header search passes in a row without one.
+    quiet: u32,
+    /// Why the last sweep started: a misread hint (else quiet passes).
+    pub sweep_misread: bool,
+    /// The last confident data header decode, its run and when.
+    last_decode: Option<(PlsDecode, u32, f64)>,
     pub phase: Phase,
     pub pass: u32,
     /// The hypothesis loaded in the core.
@@ -227,7 +310,7 @@ pub struct Scanner {
     pub detected: Option<Hyp>,
     /// The PLS hint being tried (it is `current`).
     hint: Option<Hyp>,
-    /// Hints that did not lock in this pass: tries without a confirming
+    /// Hints that did not lock in this round: tries without a confirming
     /// decode (the frame sync caught something else), or HINT_TRIES when
     /// the decoder confirmed it but its frames did not decode.
     failed_hints: Vec<(Hyp, u32)>,
@@ -251,6 +334,11 @@ pub struct Scanner {
     pub restarts: u64,
 }
 
+/// The header search's probes: `h`, then `h` with the other pilots.
+fn probes_for(h: Hyp) -> [Hyp; 2] {
+    [h, Hyp { pilots: !h.pilots, ..h }]
+}
+
 impl Scanner {
     /// A scan starting now (`t`): load [`Scanner::current`]. `pls`: the
     /// core has the PLS decoder (used if `cfg.pls`).
@@ -258,11 +346,18 @@ impl Scanner {
         let pls = pls && cfg.pls;
         let list: Vec<Hyp> =
             cfg.modcods().into_iter().flat_map(|m| [Hyp { modcod: m, pilots: false }, Hyp { modcod: m, pilots: true }]).collect();
+        let mode = if pls && cfg.sweep_after > 0 { Mode::Headers } else { Mode::Sweep };
         Scanner {
             cfg,
             sym_rate,
             current: list[0],
             found: list[0],
+            probes: probes_for(list[0]),
+            mode,
+            pass_heard: false,
+            quiet: 0,
+            sweep_misread: false,
+            last_decode: None,
             list,
             phase: Phase::Scanning { idx: 0, since: t },
             pass: 1,
@@ -300,7 +395,7 @@ impl Scanner {
     }
 
     /// A PLS detection: Some(hypothesis) to try now when it is a decodable
-    /// code other than the current one that has not failed in this pass.
+    /// code other than the current one that has not failed in this round.
     fn pls_detection(&mut self, d: PlsDecode, t: f64) -> Option<Hyp> {
         let Some(m) = d.qpsk() else {
             self.unsupported = Some(format!("{}{}", d.name(), if d.short { " short" } else { "" }));
@@ -319,6 +414,7 @@ impl Scanner {
             _ => 0,
         };
         self.hint = Some(h);
+        self.pass_heard = true;
         self.in_place = 0;
         self.phase = Phase::Scanning { idx: resume, since: t };
         self.consec_fail = 0;
@@ -339,21 +435,57 @@ impl Scanner {
         (4.0 * frame_s(self.current.pilots, self.sym_rate)).max(1.0)
     }
 
+    /// Hypotheses per pass of the current mode.
     pub fn count(&self) -> usize {
-        self.list.len()
+        self.hyps().len()
+    }
+
+    fn hyps(&self) -> &[Hyp] {
+        match self.mode {
+            Mode::Headers => &self.probes,
+            Mode::Sweep => &self.list,
+        }
+    }
+
+    /// The mode a new search starts in.
+    fn first_mode(&self) -> Mode {
+        if self.pls && self.cfg.sweep_after > 0 {
+            Mode::Headers
+        } else {
+            Mode::Sweep
+        }
     }
 
     fn goto(&mut self, idx: usize, t: f64) -> Option<Hyp> {
         let mut idx = idx;
-        if idx >= self.list.len() {
+        if idx >= self.hyps().len() {
             self.pass += 1;
             idx = 0;
-            self.failed_hints.clear();
+            match self.mode {
+                Mode::Headers => {
+                    // no hint, no confirmed probe: the decoder hears no
+                    // header it can name (a weak signal, a false lock, a
+                    // code it misreads as one this receiver cannot decode,
+                    // a misread hint that did not decode): after
+                    // sweep_after such passes try every code once
+                    self.quiet = if self.pass_heard { 0 } else { self.quiet + 1 };
+                    if self.quiet >= self.cfg.sweep_after {
+                        self.quiet = 0;
+                        self.mode = Mode::Sweep;
+                        self.sweep_misread = false;
+                    }
+                }
+                Mode::Sweep => {
+                    self.failed_hints.clear();
+                    self.mode = self.first_mode();
+                }
+            }
+            self.pass_heard = false;
         }
         self.phase = Phase::Scanning { idx, since: t };
         self.consec_fail = 0;
         self.confirmed = None;
-        let h = self.list[idx];
+        let h = self.hyps()[idx];
         let changed = h != self.current;
         self.current = h;
         changed.then_some(h)
@@ -363,6 +495,9 @@ impl Scanner {
     /// the core (restart it) when that changes, or the loaded one to
     /// restart it in place.
     pub fn update(&mut self, t: f64, o: Obs) -> Option<Hyp> {
+        if let Some((d, run)) = o.last {
+            self.last_decode = Some((d, run, t));
+        }
         self.load_heard |= o.pls_decode || o.pls_confirm || o.pls.is_some();
         if o.fs_locked {
             self.load_fs = true;
@@ -385,6 +520,11 @@ impl Scanner {
                 self.hint = None;
                 self.failed_hints.clear();
                 self.found = self.current;
+                // a hint while locked (the transmitter changed) resumes
+                // with the header search on the found code
+                self.probes = probes_for(self.current);
+                self.mode = self.first_mode();
+                (self.quiet, self.pass_heard) = (0, false);
             }
             return None;
         }
@@ -396,6 +536,7 @@ impl Scanner {
         if self.pls && o.pls_confirm {
             self.confirmed = Some(t);
             self.lost_ref = t;
+            self.pass_heard |= matches!(self.phase, Phase::Scanning { .. });
         }
         if o.fs_locked {
             self.consec_fail += o.failed_frames;
@@ -423,7 +564,7 @@ impl Scanner {
                         // hypothesis. Without a confirming decode the frame
                         // sync caught something else (it happens after a
                         // restart): it may be tried again; confirmed but
-                        // not decoding (a misread code): not in this pass
+                        // not decoding (a misread code): not in this round
                         let n = if self.confirmed.is_some() { HINT_TRIES } else { 1 };
                         let tries = match self.failed_hints.iter_mut().find(|(x, _)| *x == h) {
                             Some((_, k)) => {
@@ -435,6 +576,16 @@ impl Scanner {
                                 n
                             }
                         };
+                        // a misread code (confirmed, not decoding): the
+                        // decoder will name it again; only trying the codes
+                        // finds the transmitted one: the sweep, now
+                        if self.confirmed.is_some() && self.mode == Mode::Headers {
+                            self.mode = Mode::Sweep;
+                            self.sweep_misread = true;
+                            self.pass += 1;
+                            (self.quiet, self.pass_heard) = (0, false);
+                            return self.goto(0, t);
+                        }
                         // the false lock of the RX core: restart the hint
                         if self.confirmed.is_none() && self.false_lock() && self.in_place < RESTARTS && tries < HINT_TRIES {
                             self.in_place += 1;
@@ -467,10 +618,13 @@ impl Scanner {
                         let h = self.list.remove(p);
                         self.list.insert(0, h);
                     }
+                    self.probes = probes_for(found);
+                    self.mode = self.first_mode();
+                    (self.quiet, self.pass_heard) = (0, false);
                     self.pass = 1;
                     self.phase = Phase::Scanning { idx: 0, since: t };
                     self.consec_fail = 0;
-                    self.current = self.list[0];
+                    self.current = self.hyps()[0];
                     self.failed_hints.clear();
                     self.confirmed = None;
                     return Some(self.current).filter(|h| *h != loaded);
@@ -497,7 +651,7 @@ impl Scanner {
         match self.phase {
             Phase::Scanning { idx, since } => Some(ScanStatus {
                 index: idx,
-                count: self.list.len(),
+                count: self.count(),
                 pass: self.pass,
                 modcod: self.current.modcod.name().to_string(),
                 pilots: self.current.pilots,
@@ -506,6 +660,18 @@ impl Scanner {
                 pls: self.pls,
                 detected: self.hint.is_some(),
                 unsupported: self.unsupported.clone(),
+                mode: self.mode.name(),
+                quiet_passes: self.quiet,
+                sweep_after: if self.pls { self.cfg.sweep_after } else { 0 },
+                last_decode: self.last_decode.map(|(d, run, at)| LastDecode {
+                    modcod: d.name().to_string(),
+                    pilots: d.pilots,
+                    short: d.short,
+                    supported: d.qpsk().is_some(),
+                    confident: d.confident,
+                    run,
+                    age_s: (t - at).max(0.0),
+                }),
             }),
             _ => None,
         }
@@ -642,9 +808,17 @@ mod tests {
             // a decode of the loaded code confirms it
             let pls_confirm = pls.is_some_and(|d| !d.differs(s.current.modcod, s.current.pilots));
             let o = if s.current == truth && el > acq {
-                Obs { fs_locked: true, ok_frames: 1, failed_frames: 0, pls, pls_confirm, pls_decode: pls.is_some() }
+                Obs { fs_locked: true, ok_frames: 1, failed_frames: 0, pls, pls_confirm, pls_decode: pls.is_some(), last: None }
             } else if el > acq {
-                Obs { fs_locked: true, ok_frames: 0, failed_frames: (dt / tf).ceil() as u32, pls, pls_confirm, pls_decode: pls.is_some() }
+                Obs {
+                    fs_locked: true,
+                    ok_frames: 0,
+                    failed_frames: (dt / tf).ceil() as u32,
+                    pls,
+                    pls_confirm,
+                    pls_decode: pls.is_some(),
+                    last: None,
+                }
             } else {
                 Obs::default()
             };
@@ -672,7 +846,7 @@ mod tests {
                 let (t, s, loads) = run_pls(truth, code_of(truth), 1e6, cfg.clone(), 60.0);
                 assert!(t.is_finite(), "{mc} pilots {pilots} not found");
                 assert_eq!(s.current, truth);
-                assert_eq!(s.count(), 22);
+                assert_eq!(s.count(), 2);
                 // at most: pilots toggled once (the scan's second step), then the hint
                 assert!(loads <= 2, "{mc} {pilots}: {loads} loads");
                 let tf = frame_s(pilots, 1e6);
@@ -859,7 +1033,7 @@ mod tests {
         let truth = Hyp { modcod: m("qpsk3/4"), pilots: true };
         let mut s = Scanner::new(ScanCfg::default(), 333e3, 0.0, true);
         assert!(s.uses_pls());
-        assert_eq!(s.status(0.0).unwrap().count, 22);
+        assert_eq!(s.status(0.0).unwrap().count, 2);
         // a detection: tried at once, not locked
         let o = Obs { fs_locked: true, ok_frames: 0, failed_frames: 1, pls: Some(code_of(truth)), ..Default::default() };
         assert_eq!(s.update(0.5, o), Some(truth));
@@ -882,7 +1056,7 @@ mod tests {
             let r = s.update(t0, Obs { pls: Some(code_of(truth)), ..Default::default() });
             assert_eq!(r, (k + 1 < HINT_TRIES).then_some(truth), "try {k}");
         }
-        // not in this pass any more
+        // not in this round any more
         assert_eq!(s.update(t0 + 0.1, Obs { pls: Some(code_of(truth)), ..Default::default() }), None);
         // 8PSK: reported, not tried
         let d = PlsDecode { modcod: 13, pilots: false, confident: true, valid: true, ..Default::default() };
@@ -1020,6 +1194,247 @@ mod tests {
         let mut s = s;
         let o = Obs { fs_locked: true, pls: Some(code_of(Hyp { modcod: m("qpsk9/10"), pilots: true })), ..Default::default() };
         assert_eq!(s.update(0.01, o), None);
+    }
+
+    /// A channel like the board's RX core with the PLS decoder, for lock
+    /// time statistics: frame sync locks 3 frames after every load; with
+    /// the transmitted pilots the decoder decodes every header (as `code`;
+    /// `quiet`: none, a signal too weak for it) through the rule of
+    /// `dvbs2-rx --detect`; each load with the transmitted pilots acquires
+    /// falsely with probability `p_false` (frame sync locked, frames
+    /// failing, no header: RX core 1.3 on a TS of null packets).
+    struct Chan {
+        truth: Hyp,
+        code: PlsDecode,
+        quiet: bool,
+        p_false: f64,
+        rng: u64,
+    }
+
+    impl Chan {
+        fn rand(&mut self) -> f64 {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            (self.rng >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        /// Seconds to the lock (f64::INFINITY: none by `limit`), loads.
+        fn run(&mut self, cfg: ScanCfg, sr: f64, pls: bool, limit: f64) -> (f64, u32, Scanner) {
+            let mut s = Scanner::new(cfg, sr, 0.0, pls);
+            let tf = frame_s(self.truth.pilots, sr);
+            let (mut t, dt) = (0.0, 0.01);
+            let (mut loaded_at, mut seen, mut loads) = (0.0, 0u64, 0u32);
+            let mut bad = s.current.pilots == self.truth.pilots && self.rand() < self.p_false;
+            let mut run = 0u32;
+            while t < limit {
+                t += dt;
+                let n = ((t - loaded_at) / tf) as u64;
+                let k = n.saturating_sub(seen.max(3)) as u32;
+                seen = seen.max(n);
+                let mut o = Obs { fs_locked: n >= 3, ..Default::default() };
+                if k > 0 {
+                    let right = s.current.pilots == self.truth.pilots && !bad;
+                    if s.current == self.truth && !bad {
+                        o.ok_frames = k;
+                    } else {
+                        o.failed_frames = k;
+                    }
+                    if pls && right && !self.quiet && n >= 4 {
+                        let d = self.code;
+                        run += k;
+                        o.last = Some((d, run));
+                        o.pls_decode = d.qpsk().is_some();
+                        o.pls_confirm = !d.differs(s.current.modcod, s.current.pilots);
+                        // the --detect rule: another decodable code is a hint
+                        // at once, an undecodable one after 2 x pls_count
+                        o.pls = match d.qpsk() {
+                            Some(_) if o.pls_confirm => None,
+                            Some(_) => Some(d),
+                            None => (run >= 2 * s.pls_count()).then_some(d),
+                        };
+                    }
+                }
+                if s.update(t, o).is_some() {
+                    loaded_at = t;
+                    seen = 0;
+                    loads += 1;
+                    bad = s.current.pilots == self.truth.pilots && self.rand() < self.p_false;
+                }
+                if s.phase == Phase::Locked {
+                    return (t, loads, s);
+                }
+            }
+            (f64::INFINITY, loads, s)
+        }
+    }
+
+    fn stats(v: &mut [f64]) -> (f64, f64, f64) {
+        v.sort_by(f64::total_cmp);
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        (v[v.len() / 2], mean, v[v.len() - 1])
+    }
+
+    /// Lock times of every hypothesis, `seeds` runs each: the header search
+    /// (default) against the full sweep (sweep_after 0, protocol <= 1.8).
+    fn compare(sr: f64, quiet: bool, p_false: f64, code: Option<PlsDecode>, seeds: u64) -> [(f64, f64, f64); 2] {
+        let mut out = [(0.0, 0.0, 0.0); 2];
+        for (i, sweep_after) in [3, 0].into_iter().enumerate() {
+            let mut v = Vec::new();
+            for mc in Modcod::all() {
+                for pilots in [false, true] {
+                    let truth = Hyp { modcod: mc, pilots };
+                    for seed in 0..seeds {
+                        let mut c = Chan {
+                            truth,
+                            code: code.unwrap_or(code_of(truth)),
+                            quiet,
+                            p_false,
+                            rng: 0x9E37_79B9_7F4A_7C15 ^ ((seed + 1) * 7919),
+                        };
+                        let (t, _, s) = c.run(ScanCfg { sweep_after, ..Default::default() }, sr, true, 300.0);
+                        assert!(t.is_finite(), "{mc} pilots {pilots} sweep_after {sweep_after} seed {seed}: no lock");
+                        assert_eq!(s.current, truth);
+                        v.push(t);
+                    }
+                }
+            }
+            out[i] = stats(&mut v);
+        }
+        out
+    }
+
+    #[test]
+    fn header_search_lock_times() {
+        // every frame different (PRBS): no false acquisitions; a TS of null
+        // packets: half the acquisitions with the right pilots go wrong
+        for sr in [1e6, 333_333.3] {
+            for (case, p_false) in [("prbs", 0.0), ("null packets", 0.5)] {
+                let [new, old] = compare(sr, false, p_false, None, if p_false > 0.0 { 20 } else { 1 });
+                eprintln!(
+                    "{:.0} S/s {case}: header search median / mean / max {:.2} / {:.2} / {:.2} s, sweep {:.2} / {:.2} / {:.2} s",
+                    sr, new.0, new.1, new.2, old.0, old.1, old.2
+                );
+                assert!(new.0 <= old.0 * 1.02 + 0.02 && new.1 <= old.1 * 1.02 + 0.02, "{sr} {case}: {new:?} vs {old:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn header_search_alternates_the_pilots() {
+        // no signal the decoder hears: the probe (the first of the order)
+        // with pilots off and on, sweep_after passes, then one sweep of all
+        // 22, then the header search again
+        let cfg = ScanCfg::default();
+        let mut s = Scanner::new(cfg.clone(), 1e6, 0.0, true);
+        let p = Hyp { modcod: m("qpsk2/3"), pilots: false };
+        let st = s.status(0.0).unwrap();
+        assert_eq!((st.mode, st.count, st.index, st.quiet_passes, st.sweep_after), ("headers", 2, 0, 0, 3));
+        assert_eq!(s.current, p);
+        let mut loads = Vec::new();
+        let mut t = 0.0;
+        while loads.len() < 5 + 22 + 2 {
+            t += 0.01;
+            if let Some(h) = s.update(t, Obs::default()) {
+                loads.push((h, s.mode, s.status(t).unwrap().quiet_passes));
+            }
+        }
+        let flip = Hyp { pilots: true, ..p };
+        let want_headers = [(flip, 0), (p, 1), (flip, 1), (p, 2), (flip, 2)];
+        for (k, (h, q)) in want_headers.iter().enumerate() {
+            assert_eq!(loads[k], (*h, Mode::Headers, *q), "load {k}");
+        }
+        // the 3rd quiet pass: one sweep of all 22, from qpsk2/3 off
+        assert_eq!(loads[5], (p, Mode::Sweep, 0));
+        assert_eq!(loads[6], (flip, Mode::Sweep, 0));
+        assert_eq!(loads[7].0, Hyp { modcod: m("qpsk3/4"), pilots: false });
+        // dwell per step without decodes: the full dwell (no frame sync)
+        let dw = s.dwell(p);
+        assert!((t - (5.0 + 22.0 + 2.0) * dw).abs() < 30.0 * 0.011, "{t}");
+        assert_eq!(loads[27].1, Mode::Headers, "back after one sweep");
+        assert_eq!((loads[27].0, loads[28].0), (p, flip));
+        // a pass with a hint or a confirmed probe is not quiet
+        let mut s = Scanner::new(cfg.clone(), 1e6, 0.0, true);
+        let mut t = 0.0;
+        for _ in 0..40 {
+            t += 0.1;
+            s.update(t, Obs { pls_confirm: true, fs_locked: true, failed_frames: 1, ..Default::default() });
+        }
+        assert_eq!((s.mode, s.status(t).unwrap().quiet_passes), (Mode::Headers, 0));
+        // sweep_after 0: the full sweep of protocol 1.8
+        let s = Scanner::new(ScanCfg { sweep_after: 0, ..cfg.clone() }, 1e6, 0.0, true);
+        let st = s.status(0.0).unwrap();
+        assert_eq!((st.mode, st.count, st.pls), ("sweep", 22, true));
+        // no PLS decoder: the sweep, sweep_after reported as 0
+        let s = Scanner::new(cfg.clone(), 1e6, 0.0, false);
+        let st = s.status(0.0).unwrap();
+        assert_eq!((st.mode, st.count, st.sweep_after), ("sweep", 22, 0));
+        assert!(ScanCfg { sweep_after: 101, ..cfg }.validate().is_err());
+    }
+
+    #[test]
+    fn header_search_weak_signal_falls_back_to_the_sweep() {
+        // frames decode but the PLS decoder hears no header: found by the
+        // sweep after sweep_after quiet passes (6 probes more than the sweep)
+        for sr in [1e6, 333_333.3] {
+            let [new, old] = compare(sr, true, 0.0, None, 1);
+            eprintln!(
+                "{sr:.0} S/s, no header decoded: header search median / mean / max {:.2} / {:.2} / {:.2} s, sweep {:.2} / {:.2} / {:.2} s",
+                new.0, new.1, new.2, old.0, old.1, old.2
+            );
+            let step = ScanCfg::default().max_dwell_s.min(11.0 * frame_s(true, sr)).max(0.3);
+            assert!(new.2 <= old.2 + 6.0 * step + 0.1, "{new:?} {old:?}");
+        }
+    }
+
+    #[test]
+    fn header_search_misread_codes() {
+        // the decoder misreads every header as qpsk3/5 pilots: the hint is
+        // confirmed, its frames fail: the sweep at once
+        let truth = Hyp { modcod: m("qpsk3/4"), pilots: true };
+        let wrong = Hyp { modcod: m("qpsk3/5"), pilots: true };
+        let mut c = Chan { truth, code: code_of(wrong), quiet: false, p_false: 0.0, rng: 1 };
+        let (t, loads, s) = c.run(ScanCfg::default(), 1e6, true, 60.0);
+        // (locked: the next search starts with the header search again)
+        assert_eq!((s.current, s.mode, s.pass), (truth, Mode::Headers, 2));
+        // probe off, probe on, the hint (3 dwells), the sweep's 4th step
+        assert!(t < 8.0 * s.dwell(truth), "{t} s, {loads} loads");
+        // ... as an 8PSK code (not tried, reported): the sweep after 3 quiet passes
+        let d8 = PlsDecode { modcod: 13, pilots: true, confident: true, valid: true, ..Default::default() };
+        let mut c = Chan { truth, code: d8, quiet: false, p_false: 0.0, rng: 1 };
+        let (t, _, s) = c.run(ScanCfg::default(), 1e6, true, 60.0);
+        assert_eq!((s.current, s.unsupported.as_deref()), (truth, Some("8psk2/3")));
+        assert!(t < 12.0 * s.dwell(truth), "{t} s");
+        // the status shows the last decode
+        let mut s = Scanner::new(ScanCfg::default(), 1e6, 0.0, true);
+        s.update(0.1, Obs { last: Some((d8, 4)), ..Default::default() });
+        let ld = s.status(0.35).unwrap().last_decode.unwrap();
+        assert_eq!((ld.modcod.as_str(), ld.pilots, ld.supported, ld.run), ("8psk2/3", true, false, 4));
+        assert!((ld.age_s - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn header_search_probes_the_found_code() {
+        // locked on qpsk9/10 pilots, lost for relock_s: the header search
+        // starts on qpsk9/10 pilots, then without
+        let found = Hyp { modcod: m("qpsk9/10"), pilots: true };
+        let mut c = Chan { truth: found, code: code_of(found), quiet: false, p_false: 0.0, rng: 1 };
+        let (t, _, mut s) = c.run(ScanCfg::default(), 1e6, true, 60.0);
+        assert_eq!((s.phase, s.current), (Phase::Locked, found));
+        s.update(t + 1.1, Obs::default());
+        assert!(matches!(s.phase, Phase::Lost { .. }));
+        let mut tt = t + 1.1;
+        while matches!(s.phase, Phase::Lost { .. }) {
+            tt += 0.05;
+            s.update(tt, Obs::default());
+        }
+        assert_eq!((s.mode, s.count(), s.current), (Mode::Headers, 2, found));
+        let mut r = None;
+        while r.is_none() {
+            tt += 0.05;
+            r = s.update(tt, Obs::default());
+        }
+        assert_eq!(r, Some(Hyp { pilots: false, ..found }));
     }
 
     #[test]

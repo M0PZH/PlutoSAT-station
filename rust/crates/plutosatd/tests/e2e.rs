@@ -499,8 +499,9 @@ async fn service_back(ws: &mut Ws, secs: f64) -> (bool, Value, Value) {
 
 /// MODCOD auto with the PLS decoder (core 1.2) and without it (1.1): the
 /// same signal (qpsk1/4 pilots, the last of the 22 hypotheses) is found
-/// both ways, with PLS by the hint after the scan's second step (pilots
-/// on); a misread (8PSK) hint is not tried and the scan finds the code.
+/// both ways, with PLS by the hint after the header search's second step
+/// (pilots on); a misread (8PSK) hint is not tried and the sweep after
+/// the quiet header search passes finds the code.
 #[tokio::test]
 async fn modcod_auto_with_and_without_pls() {
     let (m, pilots) = ("qpsk1/4".parse::<Modcod>().unwrap(), true);
@@ -555,7 +556,7 @@ async fn modcod_auto_with_and_without_pls() {
         assert_eq!((st["modcod"].as_str(), st["pilots"].as_bool()), (Some(m.name()), Some(pilots)));
         if version >= 0x0001_0200 {
             assert_eq!(scan["pls"], true, "{scan}");
-            assert_eq!(scan["count"], 22, "{scan}");
+            assert_eq!((scan["mode"].as_str(), scan["count"].as_u64()), (Some("headers"), Some(2)), "{scan}");
             assert!(events.iter().any(|e| e.contains("PLS hint: trying qpsk1/4 pilots")), "{events:?}");
             let p = &st["pls"];
             assert_eq!(p["data"]["modcod"], "qpsk1/4", "{p}");
@@ -563,7 +564,7 @@ async fn modcod_auto_with_and_without_pls() {
             assert!(p["seen"].as_array().unwrap().iter().any(|s| s == "qpsk1/4"), "{p}");
         } else {
             assert_eq!(scan["pls"], false, "{scan}");
-            assert_eq!(scan["count"], 22, "{scan}");
+            assert_eq!((scan["mode"].as_str(), scan["count"].as_u64()), (Some("sweep"), Some(22)), "{scan}");
             assert!(st["pls"].is_null(), "no PLS decoder: {st}");
         }
         eprintln!("core {version:08x}: qpsk1/4 pilots found after {dt:.2} s");
@@ -575,9 +576,13 @@ async fn modcod_auto_with_and_without_pls() {
             fake.set_pls_code(Some(13));
             fake.set_modcod("qpsk2/3".parse().unwrap(), false);
             let t1 = Instant::now();
-            let mut st2 = Value::Null;
-            until(&mut ws, 20.0, |msg| {
+            let (mut st2, mut last, mut sweep) = (Value::Null, Value::Null, false);
+            until(&mut ws, 25.0, |msg| {
                 if let Some(v) = json_of(msg) {
+                    if v["type"] == "rx.status" && v["scan"]["last_decode"].is_object() {
+                        last = v["scan"]["last_decode"].clone();
+                    }
+                    sweep |= v["type"] == "rx.status" && v["scan"]["mode"] == "sweep";
                     if v["type"] == "rx.status" && v["locked"] == true && v["modcod"] == "qpsk2/3" && v["pls"]["data"]["modcod"] == "8psk2/3" {
                         st2 = v;
                         return true;
@@ -587,6 +592,8 @@ async fn modcod_auto_with_and_without_pls() {
             })
             .await;
             assert!(!st2.is_null(), "qpsk2/3 not found");
+            assert!(sweep, "found by the sweep");
+            assert_eq!((last["modcod"].as_str(), last["supported"].as_bool()), (Some("8psk2/3"), Some(false)), "{last}");
             let p = &st2["pls"]["data"];
             assert_eq!((p["supported"].as_bool(), p["matches"].as_bool()), (Some(false), Some(false)), "{p}");
             eprintln!("MODCOD change with a misread PLS: qpsk2/3 found after {:.2} s", t1.elapsed().as_secs_f64());
@@ -595,6 +602,71 @@ async fn modcod_auto_with_and_without_pls() {
         tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
     }
     assert!(times[0] < times[2] && times[1] < times[2], "PLS scan not faster: {times:?}");
+}
+
+/// MODCOD auto with the PLS decoder hearing no header (a signal below its
+/// confidence whose frames still decode): the header search (pilots off /
+/// on) runs `sweep_after` quiet passes, then the full sweep finds the code
+/// (qpsk3/4 pilots: its 4th step); the status says which mode runs.
+#[tokio::test]
+async fn modcod_auto_header_search_falls_back_to_the_sweep() {
+    let (m, pilots) = ("qpsk3/4".parse::<Modcod>().unwrap(), true);
+    let sr = 1e6;
+    let fake = FakeRxDevice::new(FakeSignal {
+        modcod: m,
+        pilots,
+        sym_rate: sr,
+        gold: 0,
+        offset_hz: 0.0,
+        esn0_db: 9.0,
+        adc_rate: 12e6,
+        ts: TsSource::Synth(Box::new(Synth::new(ts_bitrate(m, pilots, sr)))),
+    });
+    fake.set_pls_quiet(true);
+    let mut cfg = Config::default();
+    cfg.rx0.rx.sym_rate = sr;
+    cfg.rx0.rx.auto_start = true;
+    let app = App::new(cfg, Hardware::with_fake(fake.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = plutosatd::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, r).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    send(&mut ws, json!({"type": "subscribe", "streams": ["rx0.status"]})).await;
+    let t0 = Instant::now();
+    app.auto_start().await;
+    let (mut st, mut modes, mut events, mut quiet) = (Value::Null, Vec::<String>::new(), Vec::new(), 0);
+    let ok = until(&mut ws, 20.0, |msg| {
+        if let Some(v) = json_of(msg) {
+            if v["type"] == "event" {
+                events.push(v["message"].as_str().unwrap_or("").to_string());
+            }
+            if v["type"] == "rx.status" {
+                if let Some(md) = v["scan"]["mode"].as_str() {
+                    if modes.last().map(|x| x.as_str()) != Some(md) {
+                        modes.push(md.to_string());
+                    }
+                    quiet = quiet.max(v["scan"]["quiet_passes"].as_u64().unwrap_or(0));
+                    assert!(v["scan"]["last_decode"].is_null(), "{v}");
+                }
+                if v["locked"] == true {
+                    st = v;
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await;
+    let dt = t0.elapsed().as_secs_f64();
+    assert!(ok, "no lock: {events:?}");
+    assert_eq!((st["modcod"].as_str(), st["pilots"].as_bool()), (Some(m.name()), Some(pilots)));
+    assert_eq!(modes, ["headers", "sweep"], "{events:?}");
+    assert_eq!(quiet, 2, "the third quiet pass starts the sweep");
+    assert!(events.iter().any(|e| e.starts_with("no usable PLS header in 3 header search passes")), "{events:?}");
+    eprintln!("no PLS header: qpsk3/4 pilots found by the sweep after {dt:.2} s");
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.shutdown()).await.unwrap();
 }
 
 /// RX core 1.3's false acquisitions (a TS of null packets: frame sync

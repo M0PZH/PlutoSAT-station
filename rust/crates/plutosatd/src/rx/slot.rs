@@ -9,7 +9,7 @@
 //! (fixed MODCOD: `watchdog.rs`; the scan restarts in place itself).
 
 use super::driver::{qpsk_mer_db, RxHw, PKT_BYTES};
-use super::scan::{frame_s, Hyp, Obs, Phase, Scanner};
+use super::scan::{frame_s, Hyp, Mode, Obs, Phase, Scanner};
 use super::tspath::{TsPath, UdpOut};
 use super::watchdog::{Watchdog, WdObs};
 use crate::config::{ModcodSel, RxConfig, UdpCfg};
@@ -367,6 +367,11 @@ struct Run {
     /// A confident PLS decode of a QPSK normal-frame code with the loaded
     /// pilots (any code rate) since the last scan update.
     pls_decode: bool,
+    /// The latest confident data header decode (any code, any pilots) since
+    /// the last scan update, with its equal decodes in a row (the scan's
+    /// status shows it).
+    pls_last: Option<(PlsDecode, u32)>,
+    pls_run: (u32, u32),
     /// The false-lock watchdog (fixed MODCOD) and what it saw since its
     /// last update: decoded / failed frames, a decode of the loaded code.
     wd: Option<Watchdog>,
@@ -457,6 +462,8 @@ impl Run {
             pls_unsupported: None,
             hyp_dbg: HypDbg::default(),
             pls_decode: false,
+            pls_last: None,
+            pls_run: (u32::MAX, 0),
             wd,
             wd_ok: 0,
             wd_failed: 0,
@@ -691,6 +698,10 @@ impl Run {
         }
         self.pls_prev = Some(n);
         let d = PlsDecode::from_reg(v);
+        if d.valid && d.confident && d.modcod != 0 {
+            self.pls_run = if self.pls_run.0 == d.code() { (d.code(), self.pls_run.1 + 1) } else { (d.code(), 1) };
+            self.pls_last = Some((d, self.pls_run.1));
+        }
         let header = d.valid && d.confident && d.qpsk().is_some() && d.pilots == self.hyp.pilots;
         self.pls_decode |= header;
         if header && d.qpsk() == Some(self.hyp.modcod) {
@@ -748,12 +759,13 @@ impl Run {
         let pls = self.pls_found.take();
         let pls_confirm = std::mem::take(&mut self.pls_confirm);
         let pls_decode = std::mem::take(&mut self.pls_decode);
-        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames, pls, pls_confirm, pls_decode };
+        let last = self.pls_last.take();
+        let obs = Obs { fs_locked, ok_frames: self.ok_frames, failed_frames: self.failed_frames, pls, pls_confirm, pls_decode, last };
         self.ok_frames = 0;
         self.failed_frames = 0;
         let t = self.now_s();
         let slot = format!("rx{}", self.sh.slot);
-        if let Some((was, restarts, load)) = self.scanner.as_mut().map(|sc| (sc.phase, sc.restarts, sc.update(t, obs))) {
+        if let Some((was, restarts, was_mode, load)) = self.scanner.as_mut().map(|sc| (sc.phase, sc.restarts, sc.mode, sc.update(t, obs))) {
             if let Some(h) = load {
                 let det = pls.is_some_and(|d| d.qpsk() == Some(h.modcod) && d.pilots == h.pilots);
                 let restart = self.scanner.as_ref().is_some_and(|sc| sc.restarts != restarts);
@@ -767,6 +779,18 @@ impl Run {
                 }
             }
             let sc = self.scanner.as_ref().unwrap();
+            if (was_mode, sc.mode) == (Mode::Headers, Mode::Sweep) && matches!(sc.phase, Phase::Scanning { .. }) {
+                let msg = if sc.sweep_misread {
+                    format!("PLS hint confirmed but its frames fail (a misread code): trying every MODCOD x pilots ({})", sc.count())
+                } else {
+                    format!(
+                        "no usable PLS header in {} header search passes: trying every MODCOD x pilots ({})",
+                        sc.status(t).map(|s| s.sweep_after).unwrap_or(0),
+                        sc.count()
+                    )
+                };
+                self.hub.event("info", &slot, &msg);
+            }
             if sc.unsupported != self.pls_unsupported {
                 self.pls_unsupported = sc.unsupported.clone();
                 if let Some(u) = &self.pls_unsupported {
@@ -885,6 +909,11 @@ impl Run {
                 "index": s.index, "count": s.count, "pass": s.pass, "modcod": s.modcod,
                 "pilots": s.pilots, "dwell_s": round(s.dwell_s, 3), "elapsed_s": round(s.elapsed_s, 3),
                 "pls": s.pls, "detected": s.detected, "unsupported": s.unsupported,
+                "mode": s.mode, "quiet_passes": s.quiet_passes, "sweep_after": s.sweep_after,
+                "last_decode": s.last_decode.map(|d| json!({
+                    "modcod": d.modcod, "pilots": d.pilots, "short": d.short, "supported": d.supported,
+                    "confident": d.confident, "run": d.run, "age_s": round(d.age_s, 2),
+                })),
             })),
             "pls": st.pls.as_ref().map(|p| self.pls_json(p, st.freq_hz, fs_locked)),
             "sym_rate": round(self.sr, 3),

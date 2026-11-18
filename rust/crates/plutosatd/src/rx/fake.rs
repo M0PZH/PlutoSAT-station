@@ -28,7 +28,7 @@
 //! wrong one the board's frame sync predicts the wrong frame length and,
 //! without dummy frames, finds no data headers);
 //! [`FakeRxDevice::set_pls_code`] makes it report another code (e.g. an
-//! 8PSK MODCOD).
+//! 8PSK MODCOD), [`FakeRxDevice::set_pls_quiet`] decode nothing.
 //!
 //! [`FakeRxDevice::set_false_locks`] makes the next acquisitions with the
 //! right MODCOD and pilots go wrong like RX core 1.3's on a TS of null
@@ -440,6 +440,8 @@ struct State {
     /// The BBFRAME of the signal's current frame.
     bb: Vec<u8>,
     pls_code: Option<u32>,
+    /// The PLS decoder decodes no header (a signal below its confidence).
+    pls_quiet: bool,
     /// Acquisitions of the right code still to go wrong.
     false_locks: u32,
 }
@@ -608,7 +610,7 @@ impl State {
     fn pls_decode(&mut self, s: usize, j: usize) {
         let sig = &self.air[j].sig;
         let x = &self.slots[s];
-        if self.version < VERSION_PLS || x.cfg_pilots() != sig.pilots || x.bad {
+        if self.version < VERSION_PLS || x.cfg_pilots() != sig.pilots || x.bad || self.pls_quiet {
             return;
         }
         use plutosat_dsp::dvbs2::rx::{PLS_CARRIER, PLS_CONF, PLS_SHORT, PLS_VALID};
@@ -927,6 +929,7 @@ impl FakeRxDevice {
             pkt: Vec::with_capacity(PKT_BYTES),
             bb: Vec::with_capacity(PKT_BYTES),
             pls_code: None,
+            pls_quiet: false,
             false_locks: 0,
         }));
         let st = state.clone();
@@ -1069,6 +1072,12 @@ impl FakeRxDevice {
     /// 9) instead of the signal's; None: the signal's.
     pub fn set_pls_code(&self, code: Option<u32>) {
         self.state.lock().unwrap().pls_code = code;
+    }
+
+    /// The PLS decoder decodes no header at all (frames still decode with
+    /// the right MODCOD and pilots: a decoder below its confidence).
+    pub fn set_pls_quiet(&self, on: bool) {
+        self.state.lock().unwrap().pls_quiet = on;
     }
 
     /// The next `n` acquisitions of the right MODCOD and pilots lock falsely

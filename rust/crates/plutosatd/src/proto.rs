@@ -8,8 +8,10 @@ pub const VERSION: u8 = 1;
 /// 3 = FT8, PLS, FFT lengths; 4 = TX loopback / band / arm countdown,
 /// TS PSI limits, effective FFT length in `nb.config`; 5 = RX false-lock
 /// watchdog; 6 = two DATV receive slots (RX core 2.0), `rx_core`,
-/// `rx.status` `llrq`.
-pub const PROTOCOL_MINOR: u32 = 9;
+/// `rx.status` `llrq`; 9 = TX key-frame buffer modes, output power;
+/// 10 = MODCOD auto header search (`scan.mode`,
+/// `scan.last_decode`, `scan.sweep_after`).
+pub const PROTOCOL_MINOR: u32 = 10;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

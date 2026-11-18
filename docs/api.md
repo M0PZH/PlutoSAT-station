@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.9)
+# plutosatd API (protocol version 1.10)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -247,7 +247,7 @@ Slot configuration (`config`), all fields optional on `PUT`:
   "offset_hz": 1250000,      // signal centre relative to the RX LO, |offset| < adc_rate / 2
   "sym_rate": 333000,        // S/s, see /api/info (runs at the exact rate of the decimation)
   "modcod": "auto",          // "qpsk1/4" .. "qpsk9/10" or "auto"
-  "pilots": false,           // ignored when modcod is "auto" (the scan tries both)
+  "pilots": false,           // ignored when modcod is "auto" (the search tries both)
   "rolloff": 0.35,           // 0.35 | 0.25 | 0.20
   "gold": 0,                 // PL scrambling Gold code 0..262142
   "iterations": 30,          // LDPC iterations 1..63
@@ -261,7 +261,9 @@ Slot configuration (`config`), all fields optional on `PUT`:
     "order": ["qpsk2/3", "qpsk3/4", "qpsk1/2", "qpsk4/5", "qpsk5/6", "qpsk3/5",
               "qpsk8/9", "qpsk9/10", "qpsk2/5", "qpsk1/3", "qpsk1/4"],
     "pls": true,             // take hints from the RX core's PLS decoder (core >= 1.2), section 4
-    "pls_count": 3           // PLS decodes that count as a detection (dvbs2-rx --detect-count), 1..100
+    "pls_count": 3,          // PLS decodes that count as a detection (dvbs2-rx --detect-count), 1..100
+    "sweep_after": 3         // 1.10: header search passes without a usable PLS header before one
+                             //   full MODCOD x pilots sweep, 0..100 (0: always the sweep, as <= 1.8)
   },
   "watchdog": {              // fixed MODCOD: restart on a false lock of the frame sync (section 4, 1.5)
     "enabled": true,
@@ -500,9 +502,13 @@ request's type) and `id` (the request's `id`, null without one).
   "modcod": "qpsk2/3",             // what the core is set to now (fixed, the scan hypothesis, or the found one)
   "pilots": false,
   "modcod_auto": true,
-  "scan": null,                    // or, while searching: {"index": 3, "count": 22, "pass": 1,
-                                   //   "modcod": "qpsk1/2", "pilots": true, "dwell_s": 1.2, "elapsed_s": 0.4,
-                                   //   "pls": false, "detected": false, "unsupported": null} (section 4)
+  "scan": null,                    // or, while searching (section 4):
+                                   //   {"mode": "headers", "index": 1, "count": 2, "pass": 1,
+                                   //    "modcod": "qpsk2/3", "pilots": true, "dwell_s": 0.36, "elapsed_s": 0.2,
+                                   //    "pls": true, "detected": false, "unsupported": null,
+                                   //    "quiet_passes": 0, "sweep_after": 3,
+                                   //    "last_decode": {"modcod": "qpsk3/4", "pilots": true, "short": false,
+                                   //      "supported": true, "confident": true, "run": 3, "age_s": 0.1}}
   "pls": { ... },                  // the PLS decoder, see below (null: core < 1.2)
   "sym_rate": 333000,
   "offset_hz": 1250000,
@@ -584,7 +590,7 @@ since the last core restart (a configuration change or a scan step):
 |---|---|
 | `idle` | not running |
 | `searching` | fixed MODCOD, frame sync not locked |
-| `searching_modcod` | MODCOD auto: trying hypotheses (`scan` says which) |
+| `searching_modcod` | MODCOD auto: searching (`scan` says how: PLS headers with the pilots off / on, or the MODCOD sweep) |
 | `acquiring` | frame sync locked, waiting for frames that decode |
 | `locked` | frames decode |
 | `lost` | was locked, lost it; MODCOD auto keeps the found MODCOD for `relock_s` before scanning again |
@@ -857,7 +863,9 @@ audio and video cannot drift apart in the server.
 ## 4. MODCOD "auto"
 
 The PL receiver must be told the MODCOD and pilot setting (its frame sync
-correlates the expected PLHEADER). With `modcod: "auto"` the daemon scans:
+correlates the expected PLHEADER). With `modcod: "auto"` the daemon
+searches. Without the PLS decoder (RX core < 1.2, or `scan.pls: false`) it
+sweeps all hypotheses (`scan.mode: "sweep"`):
 
 * While not locked it cycles through the hypotheses: the 11 QPSK MODCODs
   in `scan.order`, each with pilots off and on (22 hypotheses, pilots-off
@@ -886,10 +894,28 @@ with the wrong ones it may tag symbols that are not headers, whose decodes
 can look confident. The scan takes the decodes as hints, not as the answer,
 by the rule of `dvbs2-rx --detect` (`plutosat rx --detect`):
 
-* The scan above keeps running (it sets the pilots the frame sync needs to
-  find the data headers, so the pilots-off / -on steps matter), with the
-  dwell lengthened by `pls_count` frames and the early move after
+* The header search (1.10, `scan.mode: "headers"`, `count` 2) sets the
+  pilots the frame sync needs to find the data headers: it alternates two
+  probes, the found MODCOD (else the first of `scan.order`) with its pilots
+  and with the other ones, and waits for the decoder to name the code
+  (the MODCOD itself comes from the header; the frame sync finds the
+  headers of any QPSK code rate with the right pilots). Each probe gets the
+  dwell above lengthened by `pls_count` frames, with the early move after
   `fail_frames + pls_count` failed frames, so the decoder is heard first.
+* A pass of the two probes without a usable header decode (no hint tried,
+  no decode confirming the probe: a signal too weak for the decoder, a
+  false lock, a code read as one this receiver cannot decode) is quiet
+  (`scan.quiet_passes`); after `scan.sweep_after` quiet passes in a row
+  (default 3) the daemon sweeps all 22 hypotheses once (`scan.mode:
+  "sweep"`, hints still taken; event `no usable PLS header in 3 header
+  search passes: trying every MODCOD x pilots (22)`), then searches the
+  headers again. A hint the decoder confirms whose frames do not decode (a
+  misread code: the decoder names it again) starts the sweep at once.
+  `sweep_after: 0` sweeps all the time (the scan of 1.8 and before).
+* `scan.last_decode` is the last confident data header decode heard while
+  searching (any code, any pilots, also from a probe with the wrong
+  pilots): `modcod`, `pilots`, `short`, `supported` (this receiver decodes
+  it), `confident`, `run` (equal decodes in a row) and `age_s`.
 * A confident decode of a QPSK normal-frame code other than the loaded one
   (the first since the core was loaded, or the same one twice in a row
   after a decode of the loaded one) is a hint: that code is tried at once
@@ -907,8 +933,9 @@ by the rule of `dvbs2-rx --detect` (`plutosat rx --detect`):
   null packets, RX core 1.3 goes wrong in about half the restarts with the
   right MODCOD and pilots: the frame sync locks at once, every frame fails
   and no header decodes, for seconds) it is tried again when
-  the decoder names it again, up to 8 times per pass; confirmed but not
-  decoding (a misread code) it is not tried again in this pass.
+  the decoder names it again, up to 8 times per round (the header search
+  passes and the sweep that ends them); confirmed but not decoding (a
+  misread code) it is not tried again in this round.
 * After a loss of lock the found code is kept for `relock_s` as above; with
   the PLS decoder its pilots are flipped after every 10 frames (at least
   0.5 s) without a decode of the loaded code (the transmitter switched its
@@ -950,6 +977,9 @@ pass; earlier measurements on core 1.2 at 500 kS/s: qpsk1/4 pilots
 1.5-1.6 s, qpsk9/10 pilots 1.5-1.7 s, qpsk2/3 0.2-0.5 s.)
 
 `scan.pls: false`, or a core < 1.2, gives the 22-hypothesis scan above.
+(The measurements above were taken with the sweep of 1.8 underneath, the
+equivalent of `sweep_after: 0`; for the header search see the end of this
+section.)
 
 **False locks** (1.5). With nearly identical consecutive PLFRAMEs (a TS
 of null packets, PSI and PCR) RX core 1.3 often acquires wrongly after a
@@ -2440,3 +2470,18 @@ note = "TX1 SMA, power meter, 2026-11-18"
     when calibrated.
   * The web client sends its video while armed (discarded, counted in
     `uplink.not_on_air`) so the first transmission starts measured.
+* v1.10 (2026-11-18): MODCOD auto with the PLS decoder searches the headers
+  (section 4): it alternates the pilots on two probes (the found MODCOD,
+  else the first of `scan.order`) and takes the code from the decoder's
+  hints, instead of sweeping all 22 MODCOD x pilots hypotheses underneath.
+  The sweep remains for cores without the PLS decoder and as a fallback:
+  one pass after `scan.sweep_after` (new, default 3, 0..100; 0: always the
+  sweep, as in 1.8) header search passes without a usable header decode,
+  or at once after a confirmed hint whose frames fail (a misread code).
+  `rx.status` `scan` gained `mode` (`"headers"` | `"sweep"`; `count` is 2
+  in the header search), `quiet_passes`, `sweep_after` (0 without the PLS
+  decoder) and `last_decode` (the last confident data header decode while
+  searching: `modcod`, `pilots`, `short`, `supported`, `confident`, `run`,
+  `age_s`; null before the first). Hints that did not lock are counted
+  per round (the header search passes and the sweep that ends them)
+  instead of per sweep pass. New `info` events when the sweep starts.
