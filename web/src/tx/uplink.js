@@ -80,6 +80,8 @@ export class UpSeq {
  * The /ws/tx connection. Events: 'open' (tx.hello), 'close', 'message'
  * (every JSON message), 'status', 'state', 'rate', 'keyframe', 'config',
  * 'error' (unsolicited errors, e.g. not_controller), 'link' ({state}).
+ * With `prefix: 'nbtx'` the same for the narrowband uplink /ws/nbtx
+ * (nbtx.hello, nbtx.heartbeat, nbtx.status ...; section 8.3).
  *
  *   const link = new TxLink({ url: '/ws/tx' });
  *   link.connect();
@@ -87,9 +89,9 @@ export class UpSeq {
  *   link.startHeartbeat();  link.sendBinary(msg);  link.close();
  */
 export class TxLink extends EventTarget {
-  constructor({ url = '/ws/tx', heartbeatMs = 750, requestTimeoutMs = 8000, reconnect = true, WebSocketImpl = globalThis.WebSocket } = {}) {
+  constructor({ url = '/ws/tx', prefix = 'tx', heartbeatMs = 750, requestTimeoutMs = 8000, reconnect = true, WebSocketImpl = globalThis.WebSocket } = {}) {
     super();
-    Object.assign(this, { url, heartbeatMs, requestTimeoutMs, reconnect, WebSocketImpl });
+    Object.assign(this, { url, prefix, heartbeatMs, requestTimeoutMs, reconnect, WebSocketImpl });
     this.ws = null;
     this.state = 'idle';           // idle | connecting | open | reconnecting | closed
     this.hello = null;
@@ -181,7 +183,7 @@ export class TxLink extends EventTarget {
 
   startHeartbeat() {
     if (this._hb) return;
-    const beat = () => { if (this.send({ type: 'tx.heartbeat' })) this.stats.heartbeats++; };
+    const beat = () => { if (this.send({ type: `${this.prefix}.heartbeat` })) this.stats.heartbeats++; };
     beat();
     this._hb = setInterval(beat, this.heartbeatMs);
   }
@@ -204,7 +206,8 @@ export class TxLink extends EventTarget {
       this._emit('message', m);
       return;
     }
-    switch (m.type) {
+    const p = `${this.prefix}.`;
+    switch (typeof m.type === 'string' && m.type.startsWith(p) ? `tx.${m.type.slice(p.length)}` : m.type) {
       case 'tx.hello':
         this.hello = m;
         this.backoff.reset();

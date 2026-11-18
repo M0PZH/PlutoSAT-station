@@ -256,3 +256,32 @@ body.ps-is-on-air .ps-dash .hd-toolbar { box-shadow: inset 0 -3px 0 var(--ham-tx
   overflow-anchor: none;
 }
 .ps-form > *, .ps-nb-rx > *, .ps-tx-ctl > *, .ps-tx-src > * { flex-shrink: 0; }
+
+/* ---- narrowband transmit (nbtx-*) */
+.ps-nbtx-modes { flex-wrap: wrap; }
+.ps-nbtx-freq { width: 11ch; }
+.ps-nbtx-down { font-size: 12px; }
+.ps-nbtx-down[data-tone="tx"] { color: var(--ham-tx); font-weight: 700; }
+.ps-nbtx-sub[hidden], .ps-nbtx-ctl .ham-field[hidden] { display: none; }
+.ps-nbtx-meter { display: flex; align-items: center; gap: 8px; }
+.ps-nbtx-meter .ps-tx-level { flex: 1 1 120px; }
+.ps-nbtx-mval { font-size: 12px; min-width: 9ch; text-align: right; }
+.ps-nbtx-micinfo { font-size: 12px; display: block; }
+.ps-nbtx-micinfo[data-tone="warn"] { color: var(--ham-warn); }
+.ps-nbtx-cw, .ps-nbtx-ft8 { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; overflow: auto; }
+.ps-nbtx-cwtext { width: 100%; resize: vertical; text-transform: uppercase; }
+.ps-nbtx-cwsent { min-height: 1.6em; padding: 4px 8px; border-radius: var(--ham-radius-md); background: var(--ham-surface-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ps-nbtx-cw-sent { color: var(--ham-fg-muted); }
+.ps-nbtx-cw-cur { color: var(--ham-tx); font-weight: 700; }
+.ps-nbtx-cwsent[data-keyed="on"] { box-shadow: inset 3px 0 0 var(--ham-tx); }
+.ps-nbtx-cw input[type="number"] { width: 7ch; }
+.ps-nbtx-ft8 .ps-form-row > .ham-field { flex: 1 1 90px; }
+.ps-nbtx-txlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 12px; }
+.ps-nbtx-txrow { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.ps-nbtx-ft8state { font-size: 12px; min-height: 1.4em; }
+.ps-nbtx-ft8state[data-tx="on"] { color: var(--ham-tx); font-weight: 700; }
+.ps-nbtx-ft8cols { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px; flex: 1; min-height: 160px; }
+.ps-nbtx-ft8decodes { min-height: 0; display: flex; flex-direction: column; }
+.ps-nbtx-ft8log { margin: 0; padding: 4px 8px; list-style: none; font-size: 12px; overflow: auto; background: var(--ham-surface-2); border-radius: var(--ham-radius-md); }
+.ps-nbtx-ft8log li[data-dir="tx"] { color: var(--ham-tx); }
+@media (max-width: 600px) { .ps-nbtx-ft8cols { grid-template-columns: 1fr; } }

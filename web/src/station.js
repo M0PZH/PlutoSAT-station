@@ -9,7 +9,8 @@
 //   lnbLo (Hz: the daemon's radio.lnb_lo_hz; the browser's override only when the daemon sends none),
 //   lnbLoSource ('station' | 'browser'), lnbLoOverride (Hz), audioTarget (s), view ('datv' | 'nb'), client (hello.client),
 //   myCall (the user's callsign, for the FT8 decodes; kept in the browser)
-//   nb* (src/nb/controller.js), ft8* (src/nb/ft8.js), tx* (src/tx/controller.js: DATV transmit)
+//   nb* (src/nb/controller.js), ft8* (src/nb/ft8.js), tx* (src/tx/controller.js: DATV transmit),
+//   nbtx* (src/nbtx/controller.js: narrowband transmit)
 // Store events: 'spectrum' (wideband), 'nb.spectrum', 'nb.zoom', 'constellation', 'video', 'audio',
 //   'nb.audio', 'nb.meter' (parsed binary messages), 'nb.reset' (the session ended or changed);
 //   'video' / 'audio' with source 128 are the TX preview (tx0.video / tx0.audio)
@@ -20,6 +21,7 @@ import { KIND, spectrumStream } from './api/frames.js';
 import { DEFAULT_LNB_LO } from './freq.js';
 import { NbController } from './nb/controller.js';
 import { TxController } from './tx/controller.js';
+import { NbTxController } from './nbtx/controller.js';
 
 const SETTINGS_KEY = 'plutosat-settings';
 
@@ -35,7 +37,7 @@ export class Station {
       conn: { state: 'idle' }, slot: s.slot ?? 0,
       rx0: null, rx1: null, status0: null, status1: null, media0: null, media1: null,
       events: [], lnbLoOverride: s.lnbLo ?? DEFAULT_LNB_LO, lnbLo: s.lnbLo ?? DEFAULT_LNB_LO, lnbLoSource: 'browser',
-      audioTarget: s.audioTarget ?? 0.12, view: ['nb', 'tx'].includes(s.view) ? s.view : 'datv', client: null,
+      audioTarget: s.audioTarget ?? 0.12, view: ['nb', 'tx', 'nbtx'].includes(s.view) ? s.view : 'datv', client: null,
       sCalDb: s.sCalDb ?? null, ssbPitch: s.ssbPitch ?? null, myCall: s.myCall ?? '',
     });
     this.store.station = this;
@@ -45,6 +47,7 @@ export class Station {
     this.onLoggedOut = onLoggedOut;
     this.nb = new NbController(this);
     this.tx = new TxController(this);
+    this.nbtx = new NbTxController(this);
     setUnauthorizedHandler(() => this._checkSession());
     this._bind();
   }
@@ -83,6 +86,7 @@ export class Station {
     this.store.set(patch);
     this._updateLnbLo();
     this.tx.load();
+    this.nbtx.load();
     api.spectrum().then((c) => this.store.set({ spectrumCfg: c })).catch(() => {});
     this.socket.connect();
     // keep the daemon clock offset fresh (latency figures)
@@ -149,6 +153,7 @@ export class Station {
     const store = this.store;
     if (this.nb.onMessage(m)) return;
     if (this.tx.onMessage(m)) return;
+    if (this.nbtx.onMessage(m)) return;
     switch (m.type) {
       case 'hello':
         if (m.role && m.role !== store.state.role) store.set({ role: m.role });

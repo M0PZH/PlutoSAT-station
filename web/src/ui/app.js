@@ -31,10 +31,13 @@ import txSource from './widgets/tx-source.js';
 import txStatus from './widgets/tx-status.js';
 import txPlan from './widgets/tx-plan.js';
 import txPreview from './widgets/tx-preview.js';
+import nbtxControl from './widgets/nbtx-control.js';
+import nbtxCw from './widgets/nbtx-cw.js';
+import nbtxFt8 from './widgets/nbtx-ft8.js';
 import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
 const widgetDefinitions = [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes,
-  txControl, txSettings, txSource, txStatus, txPlan, txPreview];
+  txControl, txSettings, txSource, txStatus, txPlan, txPreview, nbtxControl, nbtxCw, nbtxFt8];
 
 // Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first;
 // the FT8 / FT4 decodes have a card on desktops and open under the receiver's S-meter on phones.
@@ -52,6 +55,12 @@ const VIEWS = {
     widgets: ['nb-overview', 'nb-receiver', 'nb-zoom', 'nb-decodes', 'nb-users', 'events'],
     wide: [['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nb-zoom', 'L'], ['nb-decodes', 'L'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
     narrow: [['nb-overview', 'M'], ['nb-receiver', 'L'], ['nb-zoom', 'M'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
+  },
+  nbtx: {
+    label: 'NB TX', subtitle: 'QO-100 narrowband transmit', storage: 'plutosat-nbtx-layout', admin: true,
+    widgets: ['nbtx-control', 'nb-overview', 'nb-receiver', 'nbtx-ft8', 'nbtx-cw', 'nb-decodes', 'events'],
+    wide: [['nbtx-control', 'L'], ['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nbtx-ft8', 'L'], ['nbtx-cw', 'M'], ['events', 'M'], ['radio', 'M']],
+    narrow: [['nbtx-control', 'L'], ['nb-receiver', 'L'], ['nbtx-ft8', 'L'], ['nbtx-cw', 'M'], ['nb-overview', 'M'], ['events', 'M']],
   },
   tx: {
     label: 'DATV TX', subtitle: 'QO-100 DATV transmit', storage: 'plutosat-tx-layout', admin: true,
@@ -89,7 +98,7 @@ export async function startApp(root, session) {
     viewSeg = new Segmented(viewEl, { label: 'View', items: viewsFor(admin).map(([value, v]) => ({ value, label: v.label })), value: effectiveView(store.state.view, admin) });
     viewSeg.on('change', (e) => {
       // the click is a user gesture: start the receiver's sound inside it (autoplay rules)
-      if (e.detail.value === 'nb') station.nb.startAudio().catch(() => {});
+      if (e.detail.value === 'nb' || e.detail.value === 'nbtx') station.nb.startAudio().catch(() => {});
       station.saveSettings({ view: e.detail.value });
     });
   };
@@ -97,9 +106,16 @@ export async function startApp(root, session) {
   // ON AIR, everywhere (any view, any role); Off for admins
   const onAir = el('span', { class: 'ps-onair', role: 'status', hidden: true });
   const onAirOff = el('button', { class: 'ham-btn ham-btn-sm ham-btn-danger ps-onair-off', type: 'button', text: 'TX OFF', hidden: true,
-    onclick: () => station.tx.off().catch((err) => toast({ title: 'Off failed', body: err.message, tone: 'error' })) });
+    onclick: () => {
+      const fail = (err) => toast({ title: 'Off failed', body: err.message, tone: 'error' });
+      if ((store.state.tx0?.state ?? 'off') !== 'off') station.tx.off().catch(fail);
+      if ((store.state.nbtx?.state ?? 'off') !== 'off') station.nbtx.off().catch(fail);
+    } });
   const updateOnAir = () => {
-    const st = store.state.tx0?.state ?? 'off';
+    // DATV or narrowband transmit (one at a time): the more active state
+    const rank = { off: 0, armed: 1, on_air: 2 };
+    const a = store.state.tx0?.state ?? 'off', b = store.state.nbtx?.state ?? 'off';
+    const st = (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a;
     onAir.hidden = st === 'off';
     onAir.dataset.state = st;
     onAir.textContent = st === 'on_air' ? 'ON AIR' : 'TX ARMED';
@@ -185,15 +201,16 @@ export async function startApp(root, session) {
     dash.el.classList.toggle('is-narrow', narrow);
     dash.el.dataset.view = view;
     // the narrowband receiver lives while its view is shown
-    if (view === 'nb') station.nb.enter(); else station.nb.leave();
+    if (view === 'nb' || view === 'nbtx') station.nb.enter(); else station.nb.leave();
     if (view === 'tx') station.tx.enter(); else station.tx.leave();
+    if (view === 'nbtx') station.nbtx.enter(); else station.nbtx.leave();
   };
   build();
   narrowMq.addEventListener('change', build);
   store.watch(['view'], () => { viewSeg.select(effectiveView(store.state.view, store.state.role === 'admin'), { silent: true }); build(); });
   let role = store.state.role;
   store.watch(['role'], () => { if (store.state.role !== role) { role = store.state.role; makeViewSeg(); build(); } updateRole(); updateOnAir(); });
-  store.watch(['tx0'], updateOnAir);
+  store.watch(['tx0', 'nbtx'], updateOnAir);
   // a slot change remounts the widgets on the other slot
   store.watch(['slot'], () => { slotSeg.select(String(store.state.slot), { silent: true }); dash.setLayout(dash.getLayout(), { save: false }); });
   store.watch(['rx0', 'rx1', 'info'], updateSlots);
