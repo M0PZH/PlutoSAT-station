@@ -19,6 +19,9 @@
 //! long and count the receiver restarts (`counters.watchdog`) and lock
 //! losses on the good signal. Each trial also prints the restarts until the
 //! lock; a summary (median / mean / max per case) follows the table.
+//! `SCAN_SWEEP_AFTER` (protocol 1.9): rx0's `scan.sweep_after` (0: the
+//! full MODCOD sweep of 1.8 underneath the PLS hints, for comparisons;
+//! default: the daemon's). Each trial also prints the scan modes seen.
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -69,6 +72,8 @@ struct Seen {
     events: Vec<(Instant, String)>,
     status: Value,
     status_t: Option<Instant>,
+    /// Scan modes seen ("headers", "sweep"), in order, since the last clear.
+    modes: Vec<String>,
 }
 
 fn watchdog(st: &Value) -> u64 {
@@ -147,6 +152,11 @@ async fn main() {
                 let mut s = s2.lock().unwrap();
                 match v["type"].as_str().unwrap_or("") {
                     "rx.status" if v["slot"] == 0 => {
+                        if let Some(md) = v["scan"]["mode"].as_str() {
+                            if s.modes.last().map(|x| x.as_str()) != Some(md) {
+                                s.modes.push(md.to_string());
+                            }
+                        }
                         s.status = v;
                         s.status_t = Some(Instant::now());
                     }
@@ -220,27 +230,32 @@ async fn main() {
         }
         // SCAN_FIXED=1: rx0 set to the case (no scan): the acquisition alone
         let fixed = std::env::var("SCAN_FIXED").as_deref() == Ok("1");
-        let rxcfg = if fixed {
+        let mut rxcfg = if fixed {
             json!({"sym_rate": sr, "offset_hz": off, "modcod": m, "pilots": p})
         } else {
             json!({"sym_rate": sr, "offset_hz": off, "modcod": "auto"})
         };
+        if let Some(n) = std::env::var("SCAN_SWEEP_AFTER").ok().and_then(|v| v.parse::<u32>().ok()) {
+            rxcfg["scan"] = json!({"sweep_after": n});
+        }
         let (code, r) = http(&host, "PUT", "/api/rx/0/config", t, Some(rxcfg)).await;
         assert_eq!(code, 200, "rx config: {r}");
         for k in 0..trials {
             http(&host, "POST", "/api/rx/0/stop", t, None).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
+            seen.lock().unwrap().modes.clear();
             let t0 = Instant::now();
             let (code, r) = http(&host, "POST", "/api/rx/0/start", t, None).await;
             assert_eq!(code, 200, "rx start: {r}");
             let (f, d, l) = wait_lock(&seen, t0, &m, p, limit).await;
             let wd = watchdog(&seen.lock().unwrap().status);
             println!(
-                "{} trial {k}: found event {:?} s (daemon: {:?} s), locked status {:?} s, restarts {wd}; events: {}",
+                "{} trial {k}: found event {:?} s (daemon: {:?} s), locked status {:?} s, restarts {wd}, modes {:?}; events: {}",
                 name(&m, p),
                 f.map(|x| (x * 1000.0).round() / 1000.0),
                 d,
                 l.map(|x| (x * 1000.0).round() / 1000.0),
+                seen.lock().unwrap().modes,
                 events_since(&seen, t0)
             );
             if hold > 0.0 && l.is_some() {

@@ -1062,6 +1062,30 @@ before the first hint).
 
 ---
 
+**Header search** (1.9). Lock times on the simulated channel of the unit
+tests (`rx/scan.rs` `header_search_*`: frame sync locked 3 frames after
+every load, every header decoded with the transmitted pilots, each of the
+22 hypotheses transmitted; null packets: half the loads with the right
+pilots acquire falsely, 20 runs per hypothesis), the header search
+against the sweep of 1.8 (`sweep_after: 0`), median / mean / max:
+
+| case | header search | sweep (1.8) |
+|---|---|---|
+| 1 MS/s, every frame different | 0.48 / 0.43 / 0.62 s | 0.48 / 0.43 / 0.62 s |
+| 1 MS/s, null packets | 0.76 / 0.86 / 2.12 s | 0.76 / 0.86 / 2.12 s |
+| 333 kS/s, every frame different | 1.40 / 1.25 / 1.80 s | 1.40 / 1.25 / 1.80 s |
+| 333 kS/s, null packets | 1.86 / 2.20 / 5.10 s | 1.86 / 2.20 / 5.10 s |
+| 1 MS/s, no header decoded (frames decode) | 5.92 / 5.48 / 9.32 s | 3.88 / 3.65 / 7.28 s |
+| 333 kS/s, no header decoded (frames decode) | 17.4 / 16.2 / 27.4 s | 11.4 / 10.8 / 21.4 s |
+
+Wherever the decoder names the code the two find it in the same steps
+(the sweep's first two steps are the probes, and both follow the hints);
+the header search costs its `sweep_after` quiet passes (6 probes) when
+no header decodes. In `plutosatd --sim` (`tests/e2e.rs`) a transmitter
+switching to a code the decoder misreads as 8PSK was found 8.5 s after
+the switch (sweep: 6.5 s; both include `relock_s`). Not yet measured on
+the board.
+
 ## 5. Configuration file
 
 `/etc/plutosat/plutosatd.toml` (option `-c`); every key has a default.
