@@ -27,6 +27,7 @@ import nbReceiver from './widgets/nb-receiver.js';
 import nbZoom from './widgets/nb-zoom.js';
 import nbUsers from './widgets/nb-users.js';
 import nbDecodes from './widgets/nb-decodes.js';
+import nbRecorder from './widgets/nb-recorder.js';
 import txControl from './widgets/tx-control.js';
 import txSettings from './widgets/tx-settings.js';
 import txSource from './widgets/tx-source.js';
@@ -39,7 +40,7 @@ import nbtxCw from './widgets/nbtx-cw.js';
 import nbtxFt8 from './widgets/nbtx-ft8.js';
 import { DEFAULT_S_CAL_DB, DEFAULT_SSB_PITCH } from '../nb/tuning.js';
 
-const widgetDefinitions = [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes,
+const widgetDefinitions = [spectrum, video, status, constellation, control, radio, events, nbOverview, nbReceiver, nbZoom, nbUsers, nbDecodes, nbRecorder,
   txControl, txSettings, txSource, txStatus, txPlan, txPreview, nbtxControl, nbtxCw, nbtxFt8];
 
 // Desktop: 4 columns. Phones: one column, video (DATV) / waterfall + receiver (NB) first;
@@ -55,9 +56,9 @@ const VIEWS = {
   },
   nb: {
     label: 'Narrowband', subtitle: 'QO-100 narrowband receive', storage: 'plutosat-nb-layout',
-    widgets: ['nb-overview', 'nb-receiver', 'nb-zoom', 'nb-decodes', 'nb-users', 'events'],
-    wide: [['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nb-zoom', 'L'], ['nb-decodes', 'L'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
-    narrow: [['nb-overview', 'M'], ['nb-receiver', 'L'], ['nb-zoom', 'M'], ['nb-users', 'M'], ['events', 'M'], ['radio', 'M']],
+    widgets: ['nb-overview', 'nb-receiver', 'nb-zoom', 'nb-decodes', 'nb-users', 'nb-recorder', 'events'],
+    wide: [['nb-overview', 'XL'], ['nb-receiver', 'L'], ['nb-zoom', 'L'], ['nb-decodes', 'L'], ['nb-users', 'M'], ['nb-recorder', 'L'], ['events', 'M'], ['radio', 'M']],
+    narrow: [['nb-overview', 'M'], ['nb-receiver', 'L'], ['nb-zoom', 'M'], ['nb-users', 'M'], ['nb-recorder', 'L'], ['events', 'M'], ['radio', 'M']],
   },
   nbtx: {
     label: 'NB TX', subtitle: 'QO-100 narrowband transmit', storage: 'plutosat-nbtx-layout', admin: true,

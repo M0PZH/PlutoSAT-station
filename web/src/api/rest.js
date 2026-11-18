@@ -64,6 +64,11 @@ export const api = {
   txOff: (n) => request('POST', `/api/tx/${n}/off`),
   txPlan: (q = {}) => request('GET', `/api/tx/plan${planQuery(q)}`),
   txPlanTable: (q = {}) => request('GET', `/api/tx/plan/table${planQuery(q)}`),
+  recorder: () => request('GET', '/api/recorder'),
+  setRecorder: (patch) => request('PUT', '/api/recorder', patch),
+  recorderOvers: (q = {}) => request('GET', `/api/recorder/overs${planQuery(q)}`),
+  deleteOver: (id) => request('DELETE', `/api/recorder/overs/${encodeURIComponent(id)}`),
+  redemodOver: (id, shifts) => request('POST', `/api/recorder/overs/${encodeURIComponent(id)}/redemod`, shifts ? { shifts_hz: shifts } : {}),
 };
 
 /**

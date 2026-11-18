@@ -20,6 +20,7 @@
     "e2e:spectrum": "node test/e2e/spectrum.mjs",
     "e2e:nbtx": "node test/e2e/nbtx.mjs",
     "e2e:theatre": "node test/e2e/theatre.mjs",
+    "e2e:recorder": "node test/e2e/recorder.mjs",
     "wasm": "node tools/build-ft8-wasm.mjs",
     "wasm:rade": "node tools/build-rade-wasm.mjs --fetch"
   },

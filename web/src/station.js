@@ -9,7 +9,7 @@
 //   lnbLo (Hz: the daemon's radio.lnb_lo_hz; the browser's override only when the daemon sends none),
 //   lnbLoSource ('station' | 'browser'), lnbLoOverride (Hz), audioTarget (s), view ('datv' | 'nb'), client (hello.client),
 //   myCall (the user's callsign, for the FT8 decodes; kept in the browser)
-//   nb* (src/nb/controller.js), ft8* (src/nb/ft8.js), tx* (src/tx/controller.js: DATV transmit),
+//   nb* (src/nb/controller.js), ft8* (src/nb/ft8.js), rec* (src/nb/recorder.js: the station's recorder), tx* (src/tx/controller.js: DATV transmit),
 //   nbtx* (src/nbtx/controller.js: narrowband transmit)
 // Store events: 'spectrum' (wideband), 'nb.spectrum', 'nb.zoom', 'constellation', 'video', 'audio',
 //   'nb.audio', 'nb.meter' (parsed binary messages), 'nb.reset' (the session ended or changed);
@@ -22,6 +22,7 @@ import { DEFAULT_LNB_LO } from './freq.js';
 import { NbController } from './nb/controller.js';
 import { TxController } from './tx/controller.js';
 import { NbTxController } from './nbtx/controller.js';
+import { RecorderFeed } from './nb/recorder.js';
 
 const SETTINGS_KEY = 'plutosat-settings';
 
@@ -48,6 +49,7 @@ export class Station {
     this.nb = new NbController(this);
     this.tx = new TxController(this);
     this.nbtx = new NbTxController(this);
+    this.recorder = new RecorderFeed(this);
     setUnauthorizedHandler(() => this._checkSession());
     this._bind();
   }
@@ -154,6 +156,7 @@ export class Station {
     if (this.nb.onMessage(m)) return;
     if (this.tx.onMessage(m)) return;
     if (this.nbtx.onMessage(m)) return;
+    if (this.recorder.onMessage(m)) return;
     switch (m.type) {
       case 'hello':
         if (m.role && m.role !== store.state.role) store.set({ role: m.role });
