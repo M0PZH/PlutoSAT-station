@@ -46,6 +46,8 @@ pub enum Stream {
     TxAudio(u8),
     /// The background FT8 / FT4 decoder's decodes.
     Ft8,
+    /// The beacon lock's status (`beacon.status`, once a second).
+    Beacon,
 }
 
 impl Stream {
@@ -64,6 +66,7 @@ impl Stream {
             Stream::TxVideo(n) => format!("tx{n}.video"),
             Stream::TxAudio(n) => format!("tx{n}.audio"),
             Stream::Ft8 => "ft8".into(),
+            Stream::Beacon => "beacon".into(),
         }
     }
 
@@ -84,6 +87,7 @@ impl Stream {
             "radio" => return Some(Stream::Radio),
             "events" => return Some(Stream::Events),
             "ft8" => return Some(Stream::Ft8),
+            "beacon" => return Some(Stream::Beacon),
             _ => {}
         }
         if let Some(rest) = s.strip_prefix("tx") {
@@ -123,6 +127,7 @@ impl Stream {
             Stream::NbSpectrum => 0x301,
             Stream::NbZoom => 0x302,
             Stream::TxStatus(n) => 0x600 | *n as u32,
+            Stream::Beacon => 0x700,
             _ => 0x400,
         }
     }

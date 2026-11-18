@@ -48,6 +48,8 @@ pub struct Hardware {
     /// The simulated one (sim mode, tests): plays into the simulated
     /// narrowband receiver.
     pub fake_iqtx: Option<FakeIqTx>,
+    /// The simulated LNB's drift (sim mode with `sim_lnb_*`).
+    pub sim_lnb: Option<Arc<crate::beacon::sim::SimLnb>>,
 }
 
 impl Hardware {
@@ -100,6 +102,7 @@ impl Hardware {
             fake_tx: None,
             nbtx: crate::nbtx::hw::board_factory(),
             fake_iqtx: None,
+            sim_lnb: None,
         }
     }
 
@@ -167,7 +170,22 @@ impl Hardware {
             }
             v => return Err(format!("hardware.sim_fft '{v}' (\"1.1\" or \"1.0\")")),
         }
+        let lnb = crate::beacon::sim::SimLnb::new(h.sim_lnb_offset_hz, h.sim_lnb_drift_hz_s, h.sim_lnb_walk_hz, 1);
+        if !lnb.is_zero() {
+            hw.set_sim_lnb(Arc::new(lnb));
+        }
         Ok(hw)
+    }
+
+    /// Every simulated receiver gets the simulated LNB's drift.
+    pub fn set_sim_lnb(&mut self, lnb: Arc<crate::beacon::sim::SimLnb>) {
+        if let Some(f) = &self.fake_nbiq {
+            f.set_lnb(lnb.clone());
+        }
+        if let Some(f) = &self.fake {
+            f.set_lnb(lnb.clone());
+        }
+        self.sim_lnb = Some(lnb);
     }
 
     /// Simulated hardware around a given fake receiver (and the simulated
@@ -208,6 +226,7 @@ impl Hardware {
             fake: Some(fake),
             nbiq: Some(nbiq),
             fake_nbiq: Some(nb),
+            sim_lnb: None,
         }
     }
 }
@@ -290,6 +309,8 @@ pub struct App {
     pub rx_version: Option<u32>,
     pub fake: Option<FakeRxDevice>,
     pub fake_nbiq: Option<FakeNbiq>,
+    /// The simulated LNB's drift (sim).
+    pub sim_lnb: Option<Arc<crate::beacon::sim::SimLnb>>,
     pub nb: Nb,
     /// The background FT8 / FT4 decoder.
     pub ft8: crate::ft8d::Ft8d,
@@ -321,7 +342,11 @@ impl App {
                 Slot::new(n, s.rx.clone(), s.udp.clone(), cfg.radio.adc_rate_hz, hub.clone(), rx.next().flatten())
             })
             .collect();
-        let nb = Nb::new(cfg.nb.clone(), cfg.radio.clone(), hub.clone(), hw.nbiq);
+        let beacon = Arc::new(crate::beacon::Shared::new(cfg.beacon.clone()));
+        for s in &slots {
+            let _ = s.shared.beacon.set(beacon.clone());
+        }
+        let nb = Nb::with_beacon(cfg.nb.clone(), cfg.radio.clone(), hub.clone(), hw.nbiq, beacon);
         let ft8 = crate::ft8d::Ft8d::new(cfg.ft8.clone(), hub.clone(), nb.shared.clone());
         let dac = crate::dac::DacOwner::new();
         let txf = hw.tx.map(|f| crate::dac::guard_tx_factory(f, dac.clone()));
@@ -346,6 +371,7 @@ impl App {
             rx_version: hw.rx_version,
             fake: hw.fake,
             fake_nbiq: hw.fake_nbiq,
+            sim_lnb: hw.sim_lnb,
             nb,
             ft8,
             tx,

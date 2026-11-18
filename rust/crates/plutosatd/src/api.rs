@@ -85,6 +85,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/nb/sessions/{id}", get(nb_session_get).put(nb_session_put).delete(nb_session_delete))
         .route("/api/ft8", get(ft8_get).put(ft8_put))
         .route("/api/ft8/decodes", get(ft8_decodes))
+        .route("/api/beacon", get(beacon_get).put(beacon_put))
         .route("/api/tx", get(tx_list))
         .route("/api/tx/plan", get(tx_plan))
         .route("/api/tx/plan/table", get(tx_plan_table))
@@ -174,7 +175,9 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
 
 fn radio_json(app: &App) -> Value {
     let cfg = app.radio_cfg();
-    app.radio.state(&cfg)
+    let mut v = app.radio.state(&cfg);
+    v["beacon"] = app.nb.shared.beacon.summary();
+    v
 }
 
 async fn radio_get(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
@@ -187,7 +190,7 @@ async fn radio_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): 
     let old = app.radio_cfg();
     let mut patch = body.clone();
     if let Some(o) = patch.as_object_mut() {
-        for ro in ["adc_rate_hz", "rssi_db", "rssi1_db", "tx2_atten_db", "loopback", "managed"] {
+        for ro in ["adc_rate_hz", "rssi_db", "rssi1_db", "tx2_atten_db", "loopback", "managed", "beacon"] {
             o.remove(ro);
         }
     }
@@ -211,6 +214,10 @@ async fn radio_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): 
         }
     }
     app.nb.radio_changed(&new);
+    if new.lnb_lo_hz != old.lnb_lo_hz {
+        // the presets' IF moves with the LNB LO
+        app.nb.beacon_changed();
+    }
     let mut v = radio_json(&app);
     let msg = {
         let mut m = v.clone();
@@ -529,6 +536,35 @@ fn tx_index(app: &App, n: u8) -> Result<usize, ApiError> {
 
 fn tx_err(e: crate::tx::slot::TxError) -> ApiError {
     ApiError(StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message)
+}
+
+// ------------------------------------------------------------------ beacon lock
+
+async fn beacon_get(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult {
+    require(&app, &headers, Role::User)?;
+    ok(app.nb.shared.beacon.status_now())
+}
+
+async fn beacon_put(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    require(&app, &headers, Role::Admin)?;
+    let cur = app.cfg.lock().unwrap().beacon.clone();
+    let new: crate::beacon::BeaconCfg = patched(&cur, &body).map_err(bad)?;
+    new.validate().map_err(bad)?;
+    let b = &app.nb.shared.beacon;
+    if new.enabled && !b.available.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError(StatusCode::CONFLICT, "the beacon lock needs narrowband receive (no nbiq core, or [nb] disabled)".into()));
+    }
+    app.cfg.lock().unwrap().beacon = new.clone();
+    *b.cfg.lock().unwrap() = new;
+    if !b.available.load(std::sync::atomic::Ordering::SeqCst) {
+        *b.status.lock().unwrap() = b.idle_status(Some("narrowband receive is not available"));
+    }
+    app.nb.beacon_changed();
+    // the narrowband thread publishes the new status; answer with the configuration taken
+    let mut v = b.status_now();
+    v["config"] = serde_json::to_value(&*b.cfg.lock().unwrap()).unwrap_or(Value::Null);
+    v["enabled"] = v["config"]["enabled"].clone();
+    ok(v)
 }
 
 // ------------------------------------------------------------------ FT8 / FT4 decoder

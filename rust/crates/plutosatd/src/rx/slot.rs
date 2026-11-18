@@ -53,6 +53,9 @@ pub struct SlotShared {
     /// Timeline epoch of the slot's media (api.md 3.4).
     pub epoch: Arc<std::sync::atomic::AtomicU32>,
     pub adc_rate: f64,
+    /// The beacon lock: the slot's DDC follows its correction (set once by
+    /// the app; none: no correction).
+    pub beacon: std::sync::OnceLock<Arc<crate::beacon::Shared>>,
 }
 
 enum Cmd {
@@ -91,6 +94,7 @@ impl Slot {
             media_stats: Mutex::new(json!({"slot": slot})),
             epoch: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             adc_rate,
+            beacon: std::sync::OnceLock::new(),
         });
         let (tx, thread) = match factory {
             Some(f) => {
@@ -316,6 +320,10 @@ struct Run {
     hub: Arc<Hub>,
     hw: Box<dyn RxHw>,
     cfg: RxConfig,
+    /// The beacon lock's correction in the DDC, Hz, and the DDC_FINC
+    /// written for offset + correction.
+    corr: f64,
+    corr_finc: u32,
     /// DDC decimation R x D and the exact symbol rate.
     decim: (u32, u32),
     sr: f64,
@@ -418,7 +426,14 @@ impl Run {
         let wd = scanner.is_none().then(|| Watchdog::new(cfg.watchdog.clone(), frame_s(hyp.pilots, sr), RxSetup::has_pls(hw.version())));
         let udp_out = if udp.enabled { Some(UdpOut::new(udp)?) } else { None };
         let ts = TsPath::new(sh.slot, hub.clone(), udp_out, sh.media.clone()).with_epoch(sh.epoch.clone());
+        // a slot that starts takes the beacon lock's correction at once
+        let corr = sh.beacon.get().map(|b| b.datv_target()).unwrap_or(0.0);
+        if let Some(b) = sh.beacon.get() {
+            b.rx_running[sh.slot as usize % 2].store(true, Ordering::Relaxed);
+        }
         let mut r = Run {
+            corr,
+            corr_finc: 0,
             sh,
             hub,
             hw,
@@ -496,7 +511,10 @@ impl Run {
 
     /// Load a MODCOD / pilots hypothesis: register values, core restart.
     fn load(&mut self, h: Hyp) -> Result<(), String> {
-        let s = self.cfg.rx_params(self.sh.adc_rate, h.modcod, h.pilots).setup().map_err(|e| e.0)?;
+        let mut s = self.cfg.rx_params(self.sh.adc_rate, h.modcod, h.pilots).setup().map_err(|e| e.0)?;
+        // the DDC takes the beacon lock's correction with the offset
+        s.ddc_finc = ddc_finc(self.cfg.offset_hz + self.corr, self.sh.adc_rate);
+        self.corr_finc = s.ddc_finc;
         // keep the counters of the previous run of the core
         self.acc = self.acc.add(&self.cur);
         self.cur = Acc::default();
@@ -572,7 +590,26 @@ impl Run {
         self.last_ok.is_some_and(|t| t.elapsed().as_secs_f64() < loss)
     }
 
+    /// Follow the beacon lock's correction: steps of at most
+    /// `beacon.max_step_hz` per poll (2..5 ms), one DDC_FINC write each
+    /// (the RX core's DDC NCO keeps its phase accumulator on a FINC write).
+    fn follow_correction(&mut self) {
+        let Some(b) = self.sh.beacon.get() else { return };
+        let d = b.datv_target() - self.corr;
+        if d == 0.0 {
+            return;
+        }
+        let m = b.max_step_hz();
+        self.corr += d.clamp(-m, m);
+        let f = ddc_finc(self.cfg.offset_hz + self.corr, self.sh.adc_rate);
+        if f != self.corr_finc {
+            self.hw.set_ddc_finc(f);
+            self.corr_finc = f;
+        }
+    }
+
     fn step(&mut self) -> Result<(), String> {
+        self.follow_correction();
         // DMA packets (bounded per step)
         for _ in 0..64 {
             let Some(n) = self.hw.poll_packet(&mut self.pkt)? else { break };
@@ -921,6 +958,9 @@ impl Run {
             "decimation": {"cic": self.decim.0, "fir": self.decim.1, "total": self.decim.0 * self.decim.1,
                            "text": format!("{} x {}", self.decim.0, self.decim.1)},
             "offset_hz": self.cfg.offset_hz,
+            "offset_applied_hz": round(-(self.corr_finc as i32 as f64) / 4294967296.0 * self.sh.adc_rate, 3),
+            "lnb_correction_hz": round(self.corr, 3),
+            "beacon": self.sh.beacon.get().map(|b| b.summary()),
             "freq_hz": opt(st.freq_hz),
             "esn0_db": if fs_locked && st.esn0_db < 98.0 { num(round(st.esn0_db, 2)) } else { Value::Null },
             "mer_db": self.mer.filter(|_| locked).map(|m| round(m, 2)),
@@ -995,7 +1035,15 @@ impl Run {
     fn finish(&mut self) {
         self.ts.flush();
         self.hw.stop();
+        if let Some(b) = self.sh.beacon.get() {
+            b.rx_running[self.sh.slot as usize % 2].store(false, Ordering::Relaxed);
+        }
     }
+}
+
+/// DDC_FINC for a signal at `offset_hz` from the LO (the DDC removes it).
+pub fn ddc_finc(offset_hz: f64, adc_rate: f64) -> u32 {
+    ((-offset_hz / adc_rate * 4294967296.0).round() as i64) as u32
 }
 
 /// The MODCOD a slot reports (for tests).

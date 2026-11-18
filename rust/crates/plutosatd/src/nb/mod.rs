@@ -17,6 +17,14 @@
 //! | 0..3 | 48 kS/s (R 125) | user sessions ([`alloc`]), one each |
 //! | 4 | 600 kS/s (R 10) | overview, PL FFT source `nbiq` / NB_CH 4 |
 //!
+//! Beacon lock ([`crate::beacon`]): a background channel of its own on a
+//! beacon; the correction it measures (`c`, Hz) moves every channel: a
+//! session at dial f is received at f + c (the fine-tune NCO takes the
+//! correction, in steps of at most `beacon.max_step_hz` per period; the
+//! channel's NCO only when the recentring rule says so), the overview's NCO
+//! follows it, and every frequency reported (channel centres, spectrum
+//! and zoom frames) is a dial frequency (actual - c).
+//!
 //! VFO: the session's dial frequency is reached by the fine-tune NCO in
 //! the ARM while the passband stays within [`NbCfg::recentre_hz`] of the
 //! nbiq channel centre; beyond that the channel's NCO is moved (one FINC
@@ -109,6 +117,8 @@ pub struct NbShared {
     /// Transform lengths the FFT computes (set by the spectrum thread; a
     /// 1.0 core: 4096 only).
     pub fft_lens: Mutex<&'static [u32]>,
+    /// The beacon lock: its settings, status and the correction applied.
+    pub beacon: Arc<crate::beacon::Shared>,
 }
 
 impl NbShared {
@@ -162,6 +172,7 @@ impl NbShared {
             "agc": session::AGC_PRESETS,
             "defaults": SessionCfg { freq_hz: c.centre_hz, ..Default::default() },
             "smeter_cal_db": c.smeter_cal_db,
+            "beacon": self.beacon.summary(),
         })
     }
 
@@ -218,6 +229,7 @@ enum Cmd {
     ClientGone(u64),
     Overview,
     Radio,
+    Beacon,
     Shutdown,
 }
 
@@ -231,6 +243,11 @@ pub struct Nb {
 impl Nb {
     /// The manager; without a factory (no core) narrowband is unavailable.
     pub fn new(cfg: NbCfg, radio: RadioCfg, hub: Arc<Hub>, factory: Option<NbFactory>) -> Nb {
+        Self::with_beacon(cfg, radio, hub, factory, Arc::new(crate::beacon::Shared::new(Default::default())))
+    }
+
+    /// The manager with the beacon lock's shared state.
+    pub fn with_beacon(cfg: NbCfg, radio: RadioCfg, hub: Arc<Hub>, factory: Option<NbFactory>, beacon: Arc<crate::beacon::Shared>) -> Nb {
         let fs = radio.adc_rate_hz;
         let plan = match Plan::new(fs) {
             Ok(p) => Some(p),
@@ -257,7 +274,10 @@ impl Nb {
             sessions_sig: Mutex::new(String::new()),
             ft8: Mutex::new(None),
             fft_lens: Mutex::new(crate::spectrum::ALL_LENS),
+            beacon,
         });
+        shared.beacon.available.store(available, Ordering::SeqCst);
+        *shared.beacon.status.lock().unwrap() = shared.beacon.idle_status((!available).then_some("narrowband receive is not available"));
         let (tx, thread) = match factory.filter(|_| available) {
             Some(f) => {
                 let (tx, rx) = mpsc::channel();
@@ -339,6 +359,11 @@ impl Nb {
         let _ = self.send(Cmd::Radio);
     }
 
+    /// The beacon lock's settings changed (already in `shared.beacon.cfg`).
+    pub fn beacon_changed(&self) {
+        let _ = self.send(Cmd::Beacon);
+    }
+
     pub fn shutdown(&self) {
         if let Some(tx) = self.tx.lock().unwrap().take() {
             let _ = tx.send(Cmd::Shutdown);
@@ -410,12 +435,38 @@ struct Engine {
     /// The session whose audio goes to the FT8 decoder.
     ft8_tap: Option<u32>,
     ft8_retry: Instant,
+    /// The beacon lock: tracker, its channel, the overview's actual centre,
+    /// the correction the channels have.
+    trk: crate::beacon::Tracker,
+    bch: Option<BeaconCh>,
+    bcn_retry: Instant,
+    bcn_status_at: Instant,
+    ov_centre: f64,
+    corr: f64,
 }
+
+/// The beacon's own channel.
+struct BeaconCh {
+    ch: usize,
+    centre: f64,
+    rp: u32,
+    lo: f64,
+}
+
+const BEACON_OWNER: &str = "beacon";
 
 impl Engine {
     fn new(sh: Arc<NbShared>, hub: Arc<Hub>, factory: NbFactory) -> Engine {
         let now = Instant::now();
+        let bcfg = sh.beacon.cfg.lock().unwrap().clone();
+        let lnb = sh.radio.lock().unwrap().lnb_lo_hz;
         Engine {
+            trk: crate::beacon::Tracker::new(bcfg, lnb, now),
+            bch: None,
+            bcn_retry: now,
+            bcn_status_at: now,
+            ov_centre: 0.0,
+            corr: 0.0,
             sh,
             hub,
             factory,
@@ -501,7 +552,8 @@ impl Engine {
         let cfg = self.cfg();
         let radio = self.sh.radio.lock().unwrap().clone();
         let ok = cfg.check_centre(&radio);
-        let (finc, _) = self.place(cfg.centre_hz);
+        let (finc, ov) = self.place(cfg.centre_hz + self.corr);
+        self.ov_centre = ov;
         let Some(plan) = self.sh.plan.clone() else { return };
         let Some(hw) = self.hw.as_mut() else { return };
         match ok {
@@ -537,7 +589,7 @@ impl Engine {
             "agc": s.cfg.agc,
             "passband_hz": [lo, hi],
             "audio_passband_hz": [alo, ahi],
-            "channel_centre_hz": s.centre,
+            "channel_centre_hz": s.centre - self.corr,
             "tune_hz": round(s.dsp.tune_hz(), 3),
             "recentres": s.recentres,
             "lost_samples": s.lost,
@@ -568,11 +620,10 @@ impl Engine {
         }
         let mut f = Vec::new();
         if self.sh.overview_on.load(Ordering::SeqCst) {
-            let c = self.cfg().centre_hz;
-            f.push(FftSrc { ch: OVERVIEW_CH as u8, fs: OVERVIEW_RATE, centre_hz: self.place(c).1, client: None });
+            f.push(FftSrc { ch: OVERVIEW_CH as u8, fs: OVERVIEW_RATE, centre_hz: self.ov_centre - self.corr, client: None });
         }
         for s in self.sess.iter().filter(|s| !s.bg) {
-            f.push(FftSrc { ch: s.ch as u8, fs: USER_RATE, centre_hz: s.centre, client: Some(s.client) });
+            f.push(FftSrc { ch: s.ch as u8, fs: USER_RATE, centre_hz: s.centre - self.corr, client: Some(s.client) });
         }
         *self.sh.fft.lock().unwrap() = f;
     }
@@ -604,10 +655,10 @@ impl Engine {
             return Err(e);
         }
         let nc = self.cfg();
-        let (finc, centre) = self.place(cfg.rf_centre());
+        let (finc, centre) = self.place(cfg.rf_centre() + self.corr);
         let block = block_samples(&nc);
         let meter_every = (AUDIO_RATE as f64 / nc.meter_hz).round() as usize;
-        let dsp = match ChannelDsp::new(cfg.demod_config(), cfg.freq_hz - centre, block, meter_every) {
+        let dsp = match ChannelDsp::new(cfg.demod_config(), cfg.freq_hz + self.corr - centre, block, meter_every) {
             Ok(d) => d,
             Err(e) => {
                 self.sh.alloc.lock().unwrap().release(&owner);
@@ -649,15 +700,30 @@ impl Engine {
     }
 
     fn update(&mut self, id: u32, cfg: SessionCfg) -> Result<Value, NbError> {
-        let rc = self.cfg().recentre_hz;
         let k = self.sess.iter().position(|s| s.id == id).ok_or_else(|| NbError::new(404, "no_session", format!("no session {id}")))?;
         let old = self.sess[k].cfg.clone();
         if cfg.demod_config() != old.demod_config() {
             self.sess[k].dsp.set_config(cfg.demod_config()).map_err(NbError::bad)?;
         }
-        let want = cfg.rf_centre();
+        self.sess[k].cfg = cfg;
+        self.tune(k, false);
+        let v = self.session_json(&self.sess[k]);
+        self.publish_views();
+        Ok(v)
+    }
+
+    /// Put session k's dial (+ the correction) where its channel and
+    /// fine-tune NCO receive it: the channel's NCO moves (one FINC write,
+    /// applied in the DSP where it lands) when the passband is more than
+    /// `recentre_hz` from the channel centre; else only the fine tune
+    /// (`corr_only`: a change of the correction; a pending channel move
+    /// takes the new fine tune with it).
+    fn tune(&mut self, k: usize, corr_only: bool) {
+        let rc = self.cfg().recentre_hz;
+        let c = self.corr;
+        let want = self.sess[k].cfg.rf_centre() + c;
+        let freq = self.sess[k].cfg.freq_hz + c;
         if (want - self.sess[k].centre).abs() > rc {
-            // move the channel: one FINC write, applied in the DSP where it lands
             let (finc, centre) = self.place(want);
             let ch = self.sess[k].ch;
             let wp = self.hw.as_mut().map(|h| h.set_finc(ch, finc)).unwrap_or(0);
@@ -666,15 +732,14 @@ impl Engine {
             s.finc = finc;
             s.centre = centre;
             s.recentres += 1;
-            s.dsp.set_tune_at(at, cfg.freq_hz - centre);
+            s.dsp.set_tune_at(at, freq - centre);
+        } else if corr_only {
+            let s = &mut self.sess[k];
+            s.dsp.retune(freq - s.centre);
         } else {
             let s = &mut self.sess[k];
-            s.dsp.set_tune(cfg.freq_hz - s.centre);
+            s.dsp.set_tune(freq - s.centre);
         }
-        self.sess[k].cfg = cfg;
-        let v = self.session_json(&self.sess[k]);
-        self.publish_views();
-        Ok(v)
     }
 
     fn close(&mut self, id: u32, reason: &str) -> Result<(), NbError> {
@@ -717,6 +782,17 @@ impl Engine {
             s.rp = 0;
             s.dsp.skip(0, &mut |_| {});
         }
+        // the beacon's channel on the new input
+        if let Some((ch, centre)) = self.bch.as_ref().map(|b| (b.ch, b.centre)) {
+            let (finc, _) = self.place(centre);
+            if let Some(h) = self.hw.as_mut() {
+                h.program(ch, plan.design(ch), cfg.src(), finc);
+            }
+            if let Some(b) = self.bch.as_mut() {
+                b.rp = 0;
+            }
+            self.trk.gap(0);
+        }
     }
 
     /// The LO moved: keep every channel at its absolute frequency.
@@ -728,7 +804,7 @@ impl Engine {
         let (lo, fs) = (self.lo(), self.fs());
         let mut gone = Vec::new();
         for k in 0..self.sess.len() {
-            let want = self.sess[k].cfg.rf_centre();
+            let want = self.sess[k].cfg.rf_centre() + self.corr;
             if (want - lo).abs() > fs / 2.0 - 30e3 {
                 gone.push(self.sess[k].id);
                 continue;
@@ -740,7 +816,7 @@ impl Engine {
             let at = s.dsp.pos() + (wp.wrapping_sub(s.rp) / 4) as u64 + FIR_DELAY;
             s.finc = finc;
             s.centre = centre;
-            s.dsp.set_tune_at(at, s.cfg.freq_hz - centre);
+            s.dsp.set_tune_at(at, s.cfg.freq_hz + self.corr - centre);
         }
         for id in gone {
             let _ = self.close(id, "radio");
@@ -770,6 +846,12 @@ impl Engine {
             }
             Cmd::Overview => self.overview(),
             Cmd::Radio => self.radio(),
+            Cmd::Beacon => {
+                let c = self.sh.beacon.cfg.lock().unwrap().clone();
+                let lnb = self.sh.radio.lock().unwrap().lnb_lo_hz;
+                self.trk.reconfigure(c, lnb);
+                self.publish_beacon(true);
+            }
             Cmd::Shutdown => return false,
         }
         true
@@ -844,7 +926,7 @@ impl Engine {
             while zoom && s.zoom.len() >= ZOOM_N {
                 let db = zoom_db(&self.fft, &self.win, &s.zoom[..ZOOM_N]);
                 s.zoom.drain(..hop);
-                let (seq, centre, t) = (s.zoom_seq, s.centre, crate::util::unix_us());
+                let (seq, centre, t) = (s.zoom_seq, s.centre - self.corr, crate::util::unix_us());
                 s.zoom_seq = s.zoom_seq.wrapping_add(1);
                 self.hub.publish_spectrum_to(s.client, Stream::NbZoom, |o| {
                     proto::spectrum(0x10 + ch, seq, t, centre, USER_RATE / ZOOM_N as f64, 1, 0, &db, o.bins, o.fmt)
@@ -925,6 +1007,156 @@ impl Engine {
         *link.state.lock().unwrap() = st;
     }
 
+    /// The beacon's channel: opened (a background owner, like the FT8
+    /// decoder's) while the lock is enabled, moved when the estimate
+    /// leaves it or the LO moved, closed when disabled; retried every 3 s
+    /// while no channel is free.
+    fn beacon_sync(&mut self) {
+        let enabled = self.trk.cfg.enabled;
+        let owner = Owner::Background { name: BEACON_OWNER.into() };
+        if !enabled || self.hw.is_none() {
+            if let Some(b) = self.bch.take() {
+                self.sh.alloc.lock().unwrap().release(&owner);
+                if let Some(h) = self.hw.as_mut() {
+                    h.disable(b.ch);
+                }
+                self.trk.channel_closed();
+                tracing::info!("nb: beacon lock off channel {}", b.ch);
+                self.publish_views();
+            }
+            return;
+        }
+        let now = Instant::now();
+        let lo = self.lo();
+        let want = self.trk.wanted_centre(now, self.bch.as_ref().filter(|b| b.lo == lo).map(|b| b.centre));
+        if let Some(b) = self.bch.as_ref() {
+            if b.lo == lo && b.centre == want {
+                return;
+            }
+        }
+        let (lim, fs) = (self.fs() / 2.0 - 30e3, self.fs());
+        if (want - lo).abs() > lim {
+            self.trk.error = Some(format!("the beacon ({:.0} Hz) is outside the receive band (LO {:.0} Hz +- {:.0} Hz)", want, lo, fs / 2.0));
+            if let Some(b) = self.bch.take() {
+                self.sh.alloc.lock().unwrap().release(&owner);
+                if let Some(h) = self.hw.as_mut() {
+                    h.disable(b.ch);
+                }
+                self.trk.channel_closed();
+            }
+            return;
+        }
+        let (finc, centre) = self.place(want);
+        match self.bch.as_mut() {
+            Some(b) => {
+                // move it: one FINC write; the analysis starts anew after it
+                if let Some(h) = self.hw.as_mut() {
+                    h.set_finc(b.ch, finc);
+                }
+                b.centre = want;
+                b.lo = lo;
+                let ch = b.ch;
+                self.trk.channel_moved(ch, centre, now);
+                tracing::info!("nb: beacon channel {ch} moved to {centre:.0} Hz");
+            }
+            None => {
+                if now < self.bcn_retry {
+                    return;
+                }
+                let ch = match self.sh.alloc.lock().unwrap().allocate(owner) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.trk.error = Some(e.to_string());
+                        self.bcn_retry = now + Duration::from_secs(3);
+                        return;
+                    }
+                };
+                let plan = self.sh.plan.clone().unwrap();
+                let src = self.cfg().src();
+                if let Some(h) = self.hw.as_mut() {
+                    h.program(ch, plan.design(ch), src, finc);
+                }
+                self.trk.error = None;
+                self.bch = Some(BeaconCh { ch, centre: want, rp: 0, lo });
+                self.trk.channel_moved(ch, centre, now);
+                tracing::info!("nb: beacon lock on channel {ch}, {centre:.0} Hz");
+                self.publish_views();
+            }
+        }
+    }
+
+    /// Read the beacon channel's ring into the tracker.
+    fn read_beacon(&mut self) {
+        let Some(b) = self.bch.as_mut() else { return };
+        let Some(hw) = self.hw.as_mut() else { return };
+        let now = Instant::now();
+        let wp = hw.wptr(b.ch);
+        let size = hw.ring_size(b.ch);
+        let mut n = wp.wrapping_sub(b.rp);
+        if n > size - 4096 {
+            let keep = size / 2;
+            self.trk.gap(((n - keep) / 4) as u64);
+            b.rp = wp.wrapping_sub(keep);
+            n = keep;
+        }
+        while n > 0 {
+            let o = b.rp & (size - 1);
+            let k = n.min(size - o).min(self.buf.len() as u32);
+            hw.read(b.ch, o, &mut self.buf[..k as usize]);
+            self.iq.clear();
+            self.iq.extend(self.buf[..k as usize].chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])));
+            self.trk.feed(&self.iq, now);
+            b.rp = b.rp.wrapping_add(k);
+            n -= k;
+        }
+    }
+
+    /// One step of the correction (every period, and every 200 ms while
+    /// the core is closed): the loop's ramp (towards 0 while the lock is
+    /// off), then every channel follows it.
+    fn apply_correction(&mut self) {
+        let now = Instant::now();
+        let t = self.trk.t(now);
+        // nothing receives: the correction may change at once
+        // (no user session, no DATV slot: a background decoder's channel may
+        // lose a slot to the jump)
+        let may_jump = !self.sess.iter().any(|s| !s.bg) && !self.sh.beacon.rx_any_running();
+        let want = if self.trk.cfg.enabled && self.bch.is_some() { None } else if self.trk.cfg.enabled { Some(self.trk.lp.applied) } else { Some(0.0) };
+        let c = self.trk.lp.tick(t, want, may_jump);
+        self.sh.beacon.set_correction(c);
+        if c != self.corr {
+            self.corr = c;
+            for k in 0..self.sess.len() {
+                self.tune(k, true);
+            }
+            // the overview follows (display only: 20 Hz is a seventh of a bin)
+            let cfg = self.cfg();
+            if self.hw.is_some() && self.sh.overview_on.load(Ordering::SeqCst) && (self.ov_centre - (cfg.centre_hz + c)).abs() > 20.0 {
+                let (finc, ov) = self.place(cfg.centre_hz + c);
+                self.ov_centre = ov;
+                if let Some(h) = self.hw.as_mut() {
+                    h.set_finc(OVERVIEW_CH, finc);
+                }
+            }
+        }
+        self.publish_beacon(false);
+    }
+
+    /// The beacon status: into the shared state and to the `beacon`
+    /// subscribers, once a second (`force`: now).
+    fn publish_beacon(&mut self, force: bool) {
+        let now = Instant::now();
+        if !force && now < self.bcn_status_at {
+            return;
+        }
+        self.bcn_status_at = now + Duration::from_secs(1);
+        let v = self.trk.status(&self.sh.beacon, now);
+        *self.sh.beacon.status.lock().unwrap() = v.clone();
+        let mut m = v;
+        m["type"] = "beacon.status".into();
+        self.hub.publish_latest(Stream::Beacon, Message::Text(m.to_string().into()));
+    }
+
     fn stats(&mut self) {
         let now = Instant::now();
         let dt = (now - self.stats_at).as_secs_f64();
@@ -968,6 +1200,7 @@ impl Engine {
         loop {
             // commands: wait for them while the core is closed
             if self.hw.is_none() {
+                self.apply_correction();
                 match rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(c) => {
                         if !self.handle(c) {
@@ -989,7 +1222,7 @@ impl Engine {
                 break;
             }
             // own the core while it is needed
-            let need = !self.sess.is_empty() || self.hub.count(Stream::NbSpectrum) > 0 || self.ft8_wants_channel();
+            let need = !self.sess.is_empty() || self.hub.count(Stream::NbSpectrum) > 0 || self.ft8_wants_channel() || self.trk.cfg.enabled;
             if need {
                 self.idle_since = None;
                 if self.hw.is_none() && Instant::now() >= self.retry_at {
@@ -1002,6 +1235,7 @@ impl Engine {
                 }
             }
             self.ft8_sync();
+            self.beacon_sync();
             let Some(hw) = self.hw.as_mut() else { continue };
             if let Err(e) = hw.wait(Duration::from_millis(500)) {
                 self.set_error(Some(format!("nbiq: {e}")));
@@ -1011,6 +1245,8 @@ impl Engine {
                 continue;
             }
             self.periods += 1;
+            self.read_beacon();
+            self.apply_correction();
             self.read_rings();
             self.stats();
         }

@@ -21,6 +21,7 @@ pub struct Config {
     pub ft8: Ft8Cfg,
     pub tx: TxCfg,
     pub nbtx: crate::nbtx::NbTxCfg,
+    pub beacon: crate::beacon::BeaconCfg,
     pub ws: WsCfg,
     pub hardware: HwCfg,
 }
@@ -49,6 +50,8 @@ impl Config {
         c.ft8.validate().map_err(|e| format!("ft8: {e}"))?;
         c.tx.validate(c.radio.adc_rate_hz).map_err(|e| format!("tx: {e}"))?;
         c.nbtx.validate().map_err(|e| format!("nbtx: {e}"))?;
+        c.beacon.validate().map_err(|e| format!("beacon: {e}"))?;
+        c.hardware.validate().map_err(|e| format!("hardware: {e}"))?;
         Ok(c)
     }
 
@@ -1018,6 +1021,22 @@ pub struct HwCfg {
     /// sim: narrowband transmit loops into the simulated narrowband
     /// receiver; TX full scale at 0 dB attenuation arrives at -this dBFS.
     pub sim_nbtx_loss_db: f64,
+    /// sim: the LNB's frequency error: every downlink signal is received
+    /// this far from its frequency (Hz at the start), drifting by
+    /// `sim_lnb_drift_hz_s` plus a random walk of `sim_lnb_walk_hz` RMS
+    /// per square root of a second (the beacon lock, api.md 6.7).
+    pub sim_lnb_offset_hz: f64,
+    pub sim_lnb_drift_hz_s: f64,
+    pub sim_lnb_walk_hz: f64,
+}
+
+impl HwCfg {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.sim_lnb_offset_hz.abs() > 100e3 || self.sim_lnb_drift_hz_s.abs() > 100.0 || !(0.0..=100.0).contains(&self.sim_lnb_walk_hz) {
+            return Err("sim_lnb_offset_hz (+-100 kHz), sim_lnb_drift_hz_s (+-100 Hz/s), sim_lnb_walk_hz (0..100)".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for HwCfg {
@@ -1039,6 +1058,9 @@ impl Default for HwCfg {
             sim_rx_core: "2.0".into(),
             sim_fft: "1.1".into(),
             sim_nbtx_loss_db: 30.0,
+            sim_lnb_offset_hz: 0.0,
+            sim_lnb_drift_hz_s: 0.0,
+            sim_lnb_walk_hz: 0.0,
         }
     }
 }

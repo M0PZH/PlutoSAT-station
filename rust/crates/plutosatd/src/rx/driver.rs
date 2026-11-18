@@ -54,6 +54,10 @@ pub trait RxHw: Send {
     fn start(&mut self, s: &RxSetup) -> Result<(), String>;
     /// Disable the slot (the other one runs on).
     fn stop(&mut self);
+    /// Move the running slot's DDC NCO (DDC_FINC, one register write: the
+    /// RX core's DDC adds the increment to its phase accumulator, which
+    /// only the slot's reset clears, so the change is phase-continuous).
+    fn set_ddc_finc(&mut self, finc: u32);
     fn status(&self) -> StatusRegs;
     /// The core's VERSION register.
     fn version(&self) -> u32;
@@ -559,6 +563,13 @@ impl<R: RegIo + Send, D: RegIo + Send, B: RegIo + Send> RxHw for SlotRx<R, D, B>
         self.running = r.is_ok();
         self.loaded = r.is_ok().then_some(((x.modcod_reg & 0x1F) as u8, x.modcod_reg & 0x100 != 0));
         r
+    }
+
+    fn set_ddc_finc(&mut self, finc: u32) {
+        if self.running {
+            let s = self.s;
+            self.dev().swr(s, sl::DDC_FINC, finc);
+        }
     }
 
     fn stop(&mut self) {

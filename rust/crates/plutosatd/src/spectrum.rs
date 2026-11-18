@@ -1057,7 +1057,12 @@ fn spectrum_thread(
             }
         };
         let t = unix_us();
-        let (centre, bin, navg, flags, src_id) = (f.centre_hz, f.bin_hz, f.navg, f.flags, f.source_id);
+        let (mut centre, bin, navg, flags, src_id) = (f.centre_hz, f.bin_hz, f.navg, f.flags, f.source_id);
+        if tg.stream == Stream::Spectrum {
+            // the beacon lock: the scale shows dial frequencies (the
+            // narrowband sources' centres are dial frequencies already)
+            centre -= nb.as_ref().map(|n| n.beacon.correction()).unwrap_or(0.0);
+        }
         let db = f.power.into_db();
         let sq = seq.entry(key).or_insert(0);
         let n = *sq;
