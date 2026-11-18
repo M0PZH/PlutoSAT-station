@@ -240,6 +240,17 @@ impl Ft8Tx {
         }
     }
 
+    /// The transmitter stopped (release, off): end a transmission in
+    /// progress now (its `nbtx.ft8_done`, not complete, is queued at once,
+    /// not left for the next fill: that may be the next controller's) and
+    /// disable.
+    pub fn abort(&mut self) {
+        self.enabled = false;
+        if let Some(c) = self.cur.take() {
+            self.events.push(json!({"type": "nbtx.ft8_done", "slot": c.slot_t, "text": c.text, "complete": false}));
+        }
+    }
+
     /// Transmitting now (in its slot).
     pub fn transmitting(&self) -> bool {
         self.cur.is_some()
@@ -607,6 +618,17 @@ mod tests {
         f.enabled = true;
         bb.clear();
         assert!(!f.fill(1_800_000_007.5 + 7.5 + 1.3, 1200, &mut bb));
+        // stopped while sending: its end is reported at once, nothing left behind
+        f.enabled = true;
+        bb.clear();
+        assert!(f.fill(1_800_000_015.0 + 0.5, 1200, &mut bb));
+        f.take_events();
+        f.abort();
+        assert_eq!(f.take_events()[0]["complete"], false);
+        assert!(!f.transmitting() && !f.enabled);
+        bb.clear();
+        assert!(!f.fill(1_800_000_015.0 + 0.6, 1200, &mut bb));
+        assert!(f.take_events().is_empty());
         assert!(ft8_check(mode, "").is_err());
         assert!(ft8_check(mode, "THIS IS FAR TOO LONG A FREE TEXT").is_err());
     }

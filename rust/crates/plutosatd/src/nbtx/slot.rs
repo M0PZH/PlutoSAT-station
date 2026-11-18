@@ -459,7 +459,14 @@ impl Thread {
             r.chain = None;
             r.pa_on = false;
         }
-        self.sh.inputs.ft8.lock().unwrap().halt();
+        let events = {
+            let mut f = self.sh.inputs.ft8.lock().unwrap();
+            f.abort();
+            f.take_events()
+        };
+        for e in events {
+            self.to_controller(&e);
+        }
         let _ = self.radio.tx_atten(self.idle_atten());
     }
 
