@@ -23,7 +23,7 @@
     "wasm:rade": "node tools/build-rade-wasm.mjs --fetch"
   },
   "dependencies": {
-    "hamui": "github:M0PZH/HamUI#609143e334dfb4569a2cc63131406c54a80dd653",
+    "hamui": "github:M0PZH/HamUI#466d118acbe45f69237bf227c66a23e787887409",
     "hamui-dashboard": "github:M0PZH/HamUI-Dashboard#166f15a28cc4ae0c7d574bf1059149e88666cb20"
   },
   "devDependencies": {
