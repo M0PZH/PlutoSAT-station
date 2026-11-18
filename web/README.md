@@ -20,6 +20,15 @@ Three views, switched in the toolbar (each its own dashboard layout):
   (VFO, mode, filter, AGC, S-meter, sound, FT8 / FT4 decoding), its zoom,
   the FT8 / FT4 decodes, and who listens where. Entering the view opens a receiver on the station, leaving it
   closes it (see "Narrowband receive").
+* **NB TX** (admins only): narrowband transmit (api.md section 8): the
+  transmit card (mode USB / LSB / RADE / CW / FT8 / FT4 / tone / 2-tone,
+  dial with TX = RX, attenuation, level, microphone and its meters, Arm /
+  PTT / OFF), the CW keyer, a WSJT-X-like FT8 / FT4 QSO panel (double
+  click a decode to answer, CQ, auto sequence to RR73) and the receiver,
+  the overview and the decodes, to hear the own signal. RADE is the
+  daemon's USB with this browser's RADE encoder in place of the
+  microphone (docs/rade.md). DATV and narrowband transmit are exclusive
+  (one DAC).
 * **DATV TX** (admins only; not offered to users): the transmitter, its
   source and encoders, settings, status, plan, and a preview of what is
   on air (see "DATV transmit"). The toolbar shows **ON AIR** / **TX
@@ -216,6 +225,7 @@ npm run build
 npm run e2e -- --daemon ../rust/target/debug/plutosatd --ts test-ts/av1_opus.ts --shots /tmp/shots
 npm run e2e:nb -- --daemon ../rust/target/debug/plutosatd --shots /tmp/shots
 npm run e2e:tx -- --daemon ../rust/target/debug/plutosatd --shots /tmp/shots [--rates 1000000,125000] [--quick]
+npm run e2e:nbtx -- --daemon ../rust/target/debug/plutosatd --shots /tmp/shots [--quick]
 ```
 
 The end-to-end test starts a fresh `plutosatd --sim` (its own config with
@@ -341,6 +351,7 @@ test/unit/               node:test unit tests
 test/e2e/e2e.mjs         headless browser test against plutosatd --sim (DATV)
 test/e2e/nb.mjs          the same for the narrowband view (and FT8: ft8-slot.mjs synthesizes a slot)
 test/e2e/tx.mjs          the same for the transmit view (and the latency per symbol rate)
+test/e2e/nbtx.mjs        the same for the narrowband transmit view (tone, SSB microphone, CW, FT8 CQ)
 tools/                   make-test-ts.mjs, ws-probe.mjs, build-ft8-wasm.mjs
 ```
 

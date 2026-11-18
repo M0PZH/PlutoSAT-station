@@ -183,7 +183,14 @@ to FreeDV on HF.
 - **Level.** V1 has no AGC but doesn't need one (see the table). The
   narrowband AGC can stay on.
 
-### Transmit (interface ready, for the narrowband transmitter)
+### Transmit
+
+Used by the narrowband transmitter (api.md section 8, `web/src/nbtx/`):
+RADE is a mode of the NB TX card; the daemon sends USB with `compress_db`
+0, `mic_gain_db` 0 and `mic_buffer_ms` 200, the microphone runs at 48 kHz
+into the encoder, the modem audio goes up as binary kind 18, and at PTT
+release the last frame and the EOO frame are sent and the release waits
+until they have played out (their length + the buffer + 150 ms).
 
 `web/src/nb/rade-tx.js`, `RadeTxEncoder`:
 

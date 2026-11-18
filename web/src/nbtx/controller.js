@@ -388,11 +388,13 @@ export class NbTxController {
 
   _qsoChanged() {
     const q = this.qso;
+    q.myCall = (this.state.myCall || '').toUpperCase();
     this.store.set({ nbtxFt8: { ...this.state.nbtxFt8, qso: { dxCall: q.dxCall, dxGrid: q.dxGrid, report: q.report, rcvd: q.rcvd, tx: q.tx, parity: q.parity, done: q.done, messages: q.messages() } } });
   }
 
   /** Pick message n (and parity) for the next transmissions; sent to the daemon when the uplink controls. */
   async selectTx(n, { parity = this.qso.parity, enable } = {}) {
+    this.qso.myCall = (this.state.myCall || '').toUpperCase();
     this.qso.tx = n;
     this.qso.parity = parity;
     this._qsoChanged();

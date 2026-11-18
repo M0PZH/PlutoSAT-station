@@ -99,8 +99,9 @@ export function floatToS16(x) {
   return o;
 }
 
+// (the class as an expression: a minifier may have renamed it)
 const WORKLET = () => `
-${Resampler.toString()}
+const Resampler = (${Resampler.toString()});
 class PsMic extends AudioWorkletProcessor {
   constructor(options) {
     super();

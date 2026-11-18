@@ -2316,6 +2316,11 @@ core while it runs). The daemon makes the signal on the ARM:
 | `tone` | one steady tone `tone_hz` above the dial | |
 | `two_tone` | two tones `two_tone_hz` (0.5 each: the pair's PEP is the level, the mean power 6 dB below; the classic linearity test) | |
 
+RADE V1 digital voice (FreeDV, `docs/rade.md`) needs no mode of its own:
+the front end sends the RADE modem audio as the microphone audio in `usb`
+with `compress_db` 0, `mic_gain_db` 0 and `mic_buffer_ms` >= 150 (a
+linear path), and releases only after the end-of-over frame has played out.
+
 Narrowband and DATV transmit share the DAC, the TX LO and the
 attenuator: **one of them at a time**. Each holds the DAC from arming
 until off; the other's arm fails with `busy` ("the transmitter is in use

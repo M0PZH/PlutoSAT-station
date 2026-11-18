@@ -18,6 +18,7 @@
     "e2e:nb": "node test/e2e/nb.mjs",
     "e2e:tx": "node test/e2e/tx.mjs",
     "e2e:spectrum": "node test/e2e/spectrum.mjs",
+    "e2e:nbtx": "node test/e2e/nbtx.mjs",
     "wasm": "node tools/build-ft8-wasm.mjs",
     "wasm:rade": "node tools/build-rade-wasm.mjs --fetch"
   },
