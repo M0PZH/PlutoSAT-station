@@ -241,6 +241,10 @@ try {
     return Math.abs((st.rx0?.config?.offset_hz ?? 0) - (10491.0e6 - st.lnbLo - st.radio.rx_lo_hz)) < 1;
   }), await page.evaluate(() => `offset ${window.plutosat.state.rx0?.config?.offset_hz}`));
   check('no lock away from the carrier', await waitFor(page, () => !window.plutosat.state.status0?.locked, null, 8000));
+  // MODCOD auto with the PLS decoder (protocol 1.9): the header search, not a 22-way count
+  const scanSel = '.hd-card[data-type="datv-status"] .ps-scan';
+  check('status shows the PLS header search', await waitFor(page, (sel) => /^Searching PLS headers \(pilots on\/off\)/.test(document.querySelector(sel)?.textContent || ''), scanSel, 8000),
+    await page.evaluate((sel) => document.querySelector(sel)?.textContent, scanSel));
   await sleep(1500);
 
   // 4. tune back by clicking the spectrum where the simulated carrier is (offset 0 = the RX LO)

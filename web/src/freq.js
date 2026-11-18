@@ -106,6 +106,34 @@ export function modcodLabel(m) {
   return r ? `${r[1].toUpperCase()} ${r[2]}` : m.toUpperCase();
 }
 
+/**
+ * One line for a slot's MODCOD auto search (`rx.status` `scan`, api.md 4):
+ * the PLS header search (pilots off / on, protocol 1.9), a PLS hint being
+ * tried, or the MODCOD sweep (no PLS decoder, or its fallback); the last
+ * PLS decode heard while searching.
+ */
+export function scanText(sc) {
+  if (!sc) return '';
+  const f1 = (x) => (Number.isFinite(x) ? x.toFixed(1) : '—');
+  const time = `${f1(sc.elapsed_s)} / ${f1(sc.dwell_s)} s`;
+  const pil = (p) => `pilots ${p ? 'on' : 'off'}`;
+  let t;
+  if (sc.detected) t = `PLS hint: trying ${modcodLabel(sc.modcod)}, ${pil(sc.pilots)} · ${time}`;
+  else if (sc.mode === 'headers') {
+    t = `Searching PLS headers (pilots on/off): ${pil(sc.pilots)} · ${time}`;
+    if (sc.quiet_passes > 0 && sc.sweep_after > 0) t += ` · no header ${sc.quiet_passes}/${sc.sweep_after}`;
+  } else {
+    const step = `${modcodLabel(sc.modcod)}, ${pil(sc.pilots)} (${sc.index + 1}/${sc.count}, pass ${sc.pass}) · ${time}`;
+    t = sc.pls && sc.mode === 'sweep' ? `No usable PLS header: sweeping MODCODs, ${step}` : `Trying ${step}`;
+  }
+  const d = sc.last_decode;
+  if (d) {
+    const code = `${modcodLabel(d.modcod)}${d.short ? ' short' : ''}, ${pil(d.pilots)}`;
+    t += ` · last PLS: ${code} ×${d.run}${d.supported ? '' : ' (not supported)'}, ${f1(d.age_s)} s ago`;
+  } else if (sc.unsupported) t += ` · PLS: ${sc.unsupported} (not supported)`;
+  return t;
+}
+
 /** Whether a downlink frequency lies inside the captured IF span (|offset| < adc/2, minus a margin for the signal width). */
 export function inSpan(downlinkHz, width, rxLoHz, lnbLo, adcRate = 12e6) {
   const off = offsetFor(downlinkHz, rxLoHz, lnbLo);

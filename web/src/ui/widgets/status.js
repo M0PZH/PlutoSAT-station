@@ -1,8 +1,8 @@
 // Receiver status of the selected slot: lock steps, MODCOD search, MER
 // against the MODCOD threshold, frequency offset, BER, counters, TS rate.
 import { LockStatus, MerMeter, TrendChart, dvbs2 } from 'hamui';
-import { modcodLabel, formatSymRate, formatOffset, formatBitrate, formatBer, unavailableReason } from '../../freq.js';
-import { el, kvGrid, fmt } from '../util.js';
+import { modcodLabel, scanText, formatSymRate, formatOffset, formatBitrate, formatBer, unavailableReason } from '../../freq.js';
+import { el, kvGrid } from '../util.js';
 
 const STATE_TEXT = {
   idle: ['Stopped', ''], searching: ['Searching', 'warn'], searching_modcod: ['Searching MODCOD', 'warn'],
@@ -81,8 +81,7 @@ export default {
       ctx.setStatus(s?.running ? `slot ${n}` : `slot ${n} · stopped`);
       // MODCOD search progress
       if (s?.state === 'searching_modcod' && s.scan) {
-        const sc = s.scan;
-        scanEl.textContent = `Trying ${modcodLabel(sc.modcod)}, pilots ${sc.pilots ? 'on' : 'off'} (${sc.index + 1}/${sc.count}, pass ${sc.pass}) · ${fmt(sc.elapsed_s, 1)} / ${fmt(sc.dwell_s, 1)} s`;
+        scanEl.textContent = scanText(s.scan);
       } else if (s?.state === 'error') scanEl.textContent = s.error || 'error';
       else if (s?.state === 'lost' && s.modcod_auto) scanEl.textContent = `Lost lock; holding ${modcodLabel(s.modcod)} before scanning again`;
       else scanEl.textContent = '';
