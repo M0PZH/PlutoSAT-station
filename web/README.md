@@ -341,6 +341,9 @@ src/media/
 src/ui/
   app.js                 dashboard, toolbar (slot, connection, login, settings, theme), layouts
   login.js               login page and admin dialog
+  theatre.js, theatre-logic.js, theatre.css
+                         DATV RX theatre mode (pictures, RX switch, bottom sheet; rules unit-tested)
+  slot-video.js          one slot's Player in a VideoPanel (the video card and the theatre)
   widgets/               dashboard cards: spectrum, video, status, constellation, control, radio, events;
                          nb-overview, nb-receiver, nb-zoom, nb-decodes, nb-users (narrowband);
                          tx-control, tx-preview, tx-source, tx-settings, tx-status, tx-plan (transmit)
@@ -352,6 +355,7 @@ test/e2e/e2e.mjs         headless browser test against plutosatd --sim (DATV)
 test/e2e/nb.mjs          the same for the narrowband view (and FT8: ft8-slot.mjs synthesizes a slot)
 test/e2e/tx.mjs          the same for the transmit view (and the latency per symbol rate)
 test/e2e/nbtx.mjs        the same for the narrowband transmit view (tone, SSB microphone, CW, FT8 CQ)
+test/e2e/theatre.mjs     the DATV RX theatre mode (two slots), desktop and phone
 tools/                   make-test-ts.mjs, ws-probe.mjs, build-ft8-wasm.mjs
 ```
 
@@ -417,6 +421,32 @@ messages.
   screen and speaker, and from the daemon's receive time stamp (`recv_us`,
   mapped with `/api/info` `clock` and `pong.mono_us`), PTS minus PCR, server
   queue drops and sequence gaps.
+
+## Theatre mode
+
+The DATV RX view's **Theatre** button (or the T key) gives the pictures the
+whole window, always dark. The top bar carries the connection badge, ON AIR,
+the RX 0 / RX 1 switch, full screen and Leave (Esc); it and the picture
+titles fade after 3 s without pointer movement. There is one picture per
+running slot (two only when both run, side by side or stacked, whichever is
+larger: HamUI `VideoStage`). A press on the RX switch (or 0 / 1) selects that
+slot; pressing the selected one again closes its picture (the last one
+stays); a closed one opens again. A click on a picture selects it. The
+selected picture is the selected slot (the dashboard's too) and has the
+sound; the others are muted. A double click / tap on a picture makes it full
+screen, F the whole theatre.
+
+The bottom sheet (HamUI `BottomSheet`: drag or click the handle, or I)
+moves between hidden, a peek line of the selected slot (state, lock steps,
+MER against the MODCOD's QEF line, MODCOD, symbol rate, offset, TS rate; the
+MODCOD search text while searching) and open, with tabs that mount the
+dashboard's widgets again: Receiver (status with counters and the MER
+history, constellation), Receiver settings (with the theatre's Automatic /
+Custom playback buffer), Spectrum, Playback (the statistics rows of the
+selected picture) and Events. The tab widgets are mounted only while the
+sheet is open. The sheet position, the tab and the buffer are kept in
+`localStorage` (`plutosat-theatre`); the widgets' options start from the
+dashboard's and are kept in `plutosat-theatre-widgets`.
 
 ## Spectrum views
 

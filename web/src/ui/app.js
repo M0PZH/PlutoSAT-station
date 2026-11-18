@@ -15,6 +15,7 @@ import { el, showError } from './util.js';
 import { unavailableReason } from '../freq.js';
 import spectrum from './widgets/spectrum.js';
 import { migrateBufferMode } from './layout-upgrade.js';
+import { Theatre } from './theatre.js';
 import video from './widgets/video.js';
 import status from './widgets/status.js';
 import constellation from './widgets/constellation.js';
@@ -130,6 +131,7 @@ export async function startApp(root, session) {
   const roleBadge = el('span', { class: 'ham-badge' });
   const loginBtn = el('button', { class: 'ham-btn ham-btn-sm', type: 'button' });
   const settingsBtn = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost', type: 'button', text: 'Settings', onclick: () => openSettings(station) });
+  const theatreBtn = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost ps-theatre-btn', type: 'button', text: 'Theatre', title: 'Theatre mode (T)', onclick: () => enterTheatre() });
   const themeBtn = el('button', { class: 'ham-btn ham-btn-sm ham-btn-ghost', type: 'button', text: 'Theme', 'aria-label': 'Toggle light and dark theme', onclick: () => { theme.toggle(); try { localStorage.setItem('plutosat-theme', theme.get()); } catch { /* */ } } });
 
   const updateSlots = () => {
@@ -182,8 +184,12 @@ export async function startApp(root, session) {
 
   // ---------------------------------------------------------- dashboard
   let dash = null;
+  let theatre = null;
+  const main = root.querySelector('main');
   const build = () => {
     dash?.destroy();
+    dash = null;
+    if (theatre?.isOpen) return;        // the dashboard is rebuilt when the theatre closes
     const narrow = narrowMq.matches;
     const admin = store.state.role === 'admin';
     const view = effectiveView(store.state.view, admin);
@@ -199,7 +205,7 @@ export async function startApp(root, session) {
       widgets: admin ? [...v.widgets, 'radio'] : v.widgets,
     });
     dash.toolbarExtra.append(viewEl, ...(view === 'datv' ? [slotEl] : []), conn, retry, onAir, onAirOff);
-    const right = el('div', { class: 'ps-toolbar-right' }, [roleBadge, loginBtn, settingsBtn, themeBtn]);
+    const right = el('div', { class: 'ps-toolbar-right' }, [roleBadge, loginBtn, settingsBtn, ...(view === 'datv' ? [theatreBtn] : []), themeBtn]);
     dash.toolbar.querySelector('[data-act=add]').before(right);
     dash.el.classList.toggle('is-narrow', narrow);
     dash.el.dataset.view = view;
@@ -210,14 +216,33 @@ export async function startApp(root, session) {
   };
   build();
   narrowMq.addEventListener('change', build);
+
+  // ---------------------------------------------------------- theatre (DATV RX)
+  // The dashboard (and its players) goes while the theatre shows the pictures;
+  // the connection badge and ON AIR move into the theatre's top bar.
+  const enterTheatre = () => {
+    if (theatre?.isOpen || effectiveView(store.state.view, store.state.role === 'admin') !== 'datv') return;
+    dash?.destroy();
+    dash = null;
+    main.inert = true;
+    theatre = new Theatre(station, { chrome: { conn, retry, onAir, onAirOff }, onLeave: () => { main.inert = false; build(); } });
+    theatre.open();
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.key.toLowerCase() !== 't' || e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented) return;
+    if (e.target.closest?.('input, select, textarea, [contenteditable], [role="slider"], dialog')) return;
+    if (theatre?.isOpen || document.querySelector('dialog[open]')) return;
+    e.preventDefault();
+    enterTheatre();
+  });
   store.watch(['view'], () => { viewSeg.select(effectiveView(store.state.view, store.state.role === 'admin'), { silent: true }); build(); });
   let role = store.state.role;
   store.watch(['role'], () => { if (store.state.role !== role) { role = store.state.role; makeViewSeg(); build(); } updateRole(); updateOnAir(); });
   store.watch(['tx0', 'nbtx'], updateOnAir);
   // a slot change remounts the widgets on the other slot
-  store.watch(['slot'], () => { slotSeg.select(String(store.state.slot), { silent: true }); dash.setLayout(dash.getLayout(), { save: false }); });
+  store.watch(['slot'], () => { slotSeg.select(String(store.state.slot), { silent: true }); dash?.setLayout(dash.getLayout(), { save: false }); });
   store.watch(['rx0', 'rx1', 'info'], updateSlots);
-  store.watch(['spectrumCfg'], () => dash.refreshOptions(['datv-spectrum', 'nb-overview', 'nb-zoom']));
+  store.watch(['spectrumCfg'], () => dash?.refreshOptions(['datv-spectrum', 'nb-overview', 'nb-zoom']));
   store.watch(['conn'], updateConn);
   store.watch(['session'], updateRole);
   updateSlots(); updateConn(); updateRole(); updateOnAir();
