@@ -35,7 +35,9 @@ mod libc_alloc {
 
     #[no_mangle]
     pub unsafe extern "C" fn calloc(n: usize, size: usize) -> *mut u8 {
-        let Some(total) = n.checked_mul(size) else { return std::ptr::null_mut() };
+        let Some(total) = n.checked_mul(size) else {
+            return std::ptr::null_mut();
+        };
         let p = malloc(total);
         if !p.is_null() {
             p.write_bytes(0, total);
