@@ -242,7 +242,7 @@ files the test checks that the page explains the missing codec and disables
 mute and volume (with the reason as their tooltip) for the undecodable audio.
 `--url http://host:port` runs against an already running daemon instead.
 
-The narrowband test (`test/e2e/nb.mjs`) drives up to six browser contexts
+The narrowband test (`test/e2e/nb.mjs`) drives up to nine browser contexts
 against the simulated transponder: the view opens a receiver; the overview,
 zoom, audio and meter streams arrive at their rates; CW mode and a click on
 the overview and then on the zoom put the simulated CW station's carrier
@@ -250,8 +250,9 @@ on the dial (within 60 Hz, inside the 500 Hz passband); the sound plays
 (`AudioStreamPlayer` stats: no underruns or drops after the start-up), the
 S-meter follows the keying; USB and a click into a voice station put the
 dial 1 kHz below the click; a second browser gets a second session on
-another channel and the first one shows its marker; the fifth browser gets
-"no free channel" with the four holders listed, can watch the overview only
+another channel and the first one shows its marker; the eighth browser gets
+"no free channel" with the seven holders listed (nbiq 2.1: channels 0..3
+and 5..7, the overview on 4), can watch the overview only
 and gets a receiver when another browser leaves the view; the phone layout
 puts the waterfall and the receiver (VFO, S-meter, sound) first. FT8: the
 simulated transponder has no FT8 signals, so the test synthesizes a slot

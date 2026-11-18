@@ -12,12 +12,12 @@ export const SPECTRUM_FORMAT = Object.freeze({ F32: 1, U8: 2 });
 const COMMON = 24;                       // bytes up to and including the i64 timestamp
 const MIN_HEADER = { 1: 32, 2: 32, 3: 24, 4: 56, 5: 48, 6: 48 };
 
-/** Spectrum source ids (kind 4, api.md 3.4): 0 = rx0, 1 = rx1, 16 + c = a user's NB zoom (nbiq channel c), 20 = the NB overview. */
+/** Spectrum source ids (kind 4, api.md 3.4): 0 = rx0, 1 = rx1, 16 + c = nbiq channel c: a user's NB zoom (channels 0..3, 5..7), 20 = the NB overview (channel 4). */
 export const SPECTRUM_SOURCE = Object.freeze({ RX0: 0, RX1: 1, NB_ZOOM0: 16, NB_OVERVIEW: 20 });
 /** Which store event a spectrum frame belongs to: 'spectrum' (wideband), 'nb.spectrum' (overview) or 'nb.zoom'. */
 export function spectrumStream(source) {
   if (source === SPECTRUM_SOURCE.NB_OVERVIEW) return 'nb.spectrum';
-  if (source >= 16 && source < 20) return 'nb.zoom';
+  if (source >= 16 && source < 24) return 'nb.zoom';
   return 'spectrum';
 }
 

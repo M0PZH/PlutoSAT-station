@@ -11,9 +11,9 @@
 // lands on the carrier, the passband covers it); sound plays (no underruns
 // after the start); the S-meter follows the keying; USB on a voice station
 // (click = dial 1 kHz below); a second browser gets a second receiver and
-// sees the first one's marker; five browsers: the fifth gets "no free
-// channel" with the holders listed and can watch the overview only, and gets
-// a receiver once one is free; leaving the view closes the receiver; phone
+// sees the first one's marker; eight browsers: the eighth gets "no free
+// channel" (seven user channels, nbiq 2.1) with the holders listed and can
+// watch the overview only, and gets a receiver once one is free; leaving the view closes the receiver; phone
 // layout (waterfall and receiver first, no horizontal scroll); screenshots.
 // FT8: the simulated band has no FT8 signals, so the test synthesizes a slot
 // (plutosat-ft8's encoder, ft8-slot.mjs) and feeds it as the session's
@@ -270,13 +270,21 @@ try {
   check('A: own marker (accent, "You") and B as a dimmed marker with its passband', marks.filter((m) => m.own).length === 1 && marks.some((m) => m.dim && m.passband?.length === 2),
     JSON.stringify(marks));
 
-  // ------------------------------------------------------------ C, D, E: the fifth gets no channel
-  const c = await nbPage(), d = await nbPage();
-  await waitFor(c, () => window.plutosat.state.nbState === 'open');
-  await waitFor(d, () => window.plutosat.state.nbState === 'open');
+  // ------------------------------------------------------------ C..G fill the channels, E (the eighth) gets none
+  const fill = [];
+  for (let i = 0; i < 5; i++) {
+    const p = await nbPage();
+    check(`receiver ${i + 3} of 7`, await waitFor(p, () => window.plutosat.state.nbState === 'open'));
+    fill.push(p);
+  }
+  const [c] = fill;
+  const table = () => (window.plutosat.state.nbTable?.channel_table || []).map((x) => `${x.channel}:${x.state}`).join(' ');
+  const full = '0:session 1:session 2:session 3:session 4:overview 5:session 6:session 7:session';
+  check('channel table: 0..7 in use, the overview on 4', await waitFor(a, (f) => (window.plutosat.state.nbTable?.channel_table || []).map((x) => `${x.channel}:${x.state}`).join(' ') === f, full, 6000),
+    await a.evaluate(table));
   const e = await nbPage();
-  check('E (fifth): "no free channel"', await waitFor(e, () => window.plutosat.state.nbState === 'full'), JSON.stringify((await state(e)).error));
-  check('E: the holders are listed', await waitFor(e, () => document.querySelectorAll('.hd-card[data-type="nb-receiver"] .ps-nb-holders li').length === 4, null, 6000));
+  check('E (eighth): "no free channel"', await waitFor(e, () => window.plutosat.state.nbState === 'full'), JSON.stringify((await state(e)).error));
+  check('E: the holders are listed', await waitFor(e, () => document.querySelectorAll('.hd-card[data-type="nb-receiver"] .ps-nb-holders li').length === 7, null, 6000));
   await sleep(800);
   await shot(e, 'nb-desktop-full');
   await e.click('.hd-card[data-type="nb-receiver"] button:has-text("Watch the overview only")');
@@ -325,7 +333,7 @@ try {
   await phone.tap('.ps-ft8-strip');
   check('phone: and collapses again', await phone.evaluate(() => document.querySelector('.ps-ft8-inline').hidden && !document.querySelector('.ps-nb-row').closest('.is-decodes')));
 
-  const errs = [a, b, c, d, e, phone].flatMap((p) => p.errors);
+  const errs = [a, b, ...fill, e, phone].flatMap((p) => p.errors);
   check('no page errors', errs.length === 0, errs.join(' | '));
 } finally {
   for (const c of contexts) await c.close().catch(() => {});

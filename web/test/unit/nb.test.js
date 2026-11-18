@@ -157,6 +157,8 @@ test('binary kinds 5 (NB audio) and 6 (NB meter) and the 1.1 media epoch', () =>
   assert.equal(spectrumStream(0), 'spectrum');
   assert.equal(spectrumStream(17), 'nb.zoom');
   assert.equal(spectrumStream(20), 'nb.spectrum');
+  assert.equal(spectrumStream(23), 'nb.zoom', 'channels 5..7 (nbiq 2.1)');
+  assert.equal(spectrumStream(24), 'spectrum');
 });
 
 test('subscriptions: spectrum options per stream, one subscribe each', () => {
