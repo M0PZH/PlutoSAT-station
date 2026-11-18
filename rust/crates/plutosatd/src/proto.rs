@@ -11,9 +11,9 @@ pub const VERSION: u8 = 1;
 /// `rx.status` `llrq`; 9 = TX key-frame buffer modes, output power;
 /// 10 = MODCOD auto header search (`scan.mode`,
 /// `scan.last_decode`, `scan.sweep_after`); 11 = narrowband transmit
-/// (`/ws/nbtx`, `/api/nbtx`, binary kind 18); 14 = the beacon lock
-/// (`/api/beacon`, stream `beacon`; 12 and 13 are left to other branches).
-pub const PROTOCOL_MINOR: u32 = 14;
+/// (`/ws/nbtx`, `/api/nbtx`, binary kind 18); 12 = the beacon lock
+/// (`/api/beacon`, stream `beacon`).
+pub const PROTOCOL_MINOR: u32 = 12;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;

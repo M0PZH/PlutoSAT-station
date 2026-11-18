@@ -1,4 +1,4 @@
-# plutosatd API (protocol version 1.14)
+# plutosatd API (protocol version 1.12)
 
 `plutosatd` is the PlutoSAT back-end daemon on the board. It owns the PL
 cores it drives (DVB-S2 RX and TX, narrowband IQ channels, spectrum FFT),
@@ -32,7 +32,7 @@ waterfall. Milestone M5 adds DATV transmit (section 7): one TX slot fed by
 the browser's WebCodecs encoders over `/ws/tx`, muxed into a constant-rate
 TS at the channel capacity. Protocol 1.11 adds narrowband transmit
 (section 8): SSB, CW, FT8 / FT4 and test tones through the PL IQ
-transmitter, exclusive with DATV transmit. Protocol 1.14 adds the
+transmitter, exclusive with DATV transmit. Protocol 1.12 adds the
 QO-100 beacon lock (section 6.7): a narrowband channel parked on a beacon
 measures the LNB's drift, and every receiver takes it out. Clients must ignore unknown JSON fields,
 unknown message types and unknown binary kinds.
@@ -164,7 +164,7 @@ Others are rejected with `400`.
   "tx2_atten_db": 89.75,            // read-only, may be null: the unused second TX output (below)
   "loopback": "off",                // read-only: the AD9363 BIST loopback (debugfs loopback), below
   "lnb_lo_hz": 9750000000,          // LNB LO: downlink (RF) = IF + lnb_lo_hz; only for display, one plan for all users
-  "beacon": {"enabled": true, "state": "locked", "locked": true,      // 1.14, read-only: the beacon lock (6.7)
+  "beacon": {"enabled": true, "state": "locked", "locked": true,      // 1.12, read-only: the beacon lock (6.7)
              "correction_hz": 12.3, "snr_db": 34.0, "beacon": "centre"}
 }
 ```
@@ -431,7 +431,7 @@ data with the header of section 3.4.
 | `radio` | AD9363 settings | JSON `radio` | on change |
 | `events` | log-style events | JSON `event` | on occurrence |
 | `ft8` | the background FT8 / FT4 decoder (section 6.5) | JSON `ft8.decodes` (+ `ft8.status`) | one per slot (15 s / 7.5 s) |
-| `beacon` | the beacon lock (section 6.7, 1.14) | JSON `beacon.status` | 1 per s (latest only), and on a change |
+| `beacon` | the beacon lock (section 6.7, 1.12) | JSON `beacon.status` | 1 per s (latest only), and on a change |
 | `tx0.status` | transmitter status (section 7.5) | JSON `tx.status` | 5 Hz while armed / on air, 1 Hz off |
 | `tx0.video`, `tx0.audio` | preview: the TS being sent, demultiplexed (section 7.6) | binary kinds 1, 2, source 128 (+ JSON `tx.media`) | as sent |
 
@@ -521,9 +521,9 @@ request's type) and `id` (the request's `id`, null without one).
   "pls": { ... },                  // the PLS decoder, see below (null: core < 1.2)
   "sym_rate": 333000,
   "offset_hz": 1250000,
-  "offset_applied_hz": 1250012.3,  // 1.14: what the DDC removes: offset_hz + lnb_correction_hz (DDC_FINC resolution 2.8 mHz)
-  "lnb_correction_hz": 12.3,       // 1.14: the beacon lock's correction the slot applies (6.7; 0 without)
-  "beacon": { ... },               // 1.14: the beacon lock's short status (as in GET /api/radio), null: none
+  "offset_applied_hz": 1250012.3,  // 1.12: what the DDC removes: offset_hz + lnb_correction_hz (DDC_FINC resolution 2.8 mHz)
+  "lnb_correction_hz": 12.3,       // 1.12: the beacon lock's correction the slot applies (6.7; 0 without)
+  "beacon": { ... },               // 1.12: the beacon lock's short status (as in GET /api/radio), null: none
   "freq_hz": -1834.2,              // carrier frequency offset the receiver tracks (null when not locked)
   "esn0_db": 9.4,                  // from the symbol amplitude / energy (null when not locked)
   "mer_db": 9.1,                   // from the constellation snapshot (null when not locked)
@@ -1267,7 +1267,7 @@ mode = "board"                # "board" or "sim" (simulated cores, for front-end
 Linux host (macOS untested) (a fake DVB-S2 receiver that "receives" `sim_ts` or a
 generated test stream, a simulated spectrum, a fake AD9363, a fake nbiq
 core with a synthetic QO-100 narrowband transponder: the CW beacons at
-10489.500 / 10490.000 MHz (F1A, 400 Hz shift; 1.14, before: on-off keyed at
+10489.500 / 10490.000 MHz (F1A, 400 Hz shift; 1.12, before: on-off keyed at
 10489.505 / 10489.995), the 400 bit/s BPSK beacon at 10489.750, keyed CW and
 voice-like SSB stations, FT8 / FT4 near 10489.545 (section 6.5) over
 noise; its overview and zooms are FFTs of the
@@ -1392,7 +1392,7 @@ sessions and statistics:
   "agc": ["fast", "medium", "slow", "off"],
   "defaults": { ... session settings ... },
   "smeter_cal_db": -24,     // 1.2: station S-meter calibration, admin (PUT /api/nb); the front end shows dBFS + this as dBm
-  "beacon": { ... },        // 1.14: the beacon lock's short status (as in GET /api/radio)
+  "beacon": { ... },        // 1.12: the beacon lock's short status (as in GET /api/radio)
   "channel_table": [
     {"channel": 0, "state": "session", "owner": {"kind": "session", "id": 3}, "session": 3},
     {"channel": 1, "state": "free", "owner": null},
@@ -1631,7 +1631,7 @@ Busier slots cost more: plutosat-ft8's own measurements on this board
 of one core over the 15 s slot; FT4 with 15 signals 2.1 s per 7.5 s slot
 (28 %). The other core stays free. No blocks were dropped.
 
-### 6.7 Beacon lock (1.14)
+### 6.7 Beacon lock (1.12)
 
 The LNB's crystal runs free: every downlink signal arrives off by the same
 amount `c`, which drifts slowly (thermally: Hz per second at most). The
@@ -2989,7 +2989,7 @@ a register mock; not yet on the board. A daemon built without
   config section and `hardware.sim_nbtx_loss_db`; `/api/info` `nbtx`.
   Narrowband and DATV transmit hold the DAC exclusively: arming one while
   the other holds it gives `busy` (also DATV's `tx.arm`).
-* v1.14 (2026-11-18; 1.12 and 1.13 are left to other branches): the
+* v1.12 (2026-11-18): the
   beacon lock (section 6.7). Additions only: `GET` / `PUT /api/beacon`,
   stream `beacon` (`beacon.status`), the `[beacon]` config section and
   `hardware.sim_lnb_offset_hz` / `sim_lnb_drift_hz_s` / `sim_lnb_walk_hz`;
