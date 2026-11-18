@@ -1193,9 +1193,10 @@ impl Engine {
         let now = Instant::now();
         let t = self.trk.t(now);
         // nothing receives: the correction may change at once
-        // (no user session, no DATV slot: a background decoder's channel may
-        // lose a slot to the jump)
-        let may_jump = !self.sess.iter().any(|s| s.bg.is_none()) && !self.sh.beacon.rx_any_running();
+        // (no user session, no DATV slot, no recorder in an over: a
+        // background decoder's channel may lose a slot to the jump)
+        let recording = self.rec_taps.iter().any(|(_, l)| l.recording.load(Ordering::Relaxed));
+        let may_jump = !self.sess.iter().any(|s| s.bg.is_none()) && !self.sh.beacon.rx_any_running() && !recording;
         let want = if self.trk.cfg.enabled && self.bch.is_some() { None } else if self.trk.cfg.enabled { Some(self.trk.lp.applied) } else { Some(0.0) };
         let c = self.trk.lp.tick(t, want, may_jump);
         self.sh.beacon.set_correction(c);

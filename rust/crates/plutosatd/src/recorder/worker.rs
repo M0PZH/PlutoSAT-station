@@ -47,9 +47,8 @@ const MAX_GAP: u64 = 5 * 12_000;
 pub fn detector(c: &RecChannelCfg) -> Result<Box<dyn Detector>, String> {
     match c.mode.as_str() {
         #[cfg(feature = "rade")]
-        "rade" => Ok(Box::new(super::rade::RadeDetector::new(c.pre_roll_s, 0.0))),
-        #[cfg(not(feature = "rade"))]
-        "rade" => Err("this plutosatd is built without RADE".into()),
+        "rade" if super::rade_available() => Ok(Box::new(super::rade::RadeDetector::new(c.pre_roll_s, 0.0))),
+        "rade" => Err(super::RADE_UNAVAILABLE.into()),
         _ => Ok(Box::new(PowerGate::new(c.open_db, c.close_db, c.hang()))),
     }
 }
@@ -89,10 +88,12 @@ pub struct Worker {
     last_close: u64,
     pub overs: u64,
     pub discarded: u64,
+    /// Set while an over is open (RecLink::recording).
+    busy: Arc<AtomicBool>,
 }
 
 impl Worker {
-    pub fn new(cfg: RecChannelCfg, sh: Arc<RecShared>) -> Result<Worker, String> {
+    pub fn new(cfg: RecChannelCfg, sh: Arc<RecShared>, busy: Arc<AtomicBool>) -> Result<Worker, String> {
         Ok(Worker {
             det: detector(&cfg)?,
             cfg,
@@ -111,6 +112,7 @@ impl Worker {
             last_close: 0,
             overs: 0,
             discarded: 0,
+            busy,
         })
     }
 
@@ -274,6 +276,7 @@ impl Worker {
         tracing::info!("recorder {}: over {} started", self.cfg.id, meta.id);
         self.sh.publish_over(&meta);
         self.cur = Some(Cur { meta, dir, wav, data, start, written: start, active: true, end_at: None });
+        self.busy.store(true, Ordering::Relaxed);
     }
 
     /// Write the audio so far; close at the end (+ post-roll) or split at max_s.
@@ -313,6 +316,7 @@ impl Worker {
     /// Close the current over with its audio ending at stream position `at`.
     fn close(&mut self, at: u64) {
         let Some(c) = self.cur.take() else { return };
+        self.busy.store(false, Ordering::Relaxed);
         let Cur { mut meta, dir, wav, data, start, .. } = c;
         let n = at.saturating_sub(start);
         let res = wav.finish_at(AUDIO_RATE, n);

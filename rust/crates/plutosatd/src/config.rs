@@ -866,9 +866,6 @@ impl RecorderCfg {
             if self.channels[..i].iter().any(|o| o.id == c.id) {
                 return Err(format!("channel id '{}' twice", c.id));
             }
-            if c.mode == "rade" && !cfg!(feature = "rade") {
-                return Err(format!("{}: this plutosatd is built without RADE", c.id));
-            }
         }
         Ok(())
     }

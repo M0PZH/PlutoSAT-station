@@ -53,10 +53,14 @@ pub struct Hardware {
 }
 
 /// The simulated RADE station (`hardware.sim_rade_*`): the speech encoded
-/// once at start.
+/// once at start; None (a warning) without RADE in this build.
 #[cfg(feature = "rade")]
-pub fn sim_rade_signal(h: &crate::config::HwCfg, lnb_lo_hz: f64) -> Result<crate::nb::band::Signal, String> {
+pub fn sim_rade_signal(h: &crate::config::HwCfg, lnb_lo_hz: f64) -> Result<Option<crate::nb::band::Signal>, String> {
     use crate::nb::band::{Kind, Signal, Wave};
+    if !crate::recorder::rade_available() {
+        tracing::warn!("hardware.sim_rade_speech: {}: no simulated RADE station", crate::recorder::RADE_UNAVAILABLE);
+        return Ok(None);
+    }
     let (rate, x) = crate::recorder::store::read_wav(std::path::Path::new(&h.sim_rade_speech)).map_err(|e| format!("hardware.sim_rade_speech {}: {e}", h.sim_rade_speech))?;
     if rate != 16000 {
         return Err(format!("hardware.sim_rade_speech {}: {rate} Hz (16 kHz mono 16-bit needed)", h.sim_rade_speech));
@@ -68,12 +72,13 @@ pub fn sim_rade_signal(h: &crate::config::HwCfg, lnb_lo_hz: f64) -> Result<crate
         return Err(format!("hardware.sim_rade_period_s {} shorter than the over ({len_s:.1} s) + 1 s", h.sim_rade_period_s));
     }
     tracing::info!("sim: RADE station at {:.4} MHz, {len_s:.1} s every {} s", h.sim_rade_downlink_hz / 1e6, h.sim_rade_period_s);
-    Ok(Signal { freq_hz: h.sim_rade_downlink_hz - lnb_lo_hz, level_dbfs: h.sim_rade_level_dbfs, kind: Kind::Wave { iq: Wave(std::sync::Arc::new(iq)), period_s: h.sim_rade_period_s }, seed: 77 })
+    Ok(Some(Signal { freq_hz: h.sim_rade_downlink_hz - lnb_lo_hz, level_dbfs: h.sim_rade_level_dbfs, kind: Kind::Wave { iq: Wave(std::sync::Arc::new(iq)), period_s: h.sim_rade_period_s }, seed: 77 }))
 }
 
 #[cfg(not(feature = "rade"))]
-pub fn sim_rade_signal(_h: &crate::config::HwCfg, _lnb_lo_hz: f64) -> Result<crate::nb::band::Signal, String> {
-    Err("hardware.sim_rade_speech: this plutosatd is built without RADE".into())
+pub fn sim_rade_signal(_h: &crate::config::HwCfg, _lnb_lo_hz: f64) -> Result<Option<crate::nb::band::Signal>, String> {
+    tracing::warn!("hardware.sim_rade_speech: {}: no simulated RADE station", crate::recorder::RADE_UNAVAILABLE);
+    Ok(None)
 }
 
 impl Hardware {
@@ -182,7 +187,7 @@ impl Hardware {
         }
         let mut band = Band::qo100(cfg.radio.lnb_lo_hz);
         if !h.sim_rade_speech.is_empty() {
-            band.signals.push(sim_rade_signal(h, cfg.radio.lnb_lo_hz)?);
+            band.signals.extend(sim_rade_signal(h, cfg.radio.lnb_lo_hz)?);
         }
         let nb = FakeNbiq::new(band, cfg.radio.rx_lo_hz, cfg.radio.adc_rate_hz);
         let mut hw = Self::with_fakes(fake, nb.clone());

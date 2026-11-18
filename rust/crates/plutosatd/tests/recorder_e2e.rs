@@ -123,6 +123,9 @@ mod rade {
 
     #[test]
     fn rade_overs_in_noise_are_recorded_and_decoded() {
+        if !plutosat_rade::native::test_available("rade_overs_in_noise_are_recorded_and_decoded") {
+            return;
+        }
         let s = speech();
         let bits: Vec<f32> = (0..NEOO).map(|k| if (k * 7) % 5 < 2 { 1.0 } else { -1.0 }).collect();
         let (iq1, sent1) = encode_iq(&s[..16000 * 6], None);

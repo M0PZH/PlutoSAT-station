@@ -52,27 +52,141 @@ struct Wrx {
     _p: [u8; 0],
 }
 
-extern "C" {
-    fn raderec_fe_new() -> *mut Fe;
-    fn raderec_fe_free(f: *mut Fe);
-    fn raderec_fe_reset(f: *mut Fe);
-    fn raderec_fe_nin(f: *mut Fe) -> c_int;
-    fn raderec_fe_process(f: *mut Fe, iq: *const f32, out: *mut RawFrame) -> c_int;
-    fn raderec_fe_backfill(f: *mut Fe, first: c_longlong, floor: c_longlong, max: c_int, z: *mut f32, pos: *mut c_longlong, snr: *mut f32) -> c_int;
-    fn raderec_dec_new() -> *mut Dec;
-    fn raderec_dec_free(d: *mut Dec);
-    fn raderec_dec_reset(d: *mut Dec);
-    fn raderec_dec_frame(d: *mut Dec, z: *const f32, features: *mut f32) -> c_int;
-    fn raderec_dec_synth(d: *mut Dec, features36: *const f32, pcm: *mut f32) -> c_int;
-    fn raderec_encode_iq(speech: *const f32, n: c_int, eoo_bits: *const f32, out: *mut f32, max: c_int, features: *mut f32, max_feat: c_int, nfeat: *mut c_int) -> c_int;
-    fn radew_rx_new(modem_rate: c_int, speech_rate: c_int) -> *mut Wrx;
-    fn radew_rx_free(x: *mut Wrx);
-    fn radew_rx_out(x: *mut Wrx) -> *mut f32;
-    fn radew_rx_push(x: *mut Wrx, modem: *const f32, n: c_int) -> c_int;
-    fn radew_rx_log_features(x: *mut Wrx, on: c_int);
-    fn radew_rx_logged(x: *mut Wrx) -> *mut f32;
-    fn radew_rx_n_logged(x: *mut Wrx) -> c_int;
-    fn radew_rx_eoo_count(x: *mut Wrx) -> c_int;
+#[cfg(rade_c)]
+mod ffi {
+    use super::{c_int, c_longlong, Dec, Fe, RawFrame, Wrx};
+    extern "C" {
+        pub(super) fn raderec_fe_new() -> *mut Fe;
+        pub(super) fn raderec_fe_free(f: *mut Fe);
+        pub(super) fn raderec_fe_reset(f: *mut Fe);
+        pub(super) fn raderec_fe_nin(f: *mut Fe) -> c_int;
+        pub(super) fn raderec_fe_process(f: *mut Fe, iq: *const f32, out: *mut RawFrame) -> c_int;
+        pub(super) fn raderec_fe_backfill(f: *mut Fe, first: c_longlong, floor: c_longlong, max: c_int, z: *mut f32, pos: *mut c_longlong, snr: *mut f32) -> c_int;
+        pub(super) fn raderec_dec_new() -> *mut Dec;
+        pub(super) fn raderec_dec_free(d: *mut Dec);
+        pub(super) fn raderec_dec_reset(d: *mut Dec);
+        pub(super) fn raderec_dec_frame(d: *mut Dec, z: *const f32, features: *mut f32) -> c_int;
+        pub(super) fn raderec_dec_synth(d: *mut Dec, features36: *const f32, pcm: *mut f32) -> c_int;
+        pub(super) fn raderec_encode_iq(speech: *const f32, n: c_int, eoo_bits: *const f32, out: *mut f32, max: c_int, features: *mut f32, max_feat: c_int, nfeat: *mut c_int) -> c_int;
+        pub(super) fn radew_rx_new(modem_rate: c_int, speech_rate: c_int) -> *mut Wrx;
+        pub(super) fn radew_rx_free(x: *mut Wrx);
+        pub(super) fn radew_rx_out(x: *mut Wrx) -> *mut f32;
+        pub(super) fn radew_rx_push(x: *mut Wrx, modem: *const f32, n: c_int) -> c_int;
+        pub(super) fn radew_rx_log_features(x: *mut Wrx, on: c_int);
+        pub(super) fn radew_rx_logged(x: *mut Wrx) -> *mut f32;
+        pub(super) fn radew_rx_n_logged(x: *mut Wrx) -> c_int;
+        pub(super) fn radew_rx_eoo_count(x: *mut Wrx) -> c_int;
+    }
+}
+
+#[cfg(not(rade_c))]
+mod ffi {
+    //! Built without the C code (no sources or no clang: build.rs): every
+    //! call panics; check [`super::AVAILABLE`] first.
+    #![allow(clippy::missing_safety_doc)]
+    use super::{c_int, c_longlong, Dec, Fe, RawFrame, Wrx};
+
+    fn unavailable() -> ! {
+        panic!("plutosat-rade was built without the RADE C code (run fetch-sources.sh, have clang, rebuild)")
+    }
+
+    pub(super) unsafe fn raderec_fe_new() -> *mut Fe {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_fe_free(_f: *mut Fe) {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_fe_reset(_f: *mut Fe) {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_fe_nin(_f: *mut Fe) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_fe_process(_f: *mut Fe, _iq: *const f32, _out: *mut RawFrame) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_fe_backfill(_f: *mut Fe, _first: c_longlong, _floor: c_longlong, _max: c_int, _z: *mut f32, _pos: *mut c_longlong, _snr: *mut f32) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_dec_new() -> *mut Dec {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_dec_free(_d: *mut Dec) {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_dec_reset(_d: *mut Dec) {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_dec_frame(_d: *mut Dec, _z: *const f32, _features: *mut f32) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_dec_synth(_d: *mut Dec, _features36: *const f32, _pcm: *mut f32) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn raderec_encode_iq(_speech: *const f32, _n: c_int, _eoo_bits: *const f32, _out: *mut f32, _max: c_int, _features: *mut f32, _max_feat: c_int, _nfeat: *mut c_int) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_new(_modem_rate: c_int, _speech_rate: c_int) -> *mut Wrx {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_free(_x: *mut Wrx) {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_out(_x: *mut Wrx) -> *mut f32 {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_push(_x: *mut Wrx, _modem: *const f32, _n: c_int) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_log_features(_x: *mut Wrx, _on: c_int) {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_logged(_x: *mut Wrx) -> *mut f32 {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_n_logged(_x: *mut Wrx) -> c_int {
+        unavailable()
+    }
+
+    pub(super) unsafe fn radew_rx_eoo_count(_x: *mut Wrx) -> c_int {
+        unavailable()
+    }
+}
+
+use ffi::*;
+
+/// The C code is built in (else every constructor panics).
+pub const AVAILABLE: bool = cfg!(rade_c);
+
+/// Tests that need the C code: true when it is built; otherwise skip (a
+/// message on stderr), or panic when PLUTOSAT_RADE_REQUIRED=1.
+pub fn test_available(test: &str) -> bool {
+    if AVAILABLE {
+        return true;
+    }
+    if std::env::var("PLUTOSAT_RADE_REQUIRED").is_ok_and(|v| v == "1") {
+        panic!("{test}: plutosat-rade is built without RADE and PLUTOSAT_RADE_REQUIRED=1");
+    }
+    eprintln!("{test}: skipped: plutosat-rade is built without RADE (crates/plutosat-rade/fetch-sources.sh, clang)");
+    false
 }
 
 /// Receiver state after a step.
@@ -432,6 +546,9 @@ mod tests {
     /// direct decode of the same modem audio.
     #[test]
     fn split_receiver_matches_direct_decode() {
+        if !test_available("split_receiver_matches_direct_decode") {
+            return;
+        }
         let s = speech();
         let (iq, sent) = encode_iq(&s, None);
         let mut audio: Vec<f32> = vec![0.0; 8000];
@@ -465,9 +582,59 @@ mod tests {
         assert!(loss < 0.15, "loss {loss}");
     }
 
+    /// The beacon lock retunes every narrowband channel slowly (at most
+    /// slew_hz_s, 0.5 Hz/s by default, on top of the LNB's drift): the
+    /// receiver follows a frequency ramp of up to 1 Hz/s without losing
+    /// sync or speech.
+    #[test]
+    fn follows_a_frequency_ramp() {
+        if !test_available("follows_a_frequency_ramp") {
+            return;
+        }
+        let s = speech();
+        let (iq, sent) = encode_iq(&s, None);
+        // (at 1.5 Hz/s the frequency tracking falls behind and the speech is lost)
+        for rate in [0.5f64, 1.0] {
+            let f0 = -10.0;
+            let mut x: Vec<[f32; 2]> = vec![[0.0, 0.0]; 8000];
+            for (n, v) in iq.iter().enumerate() {
+                let t = n as f64 / 8000.0;
+                let ph = 2.0 * std::f64::consts::PI * (f0 * t + rate * t * t / 2.0);
+                let (sn, cs) = ph.sin_cos();
+                let (re, im) = (v[0] as f64 * 0.5, v[1] as f64 * 0.5);
+                x.push([(re * cs - im * sn) as f32, (re * sn + im * cs) as f32]);
+            }
+            x.extend(vec![[0.0, 0.0]; 8000]);
+            let mut fe = FrontEnd::new();
+            let mut steps = Vec::new();
+            fe.push_analytic(&x, &mut steps);
+            let syncs = steps.iter().filter(|s| s.synced).count();
+            let lost = steps.iter().filter(|s| s.lost).count();
+            let frames: Vec<&Frame> = steps.iter().filter_map(|s| s.frame.as_ref()).filter(|f| f.eoo.is_none()).collect();
+            let bad = frames.iter().filter(|f| !f.pilots_ok).count();
+            let mut dec = Decoder::new();
+            let mut feats = Vec::new();
+            let mut f = vec![0f32; NFEAT];
+            for fr in &frames {
+                dec.frame(&fr.z, &mut f);
+                feats.extend_from_slice(&f);
+            }
+            let (loss, _) = feature_loss(&sent, &feats);
+            let last = frames.last().map_or(0.0, |f| f.freq_hz);
+            assert!(syncs == 1 && lost == 0 && bad == 0, "{rate} Hz/s: {syncs} syncs, {lost} lost, {bad} frames with failed pilots");
+            assert!(loss < 0.12, "{rate} Hz/s: loss {loss}");
+            let want = f0 + rate * iq.len() as f64 / 8000.0;
+            // the tracking lags (2.5 Hz at 1 Hz/s) but holds
+            assert!((last as f64 - want).abs() < 3.0 * rate, "{rate} Hz/s: offset {last} at the end, {want} wanted");
+        }
+    }
+
     /// The EOO frame's soft bits, clean channel.
     #[test]
     fn eoo_bits_arrive() {
+        if !test_available("eoo_bits_arrive") {
+            return;
+        }
         let s = speech();
         let bits: Vec<f32> = (0..NEOO).map(|k| if (k * 7) % 5 < 2 { 1.0 } else { -1.0 }).collect();
         let (iq, _) = encode_iq(&s[..16000 * 3], Some(&bits));
@@ -491,6 +658,9 @@ mod backfill_tests {
     /// the receiver slips its timing at the first frame), and no further.
     #[test]
     fn backfill_reaches_the_start_of_the_over() {
+        if !test_available("backfill_reaches_the_start_of_the_over") {
+            return;
+        }
         let p = concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/rade_c/wav/brian_g8sez.wav");
         let b = std::fs::read(p).unwrap();
         let s: Vec<f32> = b[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();

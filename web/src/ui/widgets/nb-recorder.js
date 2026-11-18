@@ -38,6 +38,7 @@ export default {
       if (!st) { chans.replaceChildren(el('span', { class: 'ham-muted', text: 'loading…' })); setStatus(''); return; }
       const lines = (st.channels ?? []).map((c) => el('div', { 'data-state': c.state, text: channelLine(c, lnb) }));
       if (st.error) lines.unshift(el('div', { class: 'ham-text-danger', text: st.error }));
+      if (st.rade_available === false && (st.channels ?? []).some((c) => c.mode === 'rade')) lines.push(el('div', { class: 'ham-muted', text: 'RADE is not built into this station (the daemon was built without the RADE sources): RADE channels do not record.' }));
       if (!st.channels?.length) lines.push(el('div', { class: 'ham-muted', text: 'No recorder channels.' }));
       chans.replaceChildren(...lines);
       const s = st.store || {};
@@ -107,7 +108,7 @@ export default {
       const row = (ch) => {
         const en = el('input', { type: 'checkbox', checked: ch.enabled, 'aria-label': 'Enabled' });
         const id = el('input', { class: 'ham-input ham-input-sm', value: ch.id, maxLength: 16, 'aria-label': 'Name', size: 8 });
-        const mode = el('select', { class: 'ham-select ham-select-sm', 'aria-label': 'Mode' }, MODES.map(([v, l]) => el('option', { value: v, text: l, selected: v === ch.mode })));
+        const mode = el('select', { class: 'ham-select ham-select-sm', 'aria-label': 'Mode' }, MODES.map(([v, l]) => el('option', { value: v, text: v === 'rade' && !st.rade_available ? `${l} (not in this build)` : l, selected: v === ch.mode, disabled: v === 'rade' && !st.rade_available && v !== ch.mode })));
         const mhz = num(formatMHz(ch.freq_hz + lnb, 4), { step: 0.0001, 'aria-label': 'Downlink MHz' });
         const tr = el('tr', {}, [el('td', {}, en), el('td', {}, id), el('td', {}, mode), el('td', {}, mhz),
           el('td', {}, el('button', { class: 'ham-btn ham-btn-ghost ham-btn-sm', type: 'button', text: '×', 'aria-label': 'Remove', onclick: () => tr.remove() }))]);

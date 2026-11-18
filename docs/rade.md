@@ -98,10 +98,15 @@ The crate is `rust/crates/plutosat-rade`:
 | `js/node-test.mjs` | round trips (below) |
 | `csrc/build-native.sh`, `csrc/rade_native_test.c` | a host build of the same sources and the same round trip, as a reference |
 
-A plutosatd build with RADE (the default) needs the sources too:
-`crates/plutosat-rade/fetch-sources.sh` once, and clang (`RADE_CC`) with
-the ARM target for the board build. `--no-default-features` builds
-plutosatd without RADE (the recorder's SSB / CW modes remain).
+plutosatd's RADE (its default `rade` feature) needs the sources too:
+`crates/plutosat-rade/fetch-sources.sh` once, and clang (`RADE_CC`) and
+llvm-ar (`RADE_AR`) with the ARM target for the board build. Without
+them `build.rs` prints a cargo warning and builds the crate without the C
+code (`native::AVAILABLE` false): plutosatd runs, the recorder's RADE
+mode reports itself unavailable (`rade_available: false`, the channel in
+state `"error"`), SSB / CW recording works. `PLUTOSAT_RADE_REQUIRED=1`
+turns the warning into an error (the superproject's `deploy.sh --station`
+fetches the sources and sets it).
 
 To build:
 
@@ -301,6 +306,12 @@ space matters more.
 - **End of an over.** Without an EOO the receiver holds sync for 3 s
   after the signal; frames whose pilots fail are kept only if a good one
   follows, and the over (with its post-roll) ends at the last good frame.
+- **Frequency ramps.** The beacon lock (api.md 6.7) retunes every
+  narrowband channel, the recorder's too. The receiver's tracking (+-1 Hz
+  refinement per frame, smoothed 0.9 / 0.1) follows up to 1 Hz/s; at
+  1.5 Hz/s it falls behind and the speech is lost (test
+  `follows_a_frequency_ramp`). The lock's default catch-up rate is
+  0.5 Hz/s, and it does not jump while a recorder records an over.
 - **Re-demodulation** (`POST /api/recorder/overs/<id>/redemod`): the
   stored audio through a fresh front end, with the start re-demodulation
   at every sync and optional frequency shifts (analytic signal, 127-tap
@@ -356,7 +367,10 @@ duty.
 
 - `plutosat-rade` (`cargo test -p plutosat-rade --features native`):
   the split receiver against rade_c's (features to 1e-4), the EOO bits on
-  a clean channel, the start re-demodulation for several lead-ins.
+  a clean channel, the start re-demodulation for several lead-ins,
+  frequency ramps. These and plutosatd's RADE tests skip (a message) when
+  the crate is built without the C code; `PLUTOSAT_RADE_REQUIRED=1` makes
+  that an error, at build time too.
 - `plutosatd` `tests/recorder_e2e.rs`: two RADE overs (one without EOO)
   with noise gaps at 8 dB SNR through the recorder's link: exactly the two
   overs stored, with pre-roll and post-roll, nothing of the noise; the

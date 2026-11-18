@@ -14,26 +14,43 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-fn find(var: &str, names: &[&str]) -> String {
-    if let Ok(v) = std::env::var(var) {
-        return v;
+fn find(var: &str, names: &[&str]) -> Option<String> {
+    let given = std::env::var(var).ok();
+    let names: Vec<String> = match given {
+        Some(v) => vec![v],
+        None => names.iter().map(|s| s.to_string()).collect(),
+    };
+    names
+        .iter()
+        .find(|n| {
+            Command::new(n)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .map(|n| n.to_string())
+}
+
+/// Without the sources or clang: the wasm build fails; the native build
+/// goes on without RADE (src/native.rs: `AVAILABLE` false, stubs) unless
+/// PLUTOSAT_RADE_REQUIRED=1.
+fn missing(wasm: bool, why: String) {
+    let required = std::env::var("PLUTOSAT_RADE_REQUIRED").is_ok_and(|v| v == "1");
+    if wasm || required {
+        panic!("{why}");
     }
-    for n in names {
-        if Command::new(n)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            return n.to_string();
-        }
-    }
-    panic!("{var}: none of {names:?} found");
+    println!("cargo:warning=plutosat-rade: {why}: building without native RADE (the recorder's RADE mode is unavailable)");
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc");
+    // the directory (scanned: a restored tree with old times counts too) and the stamp
+    println!("cargo:rerun-if-changed=third_party");
     println!("cargo:rerun-if-changed=third_party/.complete");
     println!("cargo:rerun-if-env-changed=RADE_CC");
+    println!("cargo:rerun-if-env-changed=RADE_AR");
+    println!("cargo:rerun-if-env-changed=PLUTOSAT_RADE_REQUIRED");
+    println!("cargo::rustc-check-cfg=cfg(rade_c)");
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
     let native = std::env::var_os("CARGO_FEATURE_NATIVE").is_some();
     if !wasm && !native {
@@ -42,14 +59,12 @@ fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let tp = here.join("third_party");
     if !tp.join(".complete").exists() {
-        panic!(
-            "RADE sources missing: run {} (or build plutosatd without its `rade` feature)",
-            here.join("fetch-sources.sh").display()
-        );
+        return missing(wasm, format!("RADE sources missing (run {})", here.join("fetch-sources.sh").display()));
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let cc = find("RADE_CC", &["clang-18", "clang"]);
-    let ar = find("RADE_AR", &["llvm-ar-18", "llvm-ar"]);
+    let (Some(cc), Some(ar)) = (find("RADE_CC", &["clang-18", "clang"]), find("RADE_AR", &["llvm-ar-18", "llvm-ar"])) else {
+        return missing(wasm, "clang (RADE_CC) or llvm-ar (RADE_AR) not found".into());
+    };
     let csrc = here.join("csrc");
     let opus = tp.join("opus");
     let opus_inc: Vec<PathBuf> = ["dnn", "celt", "silk", "include", ""]
@@ -165,6 +180,7 @@ fn main() {
     assert!(st.success());
     println!("cargo:rustc-link-search=native={}", out.display());
     if !wasm {
+        println!("cargo:rustc-cfg=rade_c");
         println!("cargo:rustc-link-lib=static=rade");
         if target.contains("-gnu") {
             println!("cargo:rustc-link-lib=m");

@@ -15,7 +15,7 @@ Station specifics:
   - `plutosatd` (daemon);
   - `plutosat-ft8`;
   - `plutosat-rade` (RADE V1: wasm for the browser, native for plutosatd's recorder, `docs/rade.md`).
-- **Building:** set `PLUTOSAT_REGS` and `PLUTOSAT_FW` to the superproject (or a worktree of it), plus `PLUTOSAT_PYTHON` to its `dvbs2/.venv/bin/python`. Test with `PLUTOSAT_GOLDEN_REQUIRED=1 cargo test --workspace --release`. plutosatd's default `rade` feature (the recorder's RADE mode) compiles rade_c + opus with clang: run `crates/plutosat-rade/fetch-sources.sh` once (pinned, checksummed, into the gitignored `third_party/`), or build with `--no-default-features`. Board build: `--target armv7-unknown-linux-musleabihf`.
+- **Building:** set `PLUTOSAT_REGS` and `PLUTOSAT_FW` to the superproject (or a worktree of it), plus `PLUTOSAT_PYTHON` to its `dvbs2/.venv/bin/python`. Test with `PLUTOSAT_GOLDEN_REQUIRED=1 cargo test --workspace --release`. plutosatd's `rade` feature (the recorder's RADE mode, default) compiles rade_c + opus with clang: run `crates/plutosat-rade/fetch-sources.sh` once (pinned, checksummed, into the gitignored `third_party/`). Without the sources or clang it builds without RADE (a cargo warning, the RADE mode reports itself unavailable, its tests skip); `PLUTOSAT_RADE_REQUIRED=1` makes that an error (use it with `PLUTOSAT_GOLDEN_REQUIRED=1`).
 - **Web `web/`:**
   - built on HamUI (`github:M0PZH/HamUI#<commit>`): fix HamUI bugs upstream and repin; don't patch around them;
   - `npm ci && npm test && npm run build`;

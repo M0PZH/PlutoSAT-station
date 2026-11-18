@@ -1623,8 +1623,12 @@ every 3 s while all are taken. Several recorder channels can be
 configured (at most 8; each enabled one needs a free channel). Like
 every narrowband channel, a recorder's follows the beacon lock's
 correction (6.7): its dial is the downlink frequency minus the LNB's
-drift. RADE's receiver tracks the lock's ramp (at most `slew_hz_s` on top
-of the drift, 0.5 Hz/s by default; tested to 2 Hz/s) without losing sync.
+drift. While a recorder channel records an over, the lock ramps its
+correction instead of jumping (as for a user's session). RADE's receiver
+follows ramps of up to 1 Hz/s (plutosat-rade test
+`follows_a_frequency_ramp`; at 1.5 Hz/s its frequency tracking falls
+behind and the speech is lost): keep `beacon.slew_hz_s` plus the LNB's
+drift below that (the default 0.5 Hz/s is).
 
 | `mode` | records while | stores | post-processing |
 |---|---|---|---|

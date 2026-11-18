@@ -42,6 +42,19 @@ use std::time::{Duration, Instant};
 use store::{OverMeta, Store};
 use worker::{Msg, Worker};
 
+/// RADE is built in: plutosatd's `rade` feature and plutosat-rade's C
+/// code (built only when its sources and clang are there).
+pub fn rade_available() -> bool {
+    #[cfg(feature = "rade")]
+    return plutosat_rade::native::AVAILABLE;
+    #[cfg(not(feature = "rade"))]
+    return false;
+}
+
+/// Why the RADE mode does not run.
+pub const RADE_UNAVAILABLE: &str =
+    "RADE is not available in this plutosatd build (crates/plutosat-rade/fetch-sources.sh and clang were missing at build time)";
+
 /// Messages queued per channel (audio blocks of 30 ms, meter readings: about 30 s).
 const QUEUE: usize = 2048;
 
@@ -54,6 +67,9 @@ pub struct RecLink {
     pub state: Mutex<LinkState>,
     tx: SyncSender<Msg>,
     pub dropped: AtomicU64,
+    /// An over is being recorded (the beacon lock then ramps its
+    /// correction instead of jumping).
+    pub recording: Arc<AtomicBool>,
 }
 
 impl RecLink {
@@ -272,7 +288,7 @@ impl Recorder {
         // disabled channels are listed too
         for c in cfg.channels.iter().filter(|c| !c.enabled) {
             let (tx, _rx) = sync_channel(1);
-            let link = Arc::new(RecLink { id: c.id.clone(), want: Mutex::new(None), state: Mutex::new(LinkState::default()), tx, dropped: AtomicU64::new(0) });
+            let link = Arc::new(RecLink { id: c.id.clone(), want: Mutex::new(None), state: Mutex::new(LinkState::default()), tx, dropped: AtomicU64::new(0), recording: Arc::default() });
             chans.push(Chan { cfg: c.clone(), link, stop: Arc::new(AtomicBool::new(true)), thread: None, status: Arc::new(Mutex::new(Value::Null)), error: None });
         }
         let order: Vec<String> = cfg.channels.iter().map(|c| c.id.clone()).collect();
@@ -281,10 +297,10 @@ impl Recorder {
 
     fn start_chan(&self, c: RecChannelCfg) -> Chan {
         let (tx, rx) = sync_channel(QUEUE);
-        let link = Arc::new(RecLink { id: c.id.clone(), want: Mutex::new(Some(c.session())), state: Mutex::new(LinkState::default()), tx, dropped: AtomicU64::new(0) });
+        let link = Arc::new(RecLink { id: c.id.clone(), want: Mutex::new(Some(c.session())), state: Mutex::new(LinkState::default()), tx, dropped: AtomicU64::new(0), recording: Arc::default() });
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Value::Null));
-        let (thread, error) = match Worker::new(c.clone(), self.shared.clone()) {
+        let (thread, error) = match Worker::new(c.clone(), self.shared.clone(), link.recording.clone()) {
             Ok(w) => {
                 let (st, stat) = (stop.clone(), status.clone());
                 let t = std::thread::Builder::new().name(format!("rec-{}", c.id)).spawn(move || w.run(rx, st, stat)).expect("spawn recorder");
@@ -331,7 +347,7 @@ impl Recorder {
         let dir_ok = st.is_some();
         drop(st);
         json!({
-            "rade_available": cfg!(feature = "rade"),
+            "rade_available": rade_available(),
             "error": self.shared.error.lock().unwrap().clone(),
             "store": {"dir": cfg.dir, "open": dir_ok, "overs": n, "used_mb": round(bytes as f64 / 1e6, 2), "max_mb": cfg.max_mb, "retention_days": cfg.retention_days},
             "channels": chans,
@@ -519,6 +535,9 @@ fn run_job(sh: &RecShared, j: &Job, _stop: &AtomicBool) -> Result<(), String> {
 #[cfg(feature = "rade")]
 fn post_rade(m: &mut OverMeta, dir: &Path, shifts: Option<&[f64]>) -> Result<bool, String> {
     use self::rade::*;
+    if !rade_available() {
+        return Err(RADE_UNAVAILABLE.into());
+    }
     let sym = dir.join(SYM_FILE);
     if let Some(shifts) = shifts {
         let (_, audio) = store::read_wav(&dir.join("audio.wav")).map_err(|e| format!("audio.wav: {e}"))?;
@@ -564,5 +583,5 @@ fn payload_of(f: &plutosat_rade::native::Frame, backfilled: bool) -> Vec<u8> {
 
 #[cfg(not(feature = "rade"))]
 fn post_rade(_m: &mut OverMeta, _dir: &Path, _shifts: Option<&[f64]>) -> Result<bool, String> {
-    Err("this plutosatd is built without RADE".into())
+    Err(RADE_UNAVAILABLE.into())
 }

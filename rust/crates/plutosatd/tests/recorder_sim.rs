@@ -80,6 +80,18 @@ async fn sim_daemon_records_and_decodes_a_rade_station() {
     let (c, st) = http(addr, "GET", "/api/recorder", None, None).await;
     assert_eq!(c, 200);
     assert_eq!(st["channels"][0]["state"], "off", "{st}");
+    if !plutosat_rade::native::test_available("sim_daemon_records_and_decodes_a_rade_station") {
+        // built without the C code: the RADE mode says so; the daemon runs
+        assert_eq!(st["rade_available"], false);
+        let (_, l) = http(addr, "POST", "/api/login", None, Some(json!({"password": "secret"}))).await;
+        let t = l["token"].as_str().map(String::from);
+        let (c, st) = http(addr, "PUT", "/api/recorder", t.as_deref(), Some(json!({"channels": [{"id": "rade", "enabled": true}]}))).await;
+        assert_eq!(c, 200, "{st}");
+        assert_eq!(st["channels"][0]["state"], "error", "{st}");
+        assert!(st["channels"][0]["error"].as_str().unwrap().contains("not available"), "{st}");
+        app.shutdown();
+        return;
+    }
     assert_eq!(st["rade_available"], true);
     let (c, _) = http(addr, "PUT", "/api/recorder", None, Some(json!({"channels": [{"id": "rade", "enabled": true}]}))).await;
     assert_eq!(c, 403, "admin only");
