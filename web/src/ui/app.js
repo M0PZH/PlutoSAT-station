@@ -226,7 +226,9 @@ export async function startApp(root, session) {
     if (!sup.secure) notes.push('This page is not a secure context (plain HTTP to a LAN address), so the browser disables WebCodecs and AudioWorklet: no video or audio. Open the station over HTTPS, or through an SSH tunnel at http://localhost:8080.');
     else {
       if (!sup.videoDecoder) notes.push('This browser has no WebCodecs video decoder: no video (use a current Chrome, Edge or Safari).');
-      if (!sup.audioDecoder) notes.push('This browser has no WebCodecs audio decoder (Safari before 26?): video only, no sound.');
+      if (!sup.audioDecoder) notes.push(sup.worklet && sup.audio?.MP2
+        ? 'This browser has no WebCodecs audio decoder. MPEG Layer II audio uses the software decoder; other audio codecs may be unavailable.'
+        : 'This browser cannot play audio: WebCodecs audio and the MP2 software playback path are unavailable.');
     }
     if (notes.length) { banner.hidden = false; banner.replaceChildren(...notes.map((t) => el('p', { text: t }))); }
   });
@@ -247,7 +249,7 @@ function openSettings(station) {
   const yes = (b) => (b ? 'yes' : 'no');
   const supRows = sup ? [
     ['Secure context', yes(sup.secure)], ['WebCodecs video / audio', `${yes(sup.videoDecoder)} / ${yes(sup.audioDecoder)}`], ['AudioWorklet', yes(sup.worklet)],
-    ...Object.entries(sup.video).map(([k, v]) => [`Video ${k}`, yes(v)]), ...Object.entries(sup.audio).map(([k, v]) => [`Audio ${k}`, yes(v)]),
+    ...Object.entries(sup.video).map(([k, v]) => [`Video ${k}`, yes(v)]), ...Object.entries(sup.audio).map(([k, v]) => [`Audio ${k}`, `${yes(v)}${sup.audioBackends?.[k] ? ` · ${sup.audioBackends[k]}` : ''}`]),
   ] : [];
   const s = station.socket.stats;
   const info = store.state.info || {};
