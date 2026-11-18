@@ -3,21 +3,9 @@
 import { LockStatus, MerMeter, TrendChart, dvbs2 } from 'hamui';
 import { modcodLabel, scanText, formatSymRate, formatOffset, formatBitrate, formatBer, unavailableReason } from '../../freq.js';
 import { el, kvGrid } from '../util.js';
+import { RX_STATE_TEXT, lockStage } from '../rx-state.js';
 
-const STATE_TEXT = {
-  idle: ['Stopped', ''], searching: ['Searching', 'warn'], searching_modcod: ['Searching MODCOD', 'warn'],
-  acquiring: ['Acquiring', 'warn'], locked: ['Locked', 'rx'], lost: ['Lost lock', 'tx'], error: ['Error', 'tx'],
-};
-
-/** Lock step for a status: 0 search, 1 frame sync check, 2 decode, 3 TS, 4 = all done. */
-export function lockStage(s) {
-  if (!s || !s.running) return 0;
-  if (s.state === 'locked') return s.ts_rate_pps > 0 ? 4 : 3;
-  if (s.state === 'acquiring') return 2;
-  if (s.fs_state === 'check') return 1;
-  if (s.fs_state === 'locked') return 2;
-  return 0;
-}
+export { lockStage };
 
 export default {
   type: 'datv-status',
@@ -74,7 +62,7 @@ export default {
         lock.set(0); mer.setOff(true, '—');
         return;
       }
-      const [text, tone] = STATE_TEXT[s?.state] ?? [s?.state ?? '—', ''];
+      const [text, tone] = RX_STATE_TEXT[s?.state] ?? [s?.state ?? '—', ''];
       badge.textContent = text;
       badge.className = `ham-badge${tone ? ` ham-badge-${tone}` : ''}`;
       lock.set(lockStage(s));
