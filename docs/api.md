@@ -1010,8 +1010,27 @@ in `scan.order` (`"8psk2/3"`, `"qpsk1/2 short"`, `"8psk3/4 short"`) are
 swept on a 2.1 core (8PSK with pilots on first; ignored on older cores):
 with `scan.pls: false` the sweep is the only way to them. Simulated
 (`plutosatd --sim`, `tests/e2e.rs`): 8PSK and short-frame signals were
-found from the QPSK probes by a hint each. Not yet measured on the
-board.
+found from the QPSK probes by a hint each.
+
+**On the board this does not hold yet** (pluto2, 2026-11-18, RX core
+0x0002_0100, AD9363 digital loopback, 1 MS/s, tx0 with null packets;
+`examples/scanclient.rs`, 10 starts each, 20-25 s limit): 8psk2/3 short
+pilots locked in 4 of 10 starts (6.9-22.2 s), 8psk3/5 pilots in 5 of 10
+(4.1-16.3 s), 8psk9/10 pilots in none (at 33 kS/s 8psk2/3 short
+pilots in none of 3 within 40 s); QPSK normal frames as before
+(qpsk2/3, 1/4, 9/10: 0.44-0.45 s, qpsk3/4 pilots 0.65 s, every start).
+`dvbs2-rx --detect` (PRBS from `dvbs2-tx`) does no better: 8psk2/3 short
+pilots 6 of 10, 8psk3/5 pilots 3 of 6, qpsk1/2 short pilots 5 of 6 but
+0.75-15.7 s (qpsk3/4 pilots 0.8 s every time). With a QPSK normal-frame
+probe on an 8PSK signal the frame sync tags about 10 positions a second,
+nearly all of them not headers: the PLS decoder's best metric there is
+160-285 (a real header at this SNR: ~1950) and still passes as confident
+(> 2 x the second, > 2^8), so the hints name random codes (`32apsk8/9`,
+`reserved29`, `qpsk2/5`, `8psk5/6 pilots short`, ...). A fixed code locks
+at once (8PSK normal and short, pilots on or off: 0.25 s at 1 MS/s; 8psk2/3
+short pilots at 33 kS/s: 0.5-1.1 s), and a locked 8PSK slot follows a
+pilots change of the transmitter (1.0 s). Until the hints are fixed, set
+8PSK and short-frame signals as a fixed `modcod` / `pilots` / `short`.
 
 Measured on pluto2 (2026-11-04, RX core 0x0001_0300, AD9363 digital
 loopback, 1 MS/s; `examples/scanclient.rs`: rx0 stopped and started 3-4
