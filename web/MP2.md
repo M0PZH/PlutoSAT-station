@@ -32,8 +32,9 @@ original sample positions and gain (no alignment/gain fitting), requiring
 at least 65 dB PCM SNR. It also covers bad frames, reset, format changes,
 native preference, asynchronous native rejection and stale callbacks.
 
-The browser regression takes an AV1+MP2 transport stream (with the `AV01`
-registration descriptor used by `tools/make-test-ts.mjs`):
+The browser regression takes an AV1+MP2 transport stream with the `AV01`
+registration descriptor: `npm run make-test-ts` writes it as
+`test-ts/av1_mp2.ts` (`tools/make-test-ts.mjs`):
 
 ```sh
 node test/e2e/mp2.mjs /path/to/plutosatd /path/to/av1_mp2.ts
