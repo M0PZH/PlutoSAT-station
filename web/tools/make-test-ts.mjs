@@ -2,7 +2,13 @@
 // (hardware.sim_ts). 640x360, 25 fps, 1 s GOP, ~400 kbit/s mux rate (fits the
 // simulated 333 kS/s QPSK 2/3 channel).
 //
-//   node tools/make-test-ts.mjs [outdir]      -> av1_opus.ts h264_aac.ts h265_mp2.ts
+//   node tools/make-test-ts.mjs [outdir]      -> av1_opus.ts av1_mp2.ts h264_aac.ts h265_mp2.ts
+//
+// AV1 (SVT-AV1) is capped CRF: about 210 kbit/s on average, at most 250 kbit/s
+// in any second, a key frame every second. SVT-AV1 2.x refuses a maximum
+// bitrate with a target bitrate (VBR: "Max Bitrate only supported with CRF
+// mode"); an SVT-AV1 without capped CRF gets the earlier capped VBR instead.
+// av1_mp2.ts is the fixture of test/e2e/mp2.mjs (MPEG-1 Layer II audio).
 //
 // ffmpeg 6.x writes AV1 in TS as a private stream without the 'AV01'
 // registration descriptor; this script adds it to the PMT so demultiplexers
@@ -15,10 +21,16 @@ const out = process.argv[2] ?? 'test-ts';
 mkdirSync(out, { recursive: true });
 
 const common = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25'];
+// AV1 rate control: capped CRF first, the capped VBR of older SVT-AV1 versions second
+const AV1 = [
+  ['-c:v', 'libsvtav1', '-preset', '10', '-g', '25', '-crf', '50', '-maxrate', '250k', '-bufsize', '250k', '-pix_fmt', 'yuv420p'],
+  ['-c:v', 'libsvtav1', '-preset', '10', '-g', '25', '-b:v', '200k', '-maxrate', '250k', '-bufsize', '250k', '-pix_fmt', 'yuv420p'],
+];
 const streams = {
   'av1_opus.ts': ['-f', 'lavfi', '-i', 'sine=frequency=880:beep_factor=2:sample_rate=48000', '-t', '30',
-    '-c:v', 'libsvtav1', '-preset', '10', '-g', '25', '-b:v', '200k', '-maxrate', '250k', '-bufsize', '250k', '-pix_fmt', 'yuv420p',
-    '-c:a', 'libopus', '-b:a', '48k', '-ac', '2', '-metadata', 'service_name=TEST-AV1'],
+    AV1, '-c:a', 'libopus', '-b:a', '48k', '-ac', '2', '-metadata', 'service_name=TEST-AV1'],
+  'av1_mp2.ts': ['-f', 'lavfi', '-i', 'sine=frequency=550:beep_factor=3:sample_rate=48000', '-t', '30',
+    AV1, '-c:a', 'mp2', '-b:a', '96k', '-ac', '2', '-metadata', 'service_name=TEST-AV1-MP2'],
   'h264_aac.ts': ['-f', 'lavfi', '-i', 'sine=frequency=440:beep_factor=4:sample_rate=48000', '-t', '30',
     '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'main', '-g', '25', '-bf', '2', '-b:v', '220k', '-maxrate', '250k', '-bufsize', '250k', '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', '48k', '-ac', '2', '-metadata', 'service_name=TEST-H264'],
@@ -74,7 +86,21 @@ export function addAv1Registration(d) {
 
 for (const [name, args] of Object.entries(streams)) {
   const file = join(out, name);
-  execFileSync('ffmpeg', [...common, ...args, '-metadata', 'service_provider=PlutoSAT', '-f', 'mpegts', '-muxrate', '400k', file], { stdio: 'inherit' });
+  // an array in the arguments: alternatives, tried in order until ffmpeg accepts one
+  const at = args.findIndex(Array.isArray);
+  const choices = at < 0 ? [[]] : args[at];
+  for (const [i, choice] of choices.entries()) {
+    const argv = at < 0 ? args : [...args.slice(0, at), ...choice, ...args.slice(at + 1)];
+    const last = i === choices.length - 1;
+    try {
+      execFileSync('ffmpeg', [...common, ...argv, '-metadata', 'service_provider=PlutoSAT', '-f', 'mpegts', '-muxrate', '400k', file],
+        { stdio: last ? 'inherit' : ['ignore', 'inherit', 'pipe'] });
+      break;
+    } catch (err) {
+      if (last) throw err;
+      console.warn(`${name}: ffmpeg refused ${choice.join(' ')}, trying the next choice`);
+    }
+  }
   if (name.startsWith('av1')) writeFileSync(file, addAv1Registration(readFileSync(file)));
   console.log(file);
 }
