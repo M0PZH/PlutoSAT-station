@@ -4,7 +4,9 @@
 //!
 //!   cargo run --example scanclient -- http://HOST:8080 PASSWORD SYM_RATE OFFSET_HZ TRIALS CASE...
 //!
-//! CASE is `qpsk1/4` (pilots off) or `qpsk1/4p` (pilots on). For each case:
+//! CASE is `qpsk1/4` (pilots off) or `qpsk1/4p` (pilots on), with `s` before
+//! the `p` for short FECFRAMEs (protocol 1.14, RX core 2.1 / TX core 1.2):
+//! `8psk2/3sp` is 8PSK 2/3 short frames with pilots. For each case:
 //! tx0 on air with it, then TRIALS times rx0 stopped and started with
 //! `modcod: "auto"`: the time to the `found ... after X s` event (the
 //! daemon's own figure) and to an `rx.status` that is locked on the case.
@@ -18,7 +20,9 @@
 //! `SCAN_HOLD` (s, default 0): after each lock, watch the locked slot that
 //! long and count the receiver restarts (`counters.watchdog`) and lock
 //! losses on the good signal. Each trial also prints the restarts until the
-//! lock; a summary (median / mean / max per case) follows the table.
+//! lock; a summary (median / mean / max per case) follows the table. After
+//! each hold: the slot's frame rate and loss counters (`pkt_dropped`,
+//! `llrq`, ...).
 //! `SCAN_SWEEP_AFTER` (protocol 1.9): rx0's `scan.sweep_after` (0: the
 //! full MODCOD sweep of 1.8 underneath the PLS hints, for comparisons;
 //! default: the daemon's). Each trial also prints the scan modes seen.
@@ -80,33 +84,39 @@ fn watchdog(st: &Value) -> u64 {
     st["counters"]["watchdog"].as_u64().unwrap_or(0)
 }
 
-fn case(s: &str) -> (String, bool) {
-    match s.strip_suffix('p') {
-        Some(m) => (m.to_string(), true),
-        None => (s.to_string(), false),
+/// (MODCOD, pilots, short) of a CASE: `qpsk1/4`, `qpsk1/4p`, `8psk2/3s`, `8psk2/3sp`.
+fn case(s: &str) -> (String, bool, bool) {
+    let (s, p) = match s.strip_suffix('p') {
+        Some(m) => (m, true),
+        None => (s, false),
+    };
+    match s.strip_suffix('s') {
+        Some(m) => (m.to_string(), p, true),
+        None => (s.to_string(), p, false),
     }
 }
 
-fn name(m: &str, p: bool) -> String {
-    format!("{m}{}", if p { " pilots" } else { "" })
+/// As the daemon names a code in its events (`rx/scan.rs`).
+fn name(m: &str, p: bool, sh: bool) -> String {
+    format!("{m}{}{}", if p { " pilots" } else { "" }, if sh { " short" } else { "" })
 }
 
 /// Wait until rx0 is locked on `m` / `p`: (time to the "found" event or
 /// None, time to the locked status) from `t0`.
-async fn wait_lock(seen: &Arc<Mutex<Seen>>, t0: Instant, m: &str, p: bool, limit: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
+async fn wait_lock(seen: &Arc<Mutex<Seen>>, t0: Instant, m: &str, p: bool, sh: bool, limit: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut found = None;
     let mut daemon = None;
     while t0.elapsed().as_secs_f64() < limit {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let s = seen.lock().unwrap();
         if found.is_none() {
-            if let Some((t, msg)) = s.events.iter().find(|(t, e)| *t >= t0 && e.starts_with(&format!("found {} after", name(m, p)))) {
+            if let Some((t, msg)) = s.events.iter().find(|(t, e)| *t >= t0 && e.starts_with(&format!("found {} after", name(m, p, sh)))) {
                 found = Some((*t - t0).as_secs_f64());
                 daemon = msg.rsplit("after ").next().and_then(|x| x.trim_end_matches(" s").parse::<f64>().ok());
             }
         }
         let st = &s.status;
-        if st["locked"] == true && st["modcod"] == m && st["pilots"] == p {
+        if st["locked"] == true && st["modcod"] == m && st["pilots"] == p && st["short"].as_bool().unwrap_or(false) == sh {
             if let Some(ts) = s.status_t.filter(|ts| *ts > t0) {
                 return (found, daemon, Some((ts - t0).as_secs_f64()));
             }
@@ -217,9 +227,9 @@ async fn main() {
     // SCAN_NO_TX=1: another transmitter (e.g. plutosat tx) sends the case
     let no_tx = std::env::var("SCAN_NO_TX").as_deref() == Ok("1");
     for c in &a[6..] {
-        let (m, p) = case(c);
+        let (m, p, sh) = case(c);
         if !no_tx {
-            let cfg = json!({"sym_rate": sr, "offset_hz": off, "modcod": m, "pilots": p, "carrier_only": false});
+            let cfg = json!({"sym_rate": sr, "offset_hz": off, "modcod": m, "pilots": p, "short": sh, "carrier_only": false});
             let (code, r) = http(&host, "PUT", "/api/tx/0/config", t, Some(cfg)).await;
             assert_eq!(code, 200, "tx config: {r}");
             let armed = send(json!({"type": "tx.arm"})).await;
@@ -231,7 +241,7 @@ async fn main() {
         // SCAN_FIXED=1: rx0 set to the case (no scan): the acquisition alone
         let fixed = std::env::var("SCAN_FIXED").as_deref() == Ok("1");
         let mut rxcfg = if fixed {
-            json!({"sym_rate": sr, "offset_hz": off, "modcod": m, "pilots": p})
+            json!({"sym_rate": sr, "offset_hz": off, "modcod": m, "pilots": p, "short": sh})
         } else {
             json!({"sym_rate": sr, "offset_hz": off, "modcod": "auto"})
         };
@@ -247,15 +257,17 @@ async fn main() {
             let t0 = Instant::now();
             let (code, r) = http(&host, "POST", "/api/rx/0/start", t, None).await;
             assert_eq!(code, 200, "rx start: {r}");
-            let (f, d, l) = wait_lock(&seen, t0, &m, p, limit).await;
+            let (f, d, l) = wait_lock(&seen, t0, &m, p, sh, limit).await;
             let wd = watchdog(&seen.lock().unwrap().status);
+            // (one lock per statement: `events_since` locks `seen` too)
+            let modes = seen.lock().unwrap().modes.clone();
             println!(
                 "{} trial {k}: found event {:?} s (daemon: {:?} s), locked status {:?} s, restarts {wd}, modes {:?}; events: {}",
-                name(&m, p),
+                name(&m, p, sh),
                 f.map(|x| (x * 1000.0).round() / 1000.0),
                 d,
                 l.map(|x| (x * 1000.0).round() / 1000.0),
-                seen.lock().unwrap().modes,
+                modes,
                 events_since(&seen, t0)
             );
             if hold > 0.0 && l.is_some() {
@@ -272,10 +284,29 @@ async fn main() {
                     was = lk;
                     last = watchdog(&s.status);
                 }
-                println!("{} hold {k}: {hold} s locked: {} restarts, {losses} lock losses", name(&m, p), last - wd);
-                holds.push((name(&m, p), last - wd, losses));
+                println!("{} hold {k}: {hold} s locked: {} restarts, {losses} lock losses", name(&m, p, sh), last - wd);
+                {
+                    // the slot's losses over the run so far (counters since the start)
+                    let st = &seen.lock().unwrap().status;
+                    let c = &st["counters"];
+                    println!(
+                        "{} hold {k}: frame_rate {} ts_bitrate {} frames {} bch_failed {} pkt_dropped {} lost {} overflows {} crc_errors {} ts_cc_errors {} llrq {}",
+                        name(&m, p, sh),
+                        st["frame_rate"],
+                        st["ts_bitrate"],
+                        c["frames"],
+                        c["bch_failed"],
+                        c["pkt_dropped"],
+                        c["lost"],
+                        c["overflows"],
+                        c["crc_errors"],
+                        c["ts_cc_errors"],
+                        st["llrq"]
+                    );
+                }
+                holds.push((name(&m, p, sh), last - wd, losses));
             }
-            table.push((name(&m, p), "start".to_string(), f, l));
+            table.push((name(&m, p, sh), "start".to_string(), f, l));
         }
         if no_tx || fixed {
             // (a fixed MODCOD does not follow a pilots change)
@@ -296,16 +327,16 @@ async fn main() {
         let on = send(json!({"type": "tx.on_air", "confirm": armed["nonce"]})).await;
         assert_eq!(on["type"], "tx.ok", "{on}");
         let t1 = Instant::now();
-        let (f, _, l) = wait_lock(&seen, t1, &m, !p, 30.0).await;
+        let (f, _, l) = wait_lock(&seen, t1, &m, !p, sh, 30.0).await;
         println!(
             "{} -> {}: locked status {:?} s after on air (found event {:?}); events: {}",
-            name(&m, p),
-            name(&m, !p),
+            name(&m, p, sh),
+            name(&m, !p, sh),
             l.map(|x| (x * 1000.0).round() / 1000.0),
             f.map(|x| (x * 1000.0).round() / 1000.0),
             events_since(&seen, t1)
         );
-        table.push((name(&m, p), format!("-> {}", if p { "no pilots" } else { "pilots" }), f, l));
+        table.push((name(&m, p, sh), format!("-> {}", if p { "no pilots" } else { "pilots" }), f, l));
         let off_r = send(json!({"type": "tx.off"})).await;
         assert_eq!(off_r["type"], "tx.ok", "{off_r}");
         http(&host, "POST", "/api/rx/0/stop", t, None).await;
