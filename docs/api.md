@@ -2745,9 +2745,39 @@ device `iqtx`, registers at 0x7C550000, the 1 MB ring at 0x3E700000): 48
 kS/s (RATE 50), a 5.3 ms start / stop ramp (RAMP 8), GAIN 1.0, FINC from
 the dial's offset to the TX LO; the TX source mux is switched to IQ at
 the start and back to DVB-S2 at the stop. The daemon keeps 60 ms queued
-in the ring. Tested against the simulated core (`tests/nbtx_e2e.rs`) and
-a register mock; not yet on the board. A daemon built without
+in the ring. Tested against the simulated core (`tests/nbtx_e2e.rs`), a
+register mock and on the board (below). A daemon built without
 `regs/iqtx.toml` reports `available: false` on the board.
+
+### 8.7 Measured on the board
+
+pluto2 (2026-11-18), iqtx 1.0, TX1 cabled to RX1 through 40 dB, dial
+2320.250 MHz, `offset_hz` 250 kHz (TX LO = RX LO = 2320.000 MHz), the
+narrowband receiver on `rx0` (configuration: `[radio] rx_lo_hz` 2320 MHz,
+`lnb_lo_hz` 0; `[nb] source = "rx0"`; `[nbtx] band_min_hz` / `band_max_hz`
+2320.0 / 2320.5 MHz, `xpdr_offset_hz` 0); the RF was also captured with the
+nbiq tool (1 MS/s and 100 kS/s channels):
+
+| test | result |
+|---|---|
+| tone, two-tone | frequency exact to 0.1 mHz (one reference clock); `out_peak_db` = `level_db`; no ring underruns, `queued_ms` 60 |
+| two-tone, PEP -1 / -6 dBFS (`atten_db` 20) | IMD3 -50 / -66 dBc, IMD5 -66 / -72 dBc (the AD9363's TX: the same with the `iqtx` tool) |
+| USB / LSB, two-tone microphone audio (-1.2 dBFS) | opposite sideband <= -80 dBc, carrier <= -80 dBc, IMD3 -55 dBc at -2.2 dBFS out; microphone buffer 70 ms, no gaps |
+| USB, speech (test WAV), `compress_db` 0 and 12 | in band (300..2700 Hz) to the receiver's noise floor |
+| CW 20 WPM | 60 / 180 ms elements and the spaces exact, 3.0 ms 10-90 % edges; keying sidebands -46 dBc beyond 200 Hz, -63 beyond 300, -72 beyond 500; PA gating: `atten_db` with the first element (complete), idle 1 s (`gate_hang_s`) after the last |
+| FT8, FT4 | decoded by the background decoder on the same dial: SNR +15 / +14 dB, dt 0.01 s, audio offset exact |
+| RADE V1 (USB, linear path) | encoded in Node with the browser's wasm and sent as microphone audio: received in sync 9.6 s, SNR 32 dB, end of over seen, feature loss 0.084 (the same as without a channel); browser to browser (the NB TX view with a fake microphone, the receiver's RADE decoder): in sync, SNR 32 dB, the over and 11.7 s of speech decoded, no page errors |
+| interlocks | heartbeat stopped: off after 2.5 s (`heartbeat`); connection closed: off (`disconnected`); `timeout_s` 10: off after 10.0 s; DATV armed -> `nbtx.arm` `busy`, and the reverse; after off: iqtx `CTRL` 0, `TX_SRC` 0 (DVB-S2), TX attenuation 89.75 dB |
+
+The AD9363's analog TX limits what reaches the antenna (the core's own
+images and NCO spurs, <= -72 dBc, were below what the cable loop
+resolves): image -41 dBc (TX quadrature calibration repeated: the same),
+LO leakage -30 dBc below a -6 dBFS tone (hence `offset_hz` and PA
+gating), the "-3f" product of the modulator -60 dBc at -6 dBFS and -42 dBc
+at full scale. On a cable loop keep RX LO and TX LO 100 kHz or more apart
+when measuring images: with equal LOs the receiver's quadrature tracking
+mixes its own image correction with the TX image (-25 .. -78 dBc, varying
+from start to start).
 
 ---
 
