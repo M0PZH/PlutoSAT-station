@@ -1299,8 +1299,8 @@ fn nbiq_design_vs_nbiq_py() {
             cases.push((12e6, 12e6 / (2.0 * r as f64), gain, np, atten, None));
         }
     }
-    // the driver's budget for k channels in use
-    for k in 1..=5 {
+    // the budget for k channels of one rate in use
+    for k in 1..=8 {
         for r in [6u32, 12, 25, 125] {
             cases.push((12e6, 12e6 / (2.0 * r as f64), 8.0, None, 70.0, Some(def.budget_for(k))));
         }
@@ -1315,7 +1315,13 @@ fn nbiq_design_vs_nbiq_py() {
         (vec![1e6; 5], vec![17; 5]),
         (vec![1e6; 5], vec![30; 5]),
         (vec![100e3, 48e3, 250e3], vec![120, 127, 60]),
+        (vec![48e3, 48e3, 48e3, 48e3, 600e3, 48e3, 48e3, 48e3], vec![95; 8]),
+        (vec![48e3, 48e3, 48e3, 48e3, 600e3, 48e3, 48e3, 48e3], vec![96; 8]),
+        (vec![600e3, 48e3], vec![127, 127]),
+        (vec![600e3, 48e3], vec![126, 126]),
+        (vec![1e6; 8], vec![10; 8]),
     ];
+    let allocs = nbiq_rate_sets();
     let a = format!(
         "[{}]",
         cases
@@ -1330,7 +1336,8 @@ fn nbiq_design_vs_nbiq_py() {
     );
     let b = format!("[{}]", fincs.iter().map(|(f, s)| format!("[{f:?},{s:?}]")).collect::<Vec<_>>().join(","));
     let c = format!("[{}]", checks.iter().map(|(f, p)| format!("[{f:?},{p:?}]")).collect::<Vec<_>>().join(","));
-    let Some(out) = py(&["nbiq", &a, &b, &c]) else { return skip("nbiq.py") };
+    let d = format!("[{}]", allocs.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(","));
+    let Some(out) = py(&["nbiq", &a, &b, &c, &d]) else { return skip("nbiq.py") };
     let lines: Vec<&str> = out.lines().collect();
     // the model's limits; NbiqLimits::default() must follow nbiq.py
     let l: Vec<&str> = lines.last().unwrap().split_whitespace().collect();
@@ -1385,5 +1392,71 @@ fn nbiq_design_vs_nbiq_py() {
         assert_eq!(f[1].parse::<f64>().unwrap(), load, "fir_check load {fo:?} {np:?}");
         assert_eq!((f[2].parse::<usize>().unwrap(), f[3] == "1"), (jq, ok), "fir_check {fo:?} {np:?}");
     }
-    eprintln!("nbiq: {designs} designs identical");
+    let mut allocated = 0;
+    for fo in &allocs {
+        let f: Vec<&str> = lines[k].split_whitespace().collect();
+        k += 1;
+        assert_eq!(f[0], "allocate");
+        assert_ne!(f[1], "None", "nbiq.py has no allocate()");
+        match nbiq::allocate(fo, &lim) {
+            Ok(p) => assert_eq!(f[1], p.to_string(), "allocate {fo:?}"),
+            Err(e) => assert_eq!(f[1], "error", "allocate {fo:?}: {e}"),
+        }
+        allocated += 1;
+    }
+    eprintln!("nbiq: {designs} designs, {allocated} allocations identical");
+}
+
+/// Output rate sets for the FIR allocation tests: the station's plans,
+/// edge cases, and random mixes of 1..8 channels at 12 MS/s.
+fn nbiq_rate_sets() -> Vec<Vec<f64>> {
+    let fo = |r: u32| 12e6 / (2.0 * r as f64);
+    let mut v: Vec<Vec<f64>> = vec![
+        vec![48e3, 48e3, 48e3, 48e3, 600e3, 48e3, 48e3, 48e3],
+        vec![48e3, 48e3, 48e3, 48e3, 600e3],
+        vec![600e3, 48e3],
+        vec![600e3],
+        vec![48e3; 8],
+        vec![fo(2); 8],
+        vec![fo(2); 2],
+        vec![fo(2)],
+        vec![1e6; 5],
+        vec![1e6; 8],
+        vec![3e6, 48e3, 48e3, 48e3, 48e3, 48e3, 48e3, 48e3],
+        vec![48e3, 48e3, 48e3, 48e3, 600e3, 1e6, 250e3, 100e3],
+        vec![500e3, 500e3, 500e3, 500e3, 48e3, 48e3, 48e3, 48e3],
+        vec![fo(128); 8],
+    ];
+    let mut rng = Rng(0x6e62_6971_0021);
+    for _ in 0..300 {
+        let k = 1 + rng.below(8) as usize;
+        // mostly narrow channels, some wide ones
+        v.push((0..k).map(|_| fo(if rng.below(3) == 0 { 2 + rng.below(20) as u32 } else { 2 + rng.below(127) as u32 })).collect());
+    }
+    v
+}
+
+#[test]
+fn nbiq_allocate_vs_nbiq_c() {
+    let Some(root) = fw_root() else { return skip("nbiq.c") };
+    let src = root.join("nbiq/sw/nbiq.c");
+    let Some(exe) = build("nbiq", &[src], &[]) else { return skip("nbiq.c") };
+    let lim = NbiqLimits::default();
+    let mut n = 0;
+    for fo in nbiq_rate_sets() {
+        let rates = fo.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(",");
+        let o = Command::new(&exe).args(["-F", "12e6", "-P", &rates]).output().unwrap();
+        let out = String::from_utf8(o.stdout).unwrap();
+        match nbiq::allocate(&fo, &lim) {
+            Ok(p) => {
+                assert!(o.status.success(), "{rates}: nbiq.c refuses: {}", String::from_utf8_lossy(&o.stderr));
+                let (load, jq, ok) = nbiq::fir_check(&fo, &vec![p; fo.len()], &lim);
+                assert!(ok);
+                assert_eq!(out.trim(), format!("npairs {p} load {load:.6} jq {jq}"), "{rates}");
+            }
+            Err(e) => assert!(!o.status.success(), "{rates}: we refuse ({e}) but nbiq.c gives {out}"),
+        }
+        n += 1;
+    }
+    eprintln!("nbiq -P: {n} allocations identical");
 }

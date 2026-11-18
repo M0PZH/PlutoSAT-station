@@ -1,6 +1,7 @@
 //! Narrowband IQ channel filter design, port of `nbiq/model/nbiq.py`
-//! (`design()`, `npairs_for()`, `finc_for()`), which is the source of truth
-//! (`nbiq/sw/nbiq.c` replicates it in C).
+//! (`design()`, `npairs_for()`, `allocate()`, `fir_check()`,
+//! `finc_for()`), which is the source of truth (`nbiq/sw/nbiq.c`
+//! replicates it in C).
 //!
 //! Per channel the PL core has an NCO/mixer (gain 4 from the 2^13 shift of
 //! a 2^15 sine), a CIC of order 5 decimating by R (output shifted right by
@@ -9,8 +10,14 @@
 //!
 //! The core's limits (channel count, R range, FIR length and the FIR
 //! engine's clock budget) are parameters ([`NbiqLimits`]);
-//! [`NbiqLimits::default`] matches the model (5 channels, R up to 128:
-//! 48 kS/s at R = 125, 500 kS/s at R = 12 for 12 MS/s).
+//! [`NbiqLimits::default`] matches the model (nbiq 2.1: 8 channels, R up
+//! to 128: 48 kS/s at R = 125, 500 kS/s at R = 12 for 12 MS/s).
+//!
+//! FIR allocation ([`allocate`]): every channel in use gets the same
+//! number of tap pairs P, the most the shared FIR engine takes for the
+//! channels' output rates together (filter quality depends on P alone, not
+//! on the rate). A driver that keeps a fixed plan allocates once for the
+//! whole plan; any subset of the plan then fits as well.
 
 use crate::numpy::{kaiser, pairwise_sum};
 use std::f64::consts::PI;
@@ -46,10 +53,10 @@ pub struct NbiqLimits {
 }
 
 impl Default for NbiqLimits {
-    /// nbiq.py with 5 channels: R 2..=128, 127 pairs, FIR load 0.9 * 100
-    /// MHz, budget per channel load / 5.
+    /// nbiq.py (nbiq 2.1, 8 channels): R 2..=128, 127 pairs, FIR load
+    /// 0.9 * 100 MHz, budget per channel load / 8.
     fn default() -> Self {
-        NbiqLimits::new(5, 2, 128, 127, 100e6)
+        NbiqLimits::new(8, 2, 128, 127, 100e6)
     }
 }
 
@@ -72,8 +79,9 @@ impl NbiqLimits {
         }
     }
 
-    /// FIR budget per channel when `k` channels are in use (what the
-    /// driver passes as `budget`): `FIR_LOAD / k`.
+    /// FIR budget per channel when `k` channels of one rate are in use:
+    /// `FIR_LOAD / k` (the 2.0 drivers' equal share of the clocks; drivers
+    /// now use [`allocate`], the same for channels of one rate).
     pub fn budget_for(&self, k: usize) -> f64 {
         self.fir_load / k.max(1) as f64
     }
@@ -92,6 +100,45 @@ pub fn fir_check(fouts: &[f64], npairs: &[usize], lim: &NbiqLimits) -> (f64, usi
     (load, jq, load <= lim.fir_load / clk + 1e-12 && jq <= lim.fir_jq && buf)
 }
 
+/// The FIR rates do not fit the engine (even with one pair each).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AllocError(pub String);
+
+impl std::fmt::Display for AllocError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AllocError {}
+
+/// `allocate()`: the tap pairs P every channel in use gets (output rates
+/// `fouts`, any order): the largest the engine takes, at most
+/// `npairs_max`:
+///
+/// ```text
+/// P = clamp(floor(FIR_LOAD / sum(fouts) + 1e-9) - 1, 1, npairs_max)
+/// while P > 1 and not fir_check(fouts, [P] * k): P -= 1
+/// ```
+///
+/// Errors if even P = 1 does not fit (or `fouts` is empty).
+pub fn allocate(fouts: &[f64], lim: &NbiqLimits) -> Result<usize, AllocError> {
+    if fouts.is_empty() {
+        return Err(AllocError("no channels to allocate".into()));
+    }
+    let k = fouts.len();
+    let sum: f64 = fouts.iter().sum();
+    let p0 = (lim.fir_load / sum + 1e-9).floor() - 1.0;
+    let mut p = p0.min(lim.npairs_max as f64).max(1.0) as usize;
+    while p > 1 && !fir_check(fouts, &vec![p; k], lim).2 {
+        p -= 1;
+    }
+    if !fir_check(fouts, &vec![p; k], lim).2 {
+        return Err(AllocError(format!("FIR engine: the rates {fouts:?} do not fit")));
+    }
+    Ok(p)
+}
+
 /// Design options (`design(fs, rate, gain, npairs, atten)` keyword
 /// arguments).
 #[derive(Debug, Clone, PartialEq)]
@@ -103,8 +150,8 @@ pub struct DesignOptions {
     /// Stopband attenuation of the Kaiser window, dB (default 70).
     pub atten: f64,
     /// FIR engine clocks per second for this channel; `None`:
-    /// [`NbiqLimits::fir_budget`] (all channels in use). The driver uses
-    /// [`NbiqLimits::budget_for`]`(channels in use)`.
+    /// [`NbiqLimits::fir_budget`] (all channels in use at this rate).
+    /// Drivers pass `npairs` from [`allocate`].
     pub budget: Option<f64>,
 }
 
@@ -240,12 +287,30 @@ mod tests {
         assert_eq!(d.h.len(), 254);
         assert!(d.h.iter().all(|&c| c.abs() < 1 << 17));
         let d = design(12e6, 1e6, &DesignOptions::default(), &lim).unwrap();
-        assert_eq!(d.npairs, 17); // 0.9 * 100 MHz / 5 / 1 MHz - 1
+        assert_eq!(d.npairs, 10); // 0.9 * 100 MHz / 8 / 1 MHz - 1
         let opt = DesignOptions { budget: Some(lim.budget_for(1)), ..Default::default() };
         assert_eq!(design(12e6, 1e6, &opt, &lim).unwrap().npairs, 89);
         let (load, _, ok) = fir_check(&[48e3; 4], &[127; 4], &lim);
         assert!(ok && load < 0.3);
         assert!(design(12e6, 333e3, &DesignOptions::default(), &lim).is_err());
         assert_eq!(finc_for(-3e6, 12e6), 0xC000_0000);
+    }
+
+    #[test]
+    fn allocate_station_plan() {
+        let lim = NbiqLimits::default();
+        // 7 x 48 k + 600 k: the station's plan (nbiq -P: npairs 95 load 0.898560 jq 12)
+        let mut f = vec![48e3; 7];
+        f.insert(4, 600e3);
+        assert_eq!(allocate(&f, &lim), Ok(95));
+        let (load, jq, ok) = fir_check(&f, &[95; 8], &lim);
+        assert!(ok && (load - 0.89856).abs() < 1e-9 && jq == 12, "{load} {jq}");
+        // 2.0 cores: 4 x 48 k + 600 k
+        assert_eq!(allocate(&[48e3, 48e3, 48e3, 48e3, 600e3], &lim), Ok(112));
+        // the sample-buffer bound lowers P (600 k + 48 k: 127 -> 126)
+        assert_eq!(allocate(&[600e3, 48e3], &lim), Ok(126));
+        assert_eq!(allocate(&[48e3; 8], &lim), Ok(127));
+        assert!(allocate(&[], &lim).is_err());
+        assert!(allocate(&[6e6; 16], &lim).is_err());
     }
 }

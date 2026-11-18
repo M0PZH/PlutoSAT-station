@@ -3,9 +3,10 @@ tests/golden.rs. Usage: python ref.py <FW_ROOT> <command> [args]; prints
 one line of space-separated values per item (or writes files).
 
   nbiq '<json list of [fs, rate, gain, npairs, atten, budget]>' '<json list of [foff, fs]>'
-       '<json list of [fouts, npairs]>'
+       '<json list of [fouts, npairs]>' ['<json list of fouts>']
       nbiq.design() for each entry, finc_for() for each offset, the LUT,
-      fir_check() for each channel set, the model's limits
+      fir_check() for each channel set, allocate() for each rate set (P,
+      or "error"), the model's limits
   rxfixed '<json list of rolloffs>' '<json list of decimations>' ['<json list of total decimations>']
       rxfixed.timing_coefs, ddc_coefs, ddc_config (R D cic_shift shift coefs, or none),
       timing_gains, pll_gains, fs_threshold
@@ -49,6 +50,14 @@ if cmd == "nbiq":
             line("fir_check", repr(float(load)), jq, int(ok))
         else:
             line("fir_check", "None")
+    for fouts in json.loads(args[3]) if len(args) > 3 else []:
+        if not hasattr(nbiq, "allocate"):
+            line("allocate", "None")
+            continue
+        try:
+            line("allocate", nbiq.allocate(fouts)[0])
+        except ValueError:
+            line("allocate", "error")
     line("limits", *[getattr(nbiq, k, None) for k in
                      ("NCH", "R_MIN", "R_MAX", "NPAIRS_MAX", "CIC_N", "CLK_HZ", "FIR_BUDGET",
                       "FIR_LOAD", "FIR_PAIRS", "FIR_JQ")])
